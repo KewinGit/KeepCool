@@ -12,7 +12,7 @@ you confirm.
 
 | Skill | What it is for |
 |---|---|
-| `kc-setup` | set up a project: starter rules, rules taken from a style guide, old rounds to clean, ComfyUI |
+| `kc-setup` | set up a project: starter rules, rules taken from a style guide, old rounds to clean, ComfyUI, pixel art |
 | `kc-review` | make a round of images, sounds, sequences or scenes, judge it in a local page, carry what was approved into the product |
 | `kc-learn` | turn repeated rejections into a proposed rule, which counts only after you confirm it in its page |
 | `kc-generate` | draw a family of images with ComfyUI from a recipe: a plan, your yes, a round to judge, the redoing of what did not pass |
@@ -49,6 +49,11 @@ Open Claude Code in your project and ask for what you need, in your language:
 To draw pictures you need [ComfyUI](https://github.com/comfyanonymous/ComfyUI)
 on this machine or on one you reach with SSH: ask "set up image generation".
 Nothing is downloaded or drawn before your yes to the exact list.
+
+To make large pictures small (pixel art), ask "make these icons 16 pixels".
+A page shows the same pictures reduced with each method, side by side, and you
+pick one for a family of pictures or for a whole style. The large pictures are
+kept, so the method can be changed later without drawing again.
 
 ## What you approve, and what that covers
 
