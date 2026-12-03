@@ -935,17 +935,24 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
     asked, if given, says which items were to be corrected: only those go in, with what they were before.
     """
     taken: "set[str]" = set()
+    found: "set[str]" = set()
     written = []
     for item in items:
         first = item.file or (item.frames[0][0] if item.frames else item.sheet["file"])  # type: ignore[index]
         own = first.relative_to(root)
         name = item.id or (item.subject if item.type == "animation" else str(own.with_suffix("")))
         identifier = _free(slug(name) or "item", taken)
+        key = identifier
         if asked is not None and identifier not in asked:
-            continue
+            key = item.extra.get("candidate_of")  # one of several new tries at an item that was almost right: it says whose
+            if not isinstance(key, str) or key not in asked:
+                continue
+            found.add(key)
+        elif asked is not None:
+            found.add(identifier)
         entry: dict = {"id": identifier, "type": item.type, "subject": item.subject, **item.extra}
         if asked is not None:
-            entry["before"] = _before(asked[identifier], ready, identifier)
+            entry["before"] = _before(asked[key], ready, identifier)
         try:
             frames = _frames(item)
         except pictures.PictureError as error:
@@ -963,9 +970,9 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
         given = item.extra.get("origin")
         entry["origin"] = {**(given if isinstance(given, dict) else {}), **origin, "file": own.as_posix()}
         if asked is not None:
-            _same_thing(asked[identifier], entry, by_name=item.id is None)
+            _same_thing(asked[key], entry, by_name=item.id is None)
         written.append(entry)
-    missing = sorted(set(asked or ()) - {entry["id"] for entry in written})
+    missing = sorted(set(asked or ()) - found)
     if missing:
         raise RoundError(("some of the items to correct are not here: " if written else "none of the items to correct is here: ") + ", ".join(missing))
     return written

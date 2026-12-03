@@ -16,6 +16,7 @@ you confirm.
 | `kc-review` | make a round of images, sounds, sequences or scenes, judge it in a local page, carry what was approved into the product |
 | `kc-learn` | turn repeated rejections into a proposed rule, which counts only after you confirm it in its page |
 | `kc-generate` | draw a family of images with ComfyUI from a recipe: a plan, your yes, a round to judge, the redoing of what did not pass |
+| `kc-fix` | correct one picture: mark what is wrong with a box or a line, then only that part is drawn again (or the code that made it is corrected), shown next to what it was |
 
 Claude Code drives it: install the plugin, open your project and ask, for
 example, "judge the icons in `out/icons`". The pages are served only on your
