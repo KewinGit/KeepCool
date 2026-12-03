@@ -18,6 +18,9 @@ ROUND_KINDS = ("explore", "choose", "verdict")
 #: The page where a rule, or a direction of taste, is decided.
 PROPOSAL_KIND = "rule"
 
+#: The page where the methods of reduction to pixel art are compared.
+METHODS_KIND = "methods"
+
 #: At most this many rounds are named in the message.
 MOST_NAMED = 10
 
@@ -46,30 +49,33 @@ def answered(page):
 
 
 def waiting_in(project, home):
-    """The rounds and the proposals of this project whose page was answered and not collected, oldest first: two lists."""
+    """The rounds, the proposals and the comparisons of methods of this project whose page was answered and not collected, oldest first: three lists."""
     folder = os.path.join(home, "pages")
-    found, proposals = [], []
+    found, proposals, comparisons = [], [], []
     for name in sorted(os.listdir(folder)):
         if not name.endswith(".json"):
             continue
         try:
             with open(os.path.join(folder, name), encoding="utf-8-sig") as opened:
                 page = json.load(opened)
-            if page["kind"] not in ROUND_KINDS + (PROPOSAL_KIND,) or not same(page["project"], project):
+            if page["kind"] not in ROUND_KINDS + (PROPOSAL_KIND, METHODS_KIND) or not same(page["project"], project):
                 continue
             if page["state"] == "sent" or (page["kind"] in ROUND_KINDS and page["state"] == "open" and answered(page)):
-                (proposals if page["kind"] == PROPOSAL_KIND else found).append(os.path.basename(os.path.dirname(page["answers"])))
+                if page["kind"] == METHODS_KIND:  # its answers are in compare-<id>/page
+                    comparisons.append(os.path.basename(os.path.dirname(os.path.dirname(page["answers"]))).replace("compare-", "", 1))
+                else:
+                    (proposals if page["kind"] == PROPOSAL_KIND else found).append(os.path.basename(os.path.dirname(page["answers"])))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue  # a page file that is not whole is nobody's page
-    return found, proposals
+    return found, proposals, comparisons
 
 
 def named(names):
     return ", ".join(names[:MOST_NAMED]) + (f" and {len(names) - MOST_NAMED} more" if len(names) > MOST_NAMED else "")
 
 
-def message(rounds, proposals=()):
-    """What Claude is told: one sentence for the rounds and one for the proposals, whichever there are."""
+def message(rounds, proposals=(), comparisons=()):
+    """What Claude is told: one sentence for the rounds, one for the proposals and one for the comparisons of methods, whichever there are."""
     sentences = []
     count = len(rounds)
     if count:
@@ -85,6 +91,14 @@ def message(rounds, proposals=()):
             f"in a page and {'is' if count == 1 else 'are'} waiting to be collected ({named(proposals)}). Collect {'it' if count == 1 else 'each'} with: "
             f'python "{door}" proposal collect <id>.'
         )
+    count = len(comparisons)
+    if count:
+        door = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kc.py")
+        sentences.append(
+            f"KeepCool: {count} comparison{'' if count == 1 else 's'} of the methods of reduction to pixel art in this project {'was' if count == 1 else 'were'} answered "
+            f"in a page and {'is' if count == 1 else 'are'} waiting to be collected ({named(comparisons)}). Collect {'it' if count == 1 else 'them'} with: "
+            f'python "{door}" methods collect.'
+        )
     return " ".join(sentences)
 
 
@@ -95,9 +109,9 @@ def main():
         project = project_of(cwd if isinstance(cwd, str) and cwd else os.getcwd())
         if project is None:
             return
-        rounds, proposals = waiting_in(project, os.path.join(os.path.expanduser("~"), ".keepcool"))
-        if rounds or proposals:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message(rounds, proposals)}}))
+        rounds, proposals, comparisons = waiting_in(project, os.path.join(os.path.expanduser("~"), ".keepcool"))
+        if rounds or proposals or comparisons:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message(rounds, proposals, comparisons)}}))
     except Exception:  # a hook must never fail a session
         return
 

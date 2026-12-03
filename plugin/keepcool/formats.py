@@ -1149,6 +1149,34 @@ def run_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+def methodsview_problem(document: dict) -> "str | None":
+    """The page that compares the methods: each picture has a cell for every method, a picture made small or the reason there is none, and every file is inside the page."""
+    problems = []
+    names = [each.get("name") for each in document["methods"]]
+    if not all(_has_text(name) for name in names) or len(set(names)) != len(names):
+        problems.append('"methods" must name each method once')
+    if not all(_has_text(each.get("description")) for each in document["methods"]):
+        problems.append('each of the "methods" needs a "description"')
+    for position, subject in enumerate(document["subjects"]):
+        there = f'"subjects"[{position}]'
+        if not all(_has_text(subject.get(name)) for name in ("id", "name")) or not (isinstance(subject.get("original"), str) and is_project_path(subject["original"])):
+            problems.append(f'{there}: needs an "id", a "name" and the "original", a file of the page')
+        cells = subject.get("cells")
+        if not isinstance(cells, list) or [cell.get("method") if isinstance(cell, dict) else object() for cell in cells] != names:
+            problems.append(f'{there}: "cells" must have one cell for each method, in the order of "methods"')
+            continue
+        for cell in cells:
+            if ("file" in cell) == ("refused" in cell):
+                problems.append(f'{there}: the cell of {cell["method"]} says either its "file" or why it was "refused"')
+            elif "file" in cell and not (isinstance(cell["file"], str) and is_project_path(cell["file"])):
+                problems.append(f'{there}: the "file" of {cell["method"]} must be a file of the page')
+            elif "refused" in cell and not _has_text(cell["refused"]):
+                problems.append(f'{there}: the reason {cell["method"]} refused must be a text')
+            elif any(name in cell and (type(cell[name]) is not int or cell[name] < 1) for name in ("w", "h", "c")):
+                problems.append(f'{there}: the size and the colours of {cell["method"]} must be whole numbers')
+    return "; ".join(problems) or None
+
+
 #: What a style or a recipe may say about the pixel art chain, under "pixel". Each step has its options, each with the rule its value follows.
 PIXEL_STEPS = ("background", "subject", "reduce", "palette", "clean")
 PIXEL_ANCHORS = ("bottom", "center", "top")
@@ -1517,6 +1545,15 @@ KINDS: dict[str, Kind] = {
             required={"title": "string", "project": "string", "language": "string", "proposal": "string", "guess": "string"},
             optional={"lead": "string", "rule": "object", "scopes": "array", "acts": "array", "evidence": "array", "contradicts": "array", "taste": "array", "reasons": "array"},
             object_lists=("scopes", "acts", "evidence", "contradicts", "taste"),
+        ),
+        # data.json next to the page where the methods of reduction to pixel art are compared: the pictures each method made, or why it refused them.
+        Kind(
+            "methodsview",
+            1,
+            required={"title": "string", "project": "string", "language": "string", "style": "string", "subjects": "array", "methods": "array"},
+            optional={"lead": "string", "family": "string", "round": "string", "size": "object", "skipped": "object", "place": "object", "notes": "array"},
+            object_lists=("subjects", "methods"),
+            check=methodsview_problem,
         ),
     )
 }

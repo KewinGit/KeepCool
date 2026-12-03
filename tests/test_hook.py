@@ -113,6 +113,20 @@ class Hook(unittest.TestCase):
         self.assertIn(str(PLUGIN / "kc.py"), text)
         self.assertNotIn("kc-review", text)
 
+    def test_a_comparison_of_methods_that_was_answered_is_said_with_its_id_and_the_command_that_collects_it(self) -> None:
+        answers = self.project / "keepcool" / "generated" / "compare-3fa9c01b" / "page" / "answers.json"
+        self.page("p-1", "sent", kind="methods", answers=str(answers))
+        text = self.said(self.run_hook())
+        self.assertIn("1 comparison", text)
+        self.assertIn("3fa9c01b", text)
+        self.assertIn("methods collect", text)
+        self.assertIn(str(PLUGIN / "kc.py"), text)
+        self.assertNotIn("proposal", text)
+        self.assertNotIn("kc-review", text)
+        self.page("p-2", "collected", kind="methods", answers=str(answers))
+        self.page("p-1", "open", kind="methods", answers=str(answers))
+        self.silent(self.run_hook())
+
     def test_rounds_and_proposals_are_each_said_once(self) -> None:
         self.page("p-1", "sent", round="plants-02")
         self.page("p-2", "sent", kind="rule", round="t-003")

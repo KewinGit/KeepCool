@@ -342,3 +342,21 @@ label.fl.first{margin-top:0}
 .dl.same{color:var(--mut)}
 .taste h3{font-size:17px;margin:0 0 2px}
 .tastes{margin-top:8px}
+
+/* the page that compares the methods of reduction to pixel art */
+.mgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media(min-width:760px){.mgrid{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}}
+.mt{position:relative;background:var(--surf);border-radius:8px;min-width:0}
+.mt .pic{overflow:hidden}
+.mt img.gr{width:100%;height:100%;object-fit:contain;border-radius:8px}
+.mt.sel .pic{outline:4px solid var(--ok)}
+.mt.sel .vb{display:flex;background:var(--ok);color:var(--on)}
+.mt .cap{flex-wrap:wrap;gap:0 8px;padding:6px 10px 8px;min-height:44px;align-content:center;justify-content:flex-start}
+.mt .cap b{color:var(--ink);font-weight:600}
+.mt.orig .cap b{color:var(--mut)}
+.mt.no .pic{background:transparent;border:2px dashed var(--line);flex-direction:column;gap:8px;padding:14px;color:var(--mut);font-size:14px;text-align:center}
+.views{display:flex;gap:4px;margin:4px 0 14px;border-bottom:1px solid var(--line)}
+.views button{min-height:44px;padding:0 14px;border:0;border-bottom:3px solid transparent;background:none;color:var(--mut);font-weight:600}
+.views button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--ink)}
+.verd .btn[data-v=pick][aria-pressed=true]{background:var(--ok)}
+.sheet .opts{margin-top:8px}

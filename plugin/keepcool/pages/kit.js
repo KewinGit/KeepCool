@@ -99,7 +99,7 @@ export function longPress(element, onLong) {
 export const justLongPressed = () => Date.now() - lastLongPress < 800;
 
 /** Asks something over the page. Resolves to true or false; with no "no" it is only a message. */
-export function ask(message, { lines = [], yes, no }) {
+export function ask(message, { lines = [], content = [], yes, no }) {
   return new Promise((resolve) => {
     const before = document.activeElement;
     const finish = (answer) => {
@@ -111,7 +111,7 @@ export function ask(message, { lines = [], yes, no }) {
     const onKey = (event) => {
       if (event.key === 'Escape') { event.stopPropagation(); finish(false); }
       if (event.key === 'Tab') {
-        const buttons = [...scrim.querySelectorAll('button')];
+        const buttons = [...scrim.querySelectorAll('button, input')];
         const at = buttons.indexOf(document.activeElement);
         event.preventDefault();
         buttons[(at + (event.shiftKey ? buttons.length - 1 : 1)) % buttons.length].focus();
@@ -122,6 +122,7 @@ export function ask(message, { lines = [], yes, no }) {
       h('div', { class: 'sheet', role: 'alertdialog', 'aria-modal': 'true', 'aria-label': message },
         h('p', { class: 'dlgmsg' }, message),
         lines.filter(Boolean).map((line) => h('p', { class: 'mut dlgline' }, line)),
+        content,
         h('div', { class: 'row' }, no && h('button', { class: 'btn', type: 'button', onclick: () => finish(false) }, no), agree)));
     document.addEventListener('keydown', onKey, true);
     document.body.append(scrim);

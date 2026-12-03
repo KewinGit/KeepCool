@@ -208,6 +208,28 @@ SAMPLES = {
         "taste": [{"id": "g1", "file": "style.md", "field": "bottles", "before": "a", "after": "b"}],
         "reasons": ["dull glass"],
     },
+    "methodsview": {
+        "title": "Which method of reduction?",
+        "lead": "Tap a picture.",
+        "skipped": {"dominant": "it needs a size"},
+        "project": "game",
+        "language": "en",
+        "style": "icons",
+        "family": "icons",
+        "round": "icons-01",
+        "size": {"height": 32},
+        "subjects": [
+            {
+                "id": "potion",
+                "name": "Potion",
+                "original": "original/potion.png",
+                "cells": [{"method": "average", "file": "average/potion.png", "w": 17, "h": 32, "c": 16}, {"method": "grid", "refused": "no grid of squares was found in the picture"}],
+            }
+        ],
+        "methods": [{"name": "average", "description": "area average"}, {"name": "grid", "description": "finds the squares"}],
+        "place": {"type": "row", "files": ["places/belt/ring.png"], "position": 0, "gap": 4},
+        "notes": ["a note"],
+    },
     "draft": {
         "page": "p-20260101-120000-abc123",
         "revision": 3,
