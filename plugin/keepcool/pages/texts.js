@@ -122,5 +122,6 @@ export const TEXTS = { en: ENGLISH, it: ITALIAN };
 
 /** The words of a language, or the English ones if it is not spoken here. */
 export function textsFor(language) {
-  return TEXTS[String(language || '').toLowerCase().split('-')[0]] || ENGLISH;
+  const code = String(language || '').toLowerCase().split('-')[0];
+  return Object.hasOwn(TEXTS, code) ? TEXTS[code] : ENGLISH;
 }

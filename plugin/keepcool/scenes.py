@@ -27,7 +27,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from . import formats, pictures, rounds
+from . import formats, pictures, rounds, votes
 from .rounds import RoundError
 
 
@@ -100,6 +100,8 @@ def _drawn(name: str, scene: dict, items: "list[dict]", project: Path, folder: P
         out = Path(made).resolve()
         rounds.run_command(command, project, out, allowed, round=str(folder))
         for item in items:
+            if not votes.is_name(item["id"]):
+                raise RoundError(f"{item['id']!r} is not the id of an item: lowercase letters, digits and dashes.")
             for suffix in (".png", ".gif"):
                 path = out / f"{item['id']}{suffix}"
                 if path.is_file() and not path.is_symlink():

@@ -119,6 +119,15 @@ class Drawn(Case):
             self.draw(f"pathlib.Path({json.dumps(str(marker))}).write_text('x')", allowed=False)
         self.assertFalse(marker.exists())
 
+    def test_an_item_whose_id_leaves_its_folder_is_refused(self) -> None:
+        document = rounds.read(self.folder)
+        document["items"][2]["id"] = "../../escape"
+        formats.write(self.folder / "round.json", "round", document)
+        with self.assertRaisesRegex(RoundError, "escape"):
+            self.draw(f"(out / '..' / '..' / 'escape.gif').write_bytes({gif((0, 8), (2, 12))!r})")
+        self.assertFalse((self.folder / "escape").exists())
+        self.assertEqual([path.name for path in self.folder.iterdir() if path.name.startswith(".scene-")], [])
+
     def test_a_file_that_is_not_a_picture_is_refused(self) -> None:
         with self.assertRaisesRegex(RoundError, "potion-1.png"):
             self.draw("(out / 'potion-1.png').write_text('<html>')")

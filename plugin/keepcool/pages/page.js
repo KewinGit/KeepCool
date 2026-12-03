@@ -159,9 +159,11 @@ function bar(page) {
 /** Sends, after a question: there is no way back from it. */
 async function send(page) {
   const { words } = page;
-  if (!await ask(words.sendAsk, { lines: [page.count.textContent], yes: words.send, no: words.cancel })) return;
+  const answers = JSON.parse(JSON.stringify(answersOf(page)));  // what the question describes is what is sent
+  const before = page.newer;
+  if (!await ask(words.sendAsk, { lines: [page.count.textContent], yes: words.send, no: words.cancel }) || page.newer !== before) return;
   for (const button of page.actions.querySelectorAll('button')) button.disabled = true;
-  const done = await page.sync.submit(answersOf(page));
+  const done = await page.sync.submit(answers);
   if (done === true) return;
   page.refresh();
   ask(words.sendFailed, { lines: [typeof done === 'string' ? done : ''], yes: words.ok });
@@ -211,7 +213,7 @@ async function start() {
   document.documentElement.lang = data.language || 'en';
   document.title = `${data.title} · KeepCool`;
   const subjects = bySubject(data.round.items, words);
-  const page = { data, words, subjects, items: data.round.items, chips: reasonChips(data, words), approving: false };
+  const page = { data, words, subjects, items: data.round.items, chips: reasonChips(data, words), approving: false, newer: 0 };
 
   const showClosed = (closed, here) => {
     for (const layer of document.querySelectorAll('.ov,.scrim')) layer.remove();
@@ -226,7 +228,12 @@ async function start() {
   page.sync = new Sync(state, {
     onStatus: page.onStatus,
     onClosed: showClosed,
-    onNewer: (draft) => { page.choices.load(draft); page.rebuild(); },
+    onNewer: (draft) => {
+      page.newer += 1;
+      document.querySelector('.scrim button:not(.primary)')?.click();  // a question about the choices that are gone is closed
+      page.choices.load(draft);
+      page.rebuild();
+    },
   });
   page.choices = new Choices(page.sync.draft, () => { page.saved(); page.refresh(); });
   page.sequences = [];

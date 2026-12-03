@@ -20,6 +20,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +34,34 @@ class VotesError(ValueError):
     """The answers are not those of this round, or not written as a page writes them."""
 
 
+def is_name(name: Any) -> bool:
+    """Whether a round or an item is named as a round names them: a slug, with the number that tells two of a name apart at the end.
+
+    Names go into the paths of files, so anything else (a path, a NUL, a name that is not a text) is not one.
+    """
+    if not isinstance(name, str) or not name:
+        return False
+    base = re.sub(r"-\d+$", "", name)
+    return rounds.slug(name) == name or (bool(base) and rounds.slug(base) == base)
+
+
+def _refuse_names(document: dict) -> None:
+    """The round file may have been written by hand: its names stay out of paths unless they are plain, and its frames are lists of files."""
+    if not is_name(document["round"]):
+        raise VotesError(f"{document['round']!r} is not the name of a round: lowercase letters, digits and dashes.")
+    for item in document["items"]:
+        if not is_name(item.get("id")):
+            raise VotesError(f"{item.get('id')!r} is not the id of an item: lowercase letters, digits and dashes.")
+        frames = item.get("frames", [])
+        if not isinstance(frames, list) or not all(isinstance(frame, dict) and isinstance(frame.get("file"), str) for frame in frames):
+            raise VotesError(f"the item {item['id']!r} has frames that are not a list of files.")
+
+
 def write(project: "str | Path", folder: "str | Path", answers_file: "str | Path | None" = None) -> Path:
     """Writes the votes of a round from its answers. FileExistsError if the round has been voted already."""
     project, folder = Path(project).resolve(), Path(folder).resolve()
     document = rounds.read(folder)
+    _refuse_names(document)
     received = formats.read(answers_file or folder / "answers.json", "answers")
     said = _checked(received["answers"], document)
     target = project / "keepcool" / "votes" / f"{document['round']}.json"
@@ -76,8 +101,11 @@ def _marked(folder: Path, item: dict, almost: dict) -> "str | None":
     if not name or not almost.get("marks"):
         return None
     try:
-        picture = pictures.read((folder / name).read_bytes())
-    except (OSError, pictures.PictureError):
+        path = (folder / name).resolve()
+        if not isinstance(name, str) or not path.is_relative_to(folder.resolve()):
+            return None
+        picture = pictures.read(path.read_bytes())
+    except (OSError, RuntimeError, ValueError, pictures.PictureError):
         return None
     times = max(1, 512 // max(picture.width, picture.height))
     target = folder / "marked" / f"{item['id']}.png"

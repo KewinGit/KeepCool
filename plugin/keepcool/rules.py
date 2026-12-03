@@ -33,12 +33,13 @@ Standard library only.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
-from . import formats
+from . import formats, locks
 
 STATES = formats.RULE_STATES
 LANGUAGES = formats.LANGUAGES
@@ -107,8 +108,30 @@ def check_rule(rule: Any) -> "list[str]":
     return formats.rule_problems(rule)
 
 
+def _project(project: "str | Path") -> Path:
+    """The project as a path. A NUL in it cannot be the name of a folder, and the system would answer with a crash."""
+    if "\0" in str(project):
+        raise RulesError("the path of the project has a NUL character in it.")
+    return Path(project)
+
+
 def _json_path(project: "str | Path") -> Path:
-    return Path(project) / "keepcool" / "rules.json"
+    return _project(project) / "keepcool" / "rules.json"
+
+
+@contextlib.contextmanager
+def _alone(project: "str | Path") -> Iterator[None]:
+    """One program at a time reads the rules, changes them and writes them again: otherwise one of two changes is lost.
+
+    The rollback of a failed save happens inside it too, so it can only put back what this program wrote.
+    """
+    path = _json_path(project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with locks.alone(path):
+            yield
+    except TimeoutError as error:
+        raise RulesError(str(error)) from None
 
 
 def load(project: "str | Path") -> "list[dict]":
@@ -126,9 +149,19 @@ def save(project: "str | Path", rules: "list[dict]") -> None:
     Everything is checked before anything is written: the rules, the place of the readable file, and
     whether that place holds a file that was not generated here (RulesError). If the readable file
     then cannot be written, rules.json is put back as it was, so the two never disagree.
-    The readable file is touched only when its content changes.
+    The readable file is touched only when its content changes. Fields of rules.json that are not
+    the rules, which a person or another tool may have added, stay where they are.
+
+    Only one program writes at a time. A program that reads the rules, changes them and saves them
+    again, as add() and decide() do, holds the lock for the whole round, which save() alone cannot.
     """
-    project = Path(project)
+    with _alone(project):
+        _save(project, rules)
+
+
+def _save(project: "str | Path", rules: "list[dict]") -> None:
+    """save() for who holds the lock already."""
+    project = _project(project)
     _refuse_malformed(rules)
     config = _config(project)
     target = _readable_path(project, config)
@@ -136,7 +169,11 @@ def save(project: "str | Path", rules: "list[dict]") -> None:
     content = readable(rules, _language(config)).encode("utf-8")
     path = _json_path(project)
     before = path.read_bytes() if path.is_file() else None
-    formats.write(path, "rules", {"rules": rules})
+    others: dict = {}
+    if before is not None:
+        with contextlib.suppress(formats.FormatError, OSError):
+            others = {name: value for name, value in formats.read(path, "rules").items() if name not in ("format", "version", "rules")}
+    formats.write(path, "rules", {**others, "rules": rules})
     try:
         if not target.is_file() or target.read_bytes() != content:
             formats._replace(target, content)
@@ -160,7 +197,7 @@ def _refuse_malformed(rules: Any) -> None:
 
 
 def _config(project: Path) -> dict:
-    path = project / "keepcool" / "keepcool.json"
+    path = _project(project) / "keepcool" / "keepcool.json"
     return formats.read(path, "config") if path.is_file() else {}
 
 
@@ -179,6 +216,12 @@ def _readable_path(project: Path, config: dict) -> Path:
         problem = "it must be the path of a file"
     elif Path(where).is_absolute() or Path(where).drive or where.startswith(("/", "\\")):
         problem = "it must be a path inside the project, not an absolute one"
+    elif ":" in where:
+        problem = "it cannot have a colon in it: on Windows that names a stream of another file"
+    elif any(part not in (".", "..") and part != part.rstrip(". ") for part in re.split(r"[\\/]", where)):
+        problem = "no name in it can end with a dot or a space: Windows drops them, and the file is another one"
+    elif any(part.casefold() == ".git" for part in re.split(r"[\\/]", where)):
+        problem = "it cannot be inside .git"
     else:
         target = (root / where).resolve()
         if root not in target.parents:
@@ -226,9 +269,10 @@ def add(
     which stay in the file. Evidence is kept without repeats, in order. Whether the rule is worth proposing
     at all is may_propose()'s question, not asked here.
     """
-    rules = load(project)
-    made = _make(rules, text=text, scope=scope, acts=acts, defect=defect, origin=origin, evidence=evidence, state=state)
-    save(project, rules + [made])
+    with _alone(project):
+        rules = load(project)
+        made = _make(rules, text=text, scope=scope, acts=acts, defect=defect, origin=origin, evidence=evidence, state=state)
+        _save(project, rules + [made])
     return made
 
 
@@ -279,13 +323,16 @@ def _next_id(rules: "list[dict]") -> str:
     highest = 0
     for rule in rules:
         found = re.fullmatch(r"r-([0-9]+)", str(rule.get("id")))
-        highest = max(highest, int(found.group(1)) if found else 0)
+        if found and len(found.group(1).lstrip("0")) <= 15:  # a longer one is no id that was made here, and cannot be met by the next
+            highest = max(highest, int(found.group(1)))
     return f"r-{highest + 1:03d}"
 
 
 def _key(entry: Any) -> Any:
     """What makes one piece of evidence the same as another: the round and the item."""
-    return (entry.get("round"), entry.get("item")) if isinstance(entry, dict) else None
+    if isinstance(entry, dict) and isinstance(entry.get("round"), str) and isinstance(entry.get("item"), str):
+        return (entry["round"], entry["item"])
+    return None
 
 
 def _unique(evidence: Any) -> "list[Any]":
@@ -309,7 +356,8 @@ def decide(project: "str | Path", identifier: str, state: str, why: "str | None"
     The steps are those of STEPS: any other is refused. A rejected rule comes back to proposed only if
     changes brings evidence it did not have. changes may also replace the text, scope, acts, defect and
     evidence, so that a rule is reworded or widened by the same decision that confirms it. Nothing is
-    saved if anything is refused.
+    saved if anything is refused. What is added to the evidence of a rejected rule goes after what it had, so that
+    what was said no to is remembered.
     """
     if not isinstance(state, str) or state not in STATES:
         raise RulesError(f"{formats._show(state)} is not a state of a rule: the states are {', '.join(STATES)}.")
@@ -318,33 +366,36 @@ def decide(project: "str | Path", identifier: str, state: str, why: "str | None"
         raise RulesError(f"{', '.join(unknown)} cannot be changed here: only {', '.join(CHANGEABLE)} can.")
     if why is not None and not formats._has_text(why):
         raise RulesError('"why" must be a text with something in it.')
-    rules = load(project)
-    position = next((place for place, rule in enumerate(rules) if rule["id"] == identifier), None)
-    if position is None:
-        raise RulesError(f"there is no rule {formats._show(identifier)}. The rules are: {', '.join(rule['id'] for rule in rules) or 'none'}.")
-    before = rules[position]
-    if state not in STEPS[before["state"]]:
-        raise RulesError(
-            f"rule {identifier} is {before['state']} and cannot go to {state}. "
-            f"From {before['state']} it can go to: {', '.join(STEPS[before['state']])}."
-        )
-    after = copy.deepcopy(before)
-    for name, value in changes.items():
-        after[name] = _unique(value) if name == "evidence" else copy.deepcopy(value)
-    problems = check_rule(after)
-    if problems:
-        raise RulesError(f"rule {identifier} would not be sound: " + "; ".join(problems) + ".")
-    if (before["state"], state) == ("rejected", "proposed"):
-        known = {_key(entry) for entry in before.get("evidence", [])}
-        if all(_key(entry) in known for entry in after.get("evidence", [])):
+    with _alone(project):
+        rules = load(project)
+        position = next((place for place, rule in enumerate(rules) if rule["id"] == identifier), None)
+        if position is None:
+            raise RulesError(f"there is no rule {formats._show(identifier)}. The rules are: {', '.join(rule['id'] for rule in rules) or 'none'}.")
+        before = rules[position]
+        if state not in STEPS[before["state"]]:
             raise RulesError(
-                f"rule {identifier} was rejected: it can be proposed again only with evidence it did not have. "
-                f"Pass evidence with at least one rejection that is not among its own."
+                f"rule {identifier} is {before['state']} and cannot go to {state}. "
+                f"From {before['state']} it can go to: {', '.join(STEPS[before['state']])}."
             )
-    after["state"] = state
-    after["history"] = [*after["history"], {"at": _now(), "state": state, **({"why": why} if why else {})}]
-    rules[position] = after
-    save(project, rules)
+        after = copy.deepcopy(before)
+        for name, value in changes.items():
+            after[name] = _unique(value) if name == "evidence" else copy.deepcopy(value)
+            if name == "evidence" and (before["state"], state) == ("rejected", "proposed"):
+                after[name] = _unique([*before.get("evidence", []), *after[name]])
+        problems = check_rule(after)
+        if problems:
+            raise RulesError(f"rule {identifier} would not be sound: " + "; ".join(problems) + ".")
+        if (before["state"], state) == ("rejected", "proposed"):
+            known = {_key(entry) for entry in before.get("evidence", [])}
+            if all(_key(entry) in known for entry in after.get("evidence", [])):
+                raise RulesError(
+                    f"rule {identifier} was rejected: it can be proposed again only with evidence it did not have. "
+                    f"Pass evidence with at least one rejection that is not among its own."
+                )
+        after["state"] = state
+        after["history"] = [*after["history"], {"at": _now(), "state": state, **({"why": why} if why else {})}]
+        rules[position] = after
+        _save(project, rules)
     return after
 
 
@@ -382,7 +433,13 @@ def may_propose(rules: "list[dict]", defect: str, scope: dict, evidence: "Iterab
     problems = formats.scope_problems(scope)
     if problems:
         raise RulesError("; ".join(problems) + ".")
-    wanted, brought = _normal(defect), {_key(entry) for entry in evidence}
+    try:
+        entries = list(evidence)
+    except TypeError:
+        raise RulesError(f'"evidence" must be a list of {{"round": ..., "item": ...}}, found {formats._spell(evidence)}.') from None
+    if any(_key(entry) is None for entry in entries):
+        raise RulesError('every piece of "evidence" must be {"round": ..., "item": ...}, both texts.')
+    wanted, brought = _normal(defect), {_key(entry) for entry in entries}
     for rule in rules:
         if _normal(rule["defect"]) != wanted:
             continue
@@ -547,19 +604,23 @@ def accept_starter(project: "str | Path", keys: "Iterable[str]") -> "list[dict]"
     retired now), is ignored. A key that is not in the starter file refuses the whole call, and nothing is added.
     """
     known = {rule["starter"]: rule for rule in starter(_language(_config(Path(project))))}
-    chosen = list(keys)
+    try:
+        chosen = list(keys)
+    except TypeError:
+        raise RulesError(f"the keys must be a list of starter rules, found {formats._spell(keys)}.") from None
     for key in chosen:
         if not isinstance(key, str) or key not in known:
             raise RulesError(f"{formats._show(key)} is not a starter rule. The keys are: {', '.join(known)}.")
-    rules = load(project)
-    taken = {rule.get("starter") for rule in rules}
-    added: "list[dict]" = []
-    for key in dict.fromkeys(chosen):
-        if key in taken:
-            continue
-        template = known[key]
-        fields = {name: template[name] for name in ("text", "scope", "acts", "defect", "evidence", "origin")}
-        added.append(_make(rules + added, state="active", why="a starter rule, accepted", extra={"starter": key}, **fields))
-    if added:
-        save(project, rules + added)
+    with _alone(project):
+        rules = load(project)
+        taken = {rule.get("starter") for rule in rules if isinstance(rule.get("starter"), str)}
+        added: "list[dict]" = []
+        for key in dict.fromkeys(chosen):
+            if key in taken:
+                continue
+            template = known[key]
+            fields = {name: template[name] for name in ("text", "scope", "acts", "defect", "evidence", "origin")}
+            added.append(_make(rules + added, state="active", why="a starter rule, accepted", extra={"starter": key}, **fields))
+        if added:
+            _save(project, rules + added)
     return added

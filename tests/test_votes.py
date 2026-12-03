@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from keepcool import formats, pictures, rounds, votes
 from keepcool.votes import VotesError
@@ -119,6 +120,22 @@ class Corrections(Case):
         self.assertEqual([pictures.read_png((folder / frame["file"]).read_bytes()) for frame in swing["before"]["frames"]], [solid(RED, 2, 2), solid(GREEN, 2, 2)])
         self.assertEqual((swing["before"]["frames"][1]["ms"], swing["before"]["almost"]["frame"]), (80, 1))
 
+    def test_the_copy_with_marks_is_of_the_frame_that_was_marked(self) -> None:
+        for frame, colour in ((0, RED), (1, GREEN)):
+            with self.subTest(frame=frame):
+                self.setUp()
+                items = self.by_id(self.write({"id": "swing", "choice": "almost", "almost": {"marks": self.MARKS, "frame": frame}}))
+                marked = pictures.read_png((self.project / "keepcool" / items["swing"]["marked"]).read_bytes())
+                self.assertEqual(marked.pixels[(256 * 512 + 256) * 4 :][:4], colour)
+
+    def test_a_line_is_drawn_from_its_first_point_to_its_second(self) -> None:
+        mark = {"type": "line", "x0": 0, "y0": 0, "x1": 1, "y1": 1}
+        items = self.by_id(self.write({"id": "a-1", "choice": "almost", "almost": {"marks": [mark]}}))
+        marked = pictures.read_png((self.project / "keepcool" / items["a-1"]["marked"]).read_bytes())
+        at = lambda x, y: marked.pixels[(y * 512 + x) * 4 :][:4]  # noqa: E731
+        self.assertEqual([at(0, 0), at(256, 256), at(511, 511)], [b"\xff\xb2\x1f\xff"] * 3)
+        self.assertEqual([at(511, 0), at(0, 511)], [RED, RED])
+
     def test_a_round_that_cannot_be_corrected_is_refused(self) -> None:
         with self.assertRaisesRegex(rounds.RoundError, "has not been voted"):
             self.correct()
@@ -159,6 +176,8 @@ class Refused(Case):
             [{"id": "a-1", "choice": "reject", "reasons": [3]}],
             [{"id": "a-1", "choice": "reject", "reasons": ["x" * 5000]}],
             [{"id": "a-1", "choice": "almost", "almost": {"marks": [{**mark, "x1": 1.5}]}}],
+            *([{"id": "a-1", "choice": "almost", "almost": {"marks": [{**mark, place: -0.1}]}}] for place in ("x0", "y0", "x1", "y1")),
+            [{"id": "a-1", "choice": "almost", "almost": {"marks": [{**mark, "y0": -1}]}}],
             [{"id": "a-1", "choice": "almost", "almost": {"marks": [{**mark, "type": "circle"}]}}],
             [{"id": "a-1", "choice": "almost", "almost": {"marks": [{**mark, "x0": True}]}}],
             [{"id": "a-1", "choice": "almost", "almost": "here"}],
@@ -175,6 +194,15 @@ class Refused(Case):
                     votes.write(self.project, self.folder)
         self.assertFalse((self.project / "keepcool" / "votes").exists())
 
+    def test_a_round_is_not_written_over_even_if_its_votes_appear_while_writing(self) -> None:
+        self.write({"id": "a-1", "choice": "like"})
+        before = self.target.read_bytes()
+        self.answer({"id": "a-1", "choice": "reject"})
+        real = Path.exists
+        with mock.patch.object(Path, "exists", lambda path: False if path == self.target else real(path)), self.assertRaises(FileExistsError):
+            votes.write(self.project, self.folder)
+        self.assertEqual(self.target.read_bytes(), before)
+
     def test_the_answers_of_another_round_are_refused(self) -> None:
         self.answer(round="potions-02")
         with self.assertRaisesRegex(VotesError, "potions-02"):
@@ -187,6 +215,70 @@ class Refused(Case):
                 formats.write(path, "answers", document)
                 with self.assertRaises(VotesError):
                     votes.write(self.project, self.folder)
+
+
+class NamesFromTheRound(Case):
+    """The round file may have been written by hand or by another program: what it names must stay in its folders."""
+
+    def change(self, **document: object) -> None:
+        changed = rounds.read(self.folder)
+        changed.update(document)
+        formats.write(self.folder / "round.json", "round", changed)
+
+    def test_an_id_that_leaves_its_folder_is_refused_and_nothing_is_written(self) -> None:
+        hero = self.project / "art" / "hero.png"
+        hero.write_bytes(png(BLUE))
+        items = rounds.read(self.folder)["items"]
+        items[0]["id"] = "../../../art/hero"
+        self.change(items=items)
+        self.answer({"id": "../../../art/hero", "choice": "reject"})
+        with self.assertRaises(VotesError):
+            votes.write(self.project, self.folder)
+        self.assertEqual(hero.read_bytes(), png(BLUE))
+        self.assertFalse((self.project / "keepcool" / "votes").exists())
+
+    def test_an_id_that_is_not_a_plain_name_is_refused_not_a_crash(self) -> None:
+        for identifier in (["a-1"], "a\0b", None, 5, "", "A-1", "a/b", "a\\b", ".."):
+            with self.subTest(identifier=identifier):
+                items = rounds.read(self.folder)["items"]
+                if identifier is None:
+                    del items[0]["id"]
+                else:
+                    items[0]["id"] = identifier
+                self.change(items=items)
+                self.answer()
+                with self.assertRaises(VotesError):
+                    votes.write(self.project, self.folder)
+                self.assertFalse((self.project / "keepcool" / "votes").exists())
+
+    def test_a_round_name_that_leaves_the_votes_folder_is_refused(self) -> None:
+        self.change(round="../../outside")
+        self.answer(round="../../outside")
+        with self.assertRaises(VotesError):
+            votes.write(self.project, self.folder)
+        self.assertFalse((self.project / "outside.json").exists())
+        self.assertFalse((self.project / "keepcool" / "votes").exists())
+
+    def test_a_picture_outside_the_round_is_not_copied_with_marks(self) -> None:
+        secret = self.project.parent / "secret.png"
+        secret.write_bytes(png(BLUE))
+        items = rounds.read(self.folder)["items"]
+        items[0]["frames"] = [{"file": "../../../../secret.png", "ms": 10}]
+        self.change(items=items)
+        done = self.write({"id": "a-1", "choice": "almost", "almost": {"marks": Corrections.MARKS}})
+        self.assertNotIn("marked", self.by_id(done)["a-1"])
+        self.assertFalse((self.folder / "marked").exists())
+
+    def test_frames_not_written_as_a_round_writes_them_are_refused_not_a_crash(self) -> None:
+        for frames in ("x", 3, [1], [{}], [{"file": 7, "ms": 10}], [{"file": ["a"], "ms": 10}]):
+            with self.subTest(frames=frames):
+                items = rounds.read(self.folder)["items"]
+                items[0]["frames"] = frames
+                self.change(items=items)
+                self.answer({"id": "a-1", "choice": "almost", "almost": {"marks": Corrections.MARKS}})
+                with self.assertRaises((VotesError, formats.FormatError)):
+                    votes.write(self.project, self.folder)
+                self.assertFalse((self.project / "keepcool" / "votes").exists())
 
 
 if __name__ == "__main__":

@@ -3,12 +3,14 @@
 Needs Playwright with its Chromium; without it these tests are skipped.
 """
 
+import json
 import re
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from urllib.request import Request, urlopen
 
 from keepcool import formats, pages, rounds, scenes, trust, votes
 from keepcool.pageserver import PageServer
@@ -119,6 +121,13 @@ class Case(unittest.TestCase):
         page.mouse.down()
         page.mouse.move(box["x"] + box["width"] * 0.75, box["y"] + box["height"] * 0.5, steps=3)
         page.mouse.up()
+
+    def another_browser(self, page: Any, draft: dict) -> None:
+        """What a second browser does: it sends a newer draft to the server. This page is told when it looks again."""
+        base = self.server.url.rstrip("/")
+        code = json.load(urlopen(base + "/api/state"))["code"]
+        urlopen(Request(base + "/api/draft", data=json.dumps({"code": code, "draft": draft}).encode(), headers={"Content-Type": "application/json"})).read()
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
 
     def no_sideways_scroll(self, page: Any) -> None:
         self.assertFalse(page.evaluate("document.documentElement.scrollWidth > innerWidth"), "the page is wider than the screen")
@@ -601,6 +610,22 @@ class Verdict(Case):
         self.assertEqual(sorted(identifier for identifier, entry in said.items() if entry.get("approved")), ["blue-flower-1", "blue-flower-2", "blue-flower-3", "red-flower-1", "red-flower-3", "rustle", "sway"])
         self.assertEqual(said["red-flower-2"], {"choice": "reject"})
 
+    def test_a_newer_draft_closes_the_question_and_nothing_is_sent(self) -> None:
+        page = self.open()
+        page.locator('.card[data-id="red-flower-1"] [data-a=approve]').click()
+        self.saved(page)
+        page.locator(".bar-actions .btn", has_text="Send").click()
+        page.locator(".sheet .primary").wait_for()
+        self.assertIn("1 approved", page.locator(".dlgline").text_content())
+        self.another_browser(page, {"choices": {"red-flower-2": "reject"}})
+        page.locator(".scrim").wait_for(state="detached")
+        self.assertEqual(page.locator(".card[data-v=approve]").count(), 0)
+        self.assertEqual(page.locator('.card[data-id="red-flower-2"]').get_attribute("data-v"), "reject")
+        self.assertFalse(self.answers.exists(), "the answers described by the question were not sent, and neither were others")
+        self.assertEqual(page.locator(".bar-count").text_content(), "0 approved · 1 rejected · 0 almost · 7 to see")
+        said = self.said(self.send(page, "Send"))
+        self.assertEqual(said, {"red-flower-2": {"choice": "reject"}})
+
     def test_a_note_that_says_all_is_well_approves_nothing(self) -> None:
         page = self.open()
         page.locator("#note").fill("all good")
@@ -643,15 +668,15 @@ class Verdict(Case):
 class Trust(Case):
     """The page where the commands of a project are approved."""
 
-    def open_trust(self, commands: dict) -> Any:
-        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": commands})
+    def open_trust(self, commands: dict, size: dict = PHONE, **config: Any) -> Any:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": commands, **config})
         self.server = trust.TrustServer(project=self.project, home=self.root / "home")
         self.server.start()
         thread = threading.Thread(target=self.server.serve, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 10)
         self.addCleanup(self.server.stop)
-        return self.open(PHONE)
+        return self.open(size)
 
     def test_each_command_is_read_whole_and_approved_or_rejected(self) -> None:
         commands = {"draw": {"run": ["python", "tools/draw.py", "two words", "{out}"], "cwd": "tools"}, "check": {"run": ["node", "check.js"]}, "later": {"run": ["node", "later.js"]}}
@@ -677,6 +702,61 @@ class Trust(Case):
         page = self.open_trust({"draw": {"run": ["python", f"d{cyrillic_a}ta{hidden}.py", f"{reversing}gnp.exe", "più\nriga"]}})
         shown = page.locator(".argv code").all_text_contents()
         self.assertEqual(shown, ['"python"', '"d\\u{430}ta\\u{200b}.py"', '"\\u{202e}gnp.exe"', '"più\\nriga"'])
+
+    def test_a_newer_draft_closes_the_question_and_what_is_sent_is_what_was_shown(self) -> None:
+        commands = {"draw": {"run": ["python", "draw.py"]}, "check": {"run": ["node", "check.js"]}}
+        page = self.open_trust(commands)
+        keys = {name: entry["key"] for name, entry in zip(commands, json.load(urlopen(self.server.url.rstrip("/") + "/data.json"))["commands"])}
+        page.locator(".card", has_text="draw.py").locator("[data-a=approve]").click()
+        self.saved(page)
+        page.locator(".bar-actions .btn").click()
+        page.locator(".sheet .primary").wait_for()
+        self.assertIn("1 approved", page.locator(".dlgline").text_content())
+        self.another_browser(page, {"decisions": {keys["check"]: "reject"}})
+        page.locator(".scrim").wait_for(state="detached")
+        self.assertEqual(page.locator(".bar-count").text_content(), "0 approved · 1 rejected · 1 to decide")
+        self.assertEqual(page.locator(".card[data-v=reject]").count(), 1)
+        self.assertFalse(trust.is_approved(self.project, commands["draw"], self.root / "home"))
+        self.assertEqual(page.locator(".sentbanner").count(), 0, "nothing was sent")
+
+    def test_look_alike_letters_are_spelt_out_and_accented_ones_are_not(self) -> None:
+        line = ["python", "tools/g\u0261n.py", "cur\u217dx", "\uff41bc", "caf\u00e9 \u017e", "\u0131\u0130\u017f\u00d7\u00f7", "e\u0301", "\u00c0\u00d6\u00d8\u00f6\u00f8\u012f\u0132\u017e"]
+        page = self.open_trust({"draw": {"run": line}})
+        self.assertEqual(page.locator(".argv code").all_text_contents(), [
+            '"python"', '"tools/g\\u{261}n.py"', '"cur\\u{217d}x"', '"\\u{ff41}bc"', '"café ž"', '"\\u{131}\\u{130}\\u{17f}\\u{d7}\\u{f7}"', '"e\\u{301}"', '"ÀÖØöøįĲž"',
+        ])
+
+    def test_names_and_what_uses_a_command_are_spelt_out_too(self) -> None:
+        name = "dr\u202eaw" + "\u0301" * 5
+        page = self.open_trust({name: {"run": ["python", "draw.py"]}}, sources={"s\u202ex": {"command": name}})
+        self.assertEqual(page.locator(".card-h strong").text_content(), '"dr\\u{202e}aw' + "\\u{301}" * 5 + '"')
+        self.assertIn('source: s\\u{202e}x', page.locator(".meta").nth(1).text_content())
+        self.assertIn("\\u{202e}aw", page.locator("[data-a=approve]").get_attribute("aria-label"))
+
+    def test_a_name_or_a_use_that_is_long_cannot_push_the_buttons_off_the_page(self) -> None:
+        nbsp = "\u00a0"
+        for size in (PHONE, DESK):
+            with self.subTest(size["viewport"]):
+                if size is not PHONE:
+                    self.doCleanups()
+                    self.setUp()
+                long = {"n" * 400: {"run": ["python", "draw.py", "x" * 500]}, nbsp * 300 + "b": {"run": ["python", "other.py"]}}
+                page = self.open_trust(long, size, sources={"s" * 400: {"command": "n" * 400}, nbsp * 300: {"command": nbsp * 300 + "b"}})
+                width = size["viewport"]["width"]
+                for box in page.evaluate("[...document.querySelectorAll('.card, .card button, .card strong, .card .meta, .bar button')].map((e) => { const r = e.getBoundingClientRect(); return [e.className || e.tagName, r.left, r.right]; })"):
+                    self.assertTrue(-1 <= box[1] and box[2] <= width + 1, f"{box} is not inside {width} pixels")
+                self.assertTrue(page.locator("[data-a=reject]").first.is_visible())
+                self.assertLess(len(page.locator(".card-h strong").first.text_content()), 300, "a name is shortened")
+
+
+class Texts(Case):
+    def test_a_language_that_is_not_a_word_list_gets_the_english_words(self) -> None:
+        page = self.open()
+        for language in ("constructor", "__proto__", "toString", "hasOwnProperty", "valueOf-it"):
+            with self.subTest(language):
+                words = page.evaluate("(language) => import('./texts.js').then((module) => [module.textsFor(language).send, Object.keys(module.textsFor(language)).length])", language)
+                self.assertEqual(words[0], "Send")
+                self.assertGreater(words[1], 100)
 
 
 class Build(unittest.TestCase):

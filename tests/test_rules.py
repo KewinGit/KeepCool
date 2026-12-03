@@ -4,6 +4,8 @@ import copy
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -232,7 +234,7 @@ class Saving(Case):
 
     def test_a_readable_file_outside_the_project_is_refused_and_nothing_is_written(self) -> None:
         outside = str(self.project.parent / "elsewhere.md")
-        for where in ("../elsewhere.md", "docs/../../elsewhere.md", outside, "", 7, "keepcool/rules.json"):
+        for where in ("../elsewhere.md", "docs/../../elsewhere.md", outside, "", 7, "keepcool/rules.json", "keepcool/rules.json.", "keepcool/rules.json ", "keepcool/rules.json::$DATA", "keepcool/rules.md:stream", ".git/hooks/pre-commit", "docs/.GIT/config", "docs./rules.md"):
             with self.subTest(where=where):
                 self.config(folders={"rules": where})
                 with self.assertRaises((RulesError, formats.FormatError)) as caught:
@@ -254,6 +256,14 @@ class Saving(Case):
             rules.save(self.project, [rule()])
         self.assertEqual(list(target.iterdir()), [])
         self.assertFalse(self.json.exists())
+
+    def test_fields_of_the_file_that_are_not_rules_are_kept(self) -> None:
+        formats.write(self.json, "rules", {"rules": [rule()], "note": "by hand", "editor": {"theme": "dark"}})
+        rules.save(self.project, [rule(), rule(id="r-002")])
+        written = formats.read(self.json, "rules")
+        self.assertEqual((written["note"], written["editor"], len(written["rules"])), ("by hand", {"theme": "dark"}, 2))
+        self.add(defect="other")
+        self.assertEqual(formats.read(self.json, "rules")["note"], "by hand")
 
     def test_the_language_comes_from_the_pages_and_is_english_by_default(self) -> None:
         rules.save(self.project, [rule()])
@@ -370,6 +380,10 @@ class Adding(Case):
         rules.save(self.project, [rule(id="r-007"), rule(id="r-999", text="Other.")])
         self.assertEqual(self.add()["id"], "r-1000")
         self.assertEqual(self.add()["id"], "r-1001")
+
+    def test_the_next_id_follows_the_highest_one_wherever_it_is_in_the_file(self) -> None:
+        rules.save(self.project, [rule(id="r-009"), rule(id="r-003", text="Other.", defect="shadow"), rule(id="r-005", text="Another.", defect="text")])
+        self.assertEqual(self.add()["id"], "r-010")
 
     def test_the_rule_is_what_was_asked(self) -> None:
         made = self.add(
@@ -522,7 +536,7 @@ class Deciding(Case):
         with self.assertRaises(RulesError):
             rules.decide(self.project, "r-001", "proposed", evidence=[seen("potions-01", "a")])
         done = rules.decide(self.project, "r-001", "proposed", evidence=[seen("potions-02", "a")])
-        self.assertEqual(done["evidence"], [seen("potions-02", "a")])
+        self.assertEqual(done["evidence"], [seen("potions-01", "a"), seen("potions-02", "a")], "what was said no to is not forgotten")
 
     def test_the_readable_file_follows_the_state(self) -> None:
         self.start("proposed")
@@ -531,6 +545,19 @@ class Deciding(Case):
         self.assertIn("One subject per image.", self.markdown.read_text(encoding="utf-8"))
         rules.decide(self.project, "r-001", "retired")
         self.assertNotIn("One subject per image.", self.markdown.read_text(encoding="utf-8"))
+
+
+class RejectedAndProposedAgain(Case):
+    def test_what_was_rejected_on_is_remembered_when_new_evidence_comes(self) -> None:
+        first, second = seen("potions-02", "a"), seen("potions-02", "b")
+        made = self.add(evidence=[first])
+        rules.decide(self.project, made["id"], "rejected")
+        again = rules.decide(self.project, made["id"], "proposed", evidence=[second])
+        self.assertEqual(again["evidence"], [first, second])
+        rules.decide(self.project, made["id"], "rejected")
+        self.assertFalse(rules.may_propose(rules.load(self.project), "two objects", PROJECT, [first]))
+        self.assertFalse(rules.may_propose(rules.load(self.project), "two objects", PROJECT, [first, second]))
+        self.assertTrue(rules.may_propose(rules.load(self.project), "two objects", PROJECT, [seen("potions-02", "c")]))
 
 
 class MayPropose(unittest.TestCase):
@@ -867,6 +894,116 @@ class Starter(Case):
     def test_a_key_must_be_a_text(self) -> None:
         with self.assertRaises(RulesError):
             rules.accept_starter(self.project, [3])  # type: ignore[list-item]
+
+
+class AtTheSameTime(Case):
+    """Two programs that change the rules together must not lose each other's work."""
+
+    def test_two_programs_adding_rules_lose_none(self) -> None:
+        def slow() -> str:
+            time.sleep(0.01)  # the time between reading the rules and writing them again, made long enough to be hit
+            return "2026-02-01T08:00:00Z"
+
+        failures: "list[BaseException]" = []
+
+        def add_ten(tag: str) -> None:
+            for number in range(10):
+                try:
+                    self.add(defect=f"{tag} {number}")
+                except BaseException as error:  # noqa: BLE001 - reported below
+                    failures.append(error)
+
+        with mock.patch.object(rules, "_now", slow):
+            threads = [threading.Thread(target=add_ten, args=(tag,)) for tag in "ab"]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(failures, [])
+        found = rules.load(self.project)
+        self.assertEqual((len(found), len({entry["id"] for entry in found})), (20, 20))
+
+    def test_two_programs_deciding_at_once_lose_neither_decision(self) -> None:
+        rules.save(self.project, [rule(id="r-001", state="proposed", defect="one"), rule(id="r-002", state="proposed", defect="two")])
+
+        def slow() -> str:
+            time.sleep(0.05)
+            return "2026-02-01T08:00:00Z"
+
+        with mock.patch.object(rules, "_now", slow):
+            threads = [threading.Thread(target=rules.decide, args=(self.project, name, "active")) for name in ("r-001", "r-002")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual([entry["state"] for entry in rules.load(self.project)], ["active", "active"])
+
+    def test_putting_things_back_does_not_erase_what_another_program_wrote_meanwhile(self) -> None:
+        real = formats._replace
+        failing = threading.Event()
+
+        def replace(path: Path, content: bytes) -> None:
+            if Path(path).suffix == ".md" and not failing.is_set():
+                failing.set()
+                time.sleep(0.3)  # the other program writes now
+                raise OSError("the disk is full")
+            real(path, content)
+
+        errors: "list[OSError]" = []
+
+        def first() -> None:
+            try:
+                self.add(defect="first")
+            except OSError as error:
+                errors.append(error)
+
+        with mock.patch.object(formats, "_replace", replace):
+            thread = threading.Thread(target=first)
+            thread.start()
+            self.assertTrue(failing.wait(5))
+            self.add(defect="second")
+            thread.join()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual([entry["defect"] for entry in rules.load(self.project)], ["second"])
+
+
+class NotWrittenAsExpected(Case):
+    """Rules and arguments that are not what they should be are refused in words, never with a crash."""
+
+    def test_evidence_that_cannot_be_compared_is_refused(self) -> None:
+        for evidence in ([{"round": ["x"], "item": ["y"]}] * 2, [{"round": {"a": 1}, "item": "y"}], [7, 7], 5):
+            with self.subTest(evidence=evidence):
+                with self.assertRaises(RulesError):
+                    self.add(evidence=evidence)
+        made = self.add()
+        with self.assertRaises(RulesError):
+            rules.decide(self.project, made["id"], "active", evidence=[{"round": ["x"], "item": ["y"]}])
+        for evidence in ([{"round": ["x"], "item": ["y"]}], 5):
+            with self.subTest(asked=evidence), self.assertRaises(RulesError):
+                rules.may_propose([], "two objects", PROJECT, evidence)  # type: ignore[arg-type]
+
+    def test_a_starter_rule_may_be_marked_in_a_way_that_is_not_a_key(self) -> None:
+        rules.save(self.project, [rule(starter=["not", "a", "key"]), rule(id="r-002", text="Other.", defect="shadow", starter={"x": 1})])
+        added = rules.accept_starter(self.project, ["no-text"])
+        self.assertEqual([entry["starter"] for entry in added], ["no-text"])
+        with self.assertRaises(RulesError):
+            rules.accept_starter(self.project, 5)  # type: ignore[arg-type]
+
+    def test_an_id_with_thousands_of_digits_does_not_stop_the_next_one(self) -> None:
+        formats.write(self.json, "rules", {"rules": [rule(id="r-" + "1" * 5000)]})
+        self.assertEqual(self.add(defect="shadow")["id"], "r-001")
+
+    def test_a_project_path_with_a_nul_is_refused(self) -> None:
+        nul = str(self.project) + "\0x"
+        for name, call in (
+            ("load", lambda: rules.load(nul)),
+            ("save", lambda: rules.save(nul, [])),
+            ("add", lambda: rules.add(nul, text="t", scope=PROJECT, acts={"as": "guidance"}, defect="d", origin="rejects")),
+            ("decide", lambda: rules.decide(nul, "r-001", "active")),
+            ("accept_starter", lambda: rules.accept_starter(nul, ["no-text"])),
+        ):
+            with self.subTest(name), self.assertRaises(RulesError):
+                call()
 
 
 if __name__ == "__main__":

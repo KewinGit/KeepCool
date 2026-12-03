@@ -413,6 +413,42 @@ class Smaller(unittest.TestCase):
                 pictures.crop(sheet, *outside)
 
 
+class Marks(unittest.TestCase):
+    """The marks drawn over a picture that is almost right: where they go, how thick they are."""
+
+    INK = b"\xff\xb2\x1f\xff"
+
+    def painted(self, marks: "list[dict]", size: int = 21) -> "set[tuple[int, int]]":
+        result = pictures.draw_marks(solid(BLUE, size, size), marks)
+        return {(x, y) for y in range(size) for x in range(size) if result.pixels[(y * size + x) * 4 :][:4] == self.INK}
+
+    def test_a_line_is_three_pixels_thick(self) -> None:
+        horizontal = self.painted([{"type": "line", "x0": 0, "y0": 0.5, "x1": 1, "y1": 0.5}])
+        self.assertEqual({y for x, y in horizontal if x == 10}, {9, 10, 11})
+        self.assertEqual({x for x, y in horizontal}, set(range(21)))
+        vertical = self.painted([{"type": "line", "x0": 0.5, "y0": 0, "x1": 0.5, "y1": 1}])
+        self.assertEqual({x for x, y in vertical if y == 10}, {9, 10, 11})
+
+    def test_a_line_goes_from_its_first_point_to_its_second(self) -> None:
+        down = self.painted([{"type": "line", "x0": 0, "y0": 0, "x1": 1, "y1": 1}])
+        self.assertTrue({(0, 0), (10, 10), (20, 20)} <= down)
+        self.assertFalse({(20, 0), (0, 20), (15, 5), (5, 15)} & down)
+        up = self.painted([{"type": "line", "x0": 0, "y0": 1, "x1": 1, "y1": 0}])
+        self.assertTrue({(0, 20), (10, 10), (20, 0)} <= up)
+        self.assertFalse({(0, 0), (20, 20)} & up)
+
+    def test_a_rectangle_is_its_outline_and_the_inside_stays(self) -> None:
+        outline = self.painted([{"type": "rectangle", "x0": 0.25, "y0": 0.25, "x1": 0.75, "y1": 0.75}])
+        self.assertTrue({(5, 5), (15, 5), (5, 15), (15, 15), (10, 5), (10, 15), (5, 10), (15, 10)} <= outline)
+        self.assertFalse({(10, 10), (0, 0), (20, 20), (10, 1), (10, 19)} & outline)
+        self.assertEqual({y for x, y in outline if x == 10}, {4, 5, 6, 14, 15, 16})
+
+    def test_nothing_is_drawn_outside_the_picture_and_nothing_else_changes(self) -> None:
+        result = pictures.draw_marks(solid(BLUE, 5, 5), [{"type": "rectangle", "x0": 0, "y0": 0, "x1": 1, "y1": 1}])
+        self.assertEqual((result.width, result.height, len(result.pixels)), (5, 5, 100))
+        self.assertEqual(result.pixels[(2 * 5 + 2) * 4 :][:4], BLUE)
+
+
 GROWING = "R0lGODdhQABAAIcAAAAAACQkJEhISGxsbJCQkLS0tNjY2Pz8/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACwAAAAAQABAAEAI/wABBCAQQCBBgwUHJjyoEKHDhhAZSlxI8eFEixUjZryoEaPHjiA5itxI8uNIkyVDpjypEqXLljBZylxJ8+VMmzVj5rypEydOAgUAFAAqlOjQoEeLIjXKdKlTpVCTSm0alerUp1erYrXKdatXrWCziu0aluzYr2fLojXLdq1btXDTym0bl+7ct3fr4rVr18ABAQf8AhYc+G/hwYYJK07MGLHjw5AJCxhgYMDkypctU9aMeXPmz55Ddx7NuXTmxY9RR268OjVr1ZJFm5YNmnTt2bZpb4b9urfr362Dx85NHLfx28h1V+YNnLlw388BJy8+/bhy68uhO9+uvbv069XDg/8fn7259+jonYunTh67e+7m46eHvt59/fu7z8OfL3+4/fb4sVfZAAQcQACBBiJ4YIELJsigghA+KKGDFDZooYIBCFCAABlu2CGHGoLoYYgflkjiiSOmKOKKHx4AwAAAuAijjDG+WOOMNtKoY4484ujjjUDSWIABARgwZJFHGkmkkkgumeSTTkbZ5JRMVplkhBVieeGEW2bJpZYYosiimCaqWOaYZpIZ4o4/shlkj2+2CaebQkpppZ1QUpnnnXriuSSYXwbq5aBdFhpmmoiiqeiZjKq5IZ1zRirnpHFWWmefmPKp6Z6c+lkkoISCaqigoxrYaKKnLuqoqo9KaqmrkFJ1GqtQnm5aa6eZ4loZqaL2yuuvpq6a6rDCFtuqrLAmi+yytOZ667PORrtrqMCWaq2oxKJqLKvczuqtsq8yq+u40Noqra/Upnstqdly2+67a4L7LbPzAkmutPeaqym666rL76HubguvtseGa3C9CNuY78Ll5hsQADs="
 
 
