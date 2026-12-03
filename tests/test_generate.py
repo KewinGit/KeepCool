@@ -1186,18 +1186,16 @@ class Hardening(Case):
             with self.subTest(make=make.__name__):
                 place = self.project / "keepcool" / "generated"
                 shutil.rmtree(place, ignore_errors=True)
-                if place.is_symlink() or place.exists():
-                    place.rmdir()
                 make(outside, place)
                 with self.assertRaises(OSError):
                     self.plan()
                 self.assertEqual(list(outside.iterdir()), [])
-                place.rmdir()
+                place.unlink() if place.is_symlink() else place.rmdir()
 
     def test_a_link_for_a_folder_of_a_pass_is_not_followed_and_nothing_is_drawn(self) -> None:
         outside = self.outside()
         made = self.plan()
-        junction(outside, self.project / "keepcool" / "generated" / made["id"] / "pass-1")
+        link_folder(outside, self.project / "keepcool" / "generated" / made["id"] / "pass-1")
         with self.assertRaises(OSError):
             self.run_it(made)
         self.assertEqual(list(outside.iterdir()), [])
