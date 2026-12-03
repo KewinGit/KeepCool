@@ -1,0 +1,21 @@
+{
+  "format": "keepcool/starter_models",
+  "version": 1,
+  "models": [
+    {
+      "key": "sdxl-base",
+      "about": "Stable Diffusion XL base 1.0, a general-purpose checkpoint that draws at 1024 pixels. About 6.9 GB.",
+      "file": "sd_xl_base_1.0.safetensors",
+      "folder": "checkpoints",
+      "page": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0",
+      "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors",
+      "sha256": "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b",
+      "bytes": 6938078334,
+      "license": {
+        "name": "openrail++",
+        "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md",
+        "commercial": true
+      }
+    }
+  ]
+}

@@ -33,6 +33,7 @@ SAMPLES = {
         "comfyui": {"url": "http://127.0.0.1:8188", "start_command": None},
         "load": {"wait_above_gpu_percent": 60},
         "projects": [{"path": "/work/game", "models": []}],
+        "models_folder": "/work/comfyui/models",
     },
     "approved": {"commands": [{"project": "/work/game", "run": ["python", "draw.py"], "cwd": ".", "state": "approved", "at": "2026-01-31T09:30:00Z"}]},
     "trustview": {"title": "Commands to approve", "project": "game", "folder": "/work/game", "language": "en", "commands": [{"key": "c1", "run": ["python", "draw.py"]}]},
@@ -62,6 +63,26 @@ SAMPLES = {
                 "created": "2026-01-31T09:00:00Z",
                 "history": [{"at": "2026-01-31T09:00:00Z", "state": "active", "why": "confirmed"}],
             }
+        ]
+    },
+    "starter_models": {
+        "models": [
+            {
+                "key": "sdxl-base",
+                "about": "A general-purpose checkpoint.",
+                "file": "sd_xl_base_1.0.safetensors",
+                "folder": "checkpoints",
+                "page": "https://example.org/models/sdxl",
+                "url": "https://example.org/models/sdxl/resolve/main/sd_xl_base_1.0.safetensors",
+                "sha256": "a" * 64,
+                "bytes": 1234,
+                "license": {"name": "openrail++", "url": "https://example.org/license", "commercial": True},
+            }
+        ]
+    },
+    "models": {
+        "models": [
+            {"file": "sd_xl_base_1.0.safetensors", "folder": "checkpoints", "sha256": "b" * 64, "bytes": 1234, "mtime_ns": 1767000000000000000, "downloaded": True, "downloaded_at": "2026-01-31T09:30:00Z"}
         ]
     },
     "starter": {
@@ -1128,6 +1149,136 @@ class RecipeKind(Case):
         document = {"format": "keepcool/recipe", "version": 1, "family": "potions", "workflow": "text-to-image", "seeds": [1], "subjects": [{"name": "x", "prompt": "y"}]}
         self.put(document)
         self.assertEqual(formats.read(self.path, "recipe")["subjects"], [{"name": "x", "prompt": "y"}])
+
+
+class Models(Case):
+    def model(self, **changes: object) -> dict:
+        return {**SAMPLES["starter_models"]["models"][0], **changes}
+
+    def test_a_model_that_is_whole_has_no_problem(self) -> None:
+        self.assertEqual(formats.model_problems(self.model(), complete=True), [])
+        self.assertEqual(formats.model_problems({"file": "x.gguf", "folder": "unet/flux"}), [])
+
+    def test_a_model_needs_a_file_and_a_folder_and_nothing_else(self) -> None:
+        self.assertEqual(formats.model_problems({}), ['field "file" is missing', 'field "folder" is missing'])
+        self.assertEqual(formats.model_problems("sdxl"), ["a model must be an object, found a string"])
+
+    def test_a_complete_model_also_needs_what_downloading_it_takes(self) -> None:
+        problems = formats.model_problems({"file": "x.safetensors", "folder": "loras"}, complete=True)
+        self.assertEqual(problems, [f'field "{name}" is missing' for name in ("url", "sha256", "bytes", "license")])
+
+    def test_a_file_name_stays_one_plain_name(self) -> None:
+        bad = ("../x.safetensors", "a/b.safetensors", "a\\b.safetensors", "C:x.safetensors", "x:y.safetensors", "", " x.safetensors", "x.safetensors ", "x\x00.safetensors")
+        bad += ("con.safetensors", "NUL.safetensors", "lpt1.gguf", "a*b.gguf", "a?.gguf", 'a".gguf', "a|b.gguf", "a<b.gguf", "x" * 201 + ".gguf", None, 7, ["x.gguf"])
+        for file in bad:
+            with self.subTest(file=file):
+                self.assertTrue([p for p in formats.model_problems(self.model(file=file)) if p.startswith('field "file"')])
+
+    def test_a_folder_is_a_relative_path_of_plain_names(self) -> None:
+        for folder in ("checkpoints", "unet/flux", "a b/c", "loras/.hidden"):
+            with self.subTest(folder=folder):
+                self.assertEqual(formats.model_problems(self.model(folder=folder)), [])
+        bad = ("", "/etc", "a//b", "a/", "../x", "a/../b", ".", "a/./b", "C:/x", "C:", "a\\b", "x/con", "a/aux.d", "a/b ", "a/b.", None, 3)
+        for folder in bad:
+            with self.subTest(folder=folder):
+                self.assertTrue([p for p in formats.model_problems(self.model(folder=folder)) if p.startswith('field "folder"')])
+
+    def test_only_files_that_hold_numbers_are_models(self) -> None:
+        for file in ("a.SafeTensors", "a.gguf", "A.GGUF"):
+            self.assertEqual(formats.model_problems(self.model(file=file)), [], file)
+        for file in ("a.ckpt", "a.PT", "a.pth", "a.bin"):
+            with self.subTest(file=file):
+                (problem,) = formats.model_problems(self.model(file=file))
+                self.assertIn("can run code", problem)
+                self.assertIn(".safetensors", problem)
+        (problem,) = formats.model_problems(self.model(file="a.exe"))
+        self.assertIn("must end in .safetensors or .gguf", problem)
+
+    def test_an_address_is_https_with_a_host_and_no_secret(self) -> None:
+        for url in ("http://example.org/x", "ftp://example.org/x", "example.org/x", "https://", "https://u:p@example.org/x", "https://example.org/a b", "https://example.org:abc/x", 5):
+            with self.subTest(url=url):
+                self.assertTrue([p for p in formats.model_problems(self.model(url=url)) if p.startswith('field "url"')])
+        self.assertEqual(formats.model_problems(self.model(url="http://127.0.0.1:80/x"), schemes=("https", "http")), [])
+        self.assertTrue(formats.model_problems(self.model(page="javascript:alert(1)")))
+
+    def test_the_fingerprint_is_64_hexadecimal_digits_and_the_size_a_positive_whole_number(self) -> None:
+        for sha in ("a" * 63, "a" * 65, "g" * 64, 5, None, "A" * 64 + "\n"):
+            with self.subTest(sha=sha):
+                self.assertTrue([p for p in formats.model_problems(self.model(sha256=sha)) if "sha256" in p])
+        self.assertEqual(formats.model_problems(self.model(sha256="A" * 64)), [])
+        for size in (0, -1, 1.5, "10", True, None):
+            with self.subTest(size=size):
+                self.assertTrue([p for p in formats.model_problems(self.model(bytes=size)) if '"bytes"' in p])
+
+    def test_a_licence_has_a_name_and_says_if_it_is_commercial(self) -> None:
+        for license in ({"name": "mit"}, {"name": "x", "commercial": None}, {"name": "x", "commercial": False, "url": "https://example.org/l"}):
+            self.assertEqual(formats.model_problems(self.model(license=license)), [], license)
+        for license in ("mit", {}, {"name": ""}, {"name": "x", "commercial": "no"}, {"name": "x", "commercial": 0}, {"name": "x", "url": "file:///l"}, None):
+            with self.subTest(license=license):
+                self.assertTrue([p for p in formats.model_problems(self.model(license=license)) if '"license"' in p])
+
+    def test_every_problem_of_a_model_is_told_at_once(self) -> None:
+        self.assertEqual(len(formats.model_problems({"file": "a.bin", "folder": "..", "url": "x", "sha256": "1", "bytes": 0, "license": 3})), 6)
+
+    def test_the_config_of_a_project_keeps_its_models_as_they_are(self) -> None:
+        odd = [{"file": "../x.ckpt"}, "not a model", 4]
+        formats.write(self.path, "config", {"models": odd})
+        self.assertEqual(formats.read(self.path, "config")["models"], odd)  # models.py tells what is wrong with each, a project is not refused for it
+
+    def test_the_machine_says_where_comfyui_keeps_its_models(self) -> None:
+        self.put(self.stored("machine", models_folder=5))
+        self.refused("machine", '"models_folder"', "a string")
+
+    def test_a_starter_model_is_complete_and_has_a_key(self) -> None:
+        for change, fragment in (
+            ({"key": None}, '"key" is missing'),
+            ({"file": "x.ckpt"}, "can run code"),
+            ({"url": "http://example.org/x"}, '"url"'),
+            ({"about": 3}, '"about"'),
+        ):
+            with self.subTest(change=change):
+                self.put(self.stored("starter_models", models=[self.model(**change)]))
+                self.refused("starter_models", fragment)
+        for name in ("url", "sha256", "bytes", "license"):
+            with self.subTest(missing=name):
+                entry = self.model()
+                del entry[name]
+                self.put(self.stored("starter_models", models=[entry]))
+                self.refused("starter_models", f'"{name}" is missing')
+
+    def test_two_starter_models_cannot_share_a_key(self) -> None:
+        self.put(self.stored("starter_models", models=[self.model(), self.model(file="b.gguf")]))
+        self.refused("starter_models", '"sdxl-base"', "2 times")
+
+    def test_the_models_of_a_machine_say_what_was_computed_of_each(self) -> None:
+        known = SAMPLES["models"]["models"][0]
+        for change, fragment in (
+            ({"sha256": "x"}, '"sha256"'),
+            ({"bytes": -1}, '"bytes"'),
+            ({"mtime_ns": 1.5}, '"mtime_ns"'),
+            ({"downloaded": "yes"}, '"downloaded"'),
+            ({"downloaded_at": "yesterday"}, '"downloaded_at"'),
+            ({"folder": "../x"}, '"folder"'),
+            ({"file": "a/b"}, '"file"'),
+        ):
+            with self.subTest(change=change):
+                self.put(self.stored("models", models=[{**known, **change}]))
+                self.refused("models", '"models"[0]', fragment)
+        for name in ("file", "folder", "sha256", "bytes", "mtime_ns", "downloaded"):
+            with self.subTest(missing=name):
+                self.put(self.stored("models", models=[{k: v for k, v in known.items() if k != name}]))
+                self.refused("models", f'"{name}"')
+
+    def test_a_model_known_twice_is_refused_and_one_that_was_not_downloaded_by_keepcool_is_fine(self) -> None:
+        known = SAMPLES["models"]["models"][0]
+        self.put(self.stored("models", models=[known, {**known, "sha256": "c" * 64}]))
+        self.refused("models", "again", '"models"[0]')
+        formats.write(self.path, "models", {"models": [{k: v for k, v in known.items() if k != "downloaded_at"} | {"downloaded": False}]})
+
+    def test_the_starter_models_that_ship_with_the_plugin_are_sound(self) -> None:
+        shipped = Path(formats.__file__).with_name("starter_models.json")
+        keys = [entry["key"] for entry in formats.read(shipped, "starter_models")["models"]]
+        self.assertEqual(keys, ["sdxl-base"])
 
 
 if __name__ == "__main__":

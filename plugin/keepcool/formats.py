@@ -575,6 +575,169 @@ def votes_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+#: What a model file may be. A checkpoint saved in the old pickled way (.ckpt, .pt, .pth, .bin) can run code when ComfyUI
+#: loads it, so those are never downloaded; .safetensors and .gguf hold numbers only.
+MODEL_EXTENSIONS = (".safetensors", ".gguf")
+UNSAFE_EXTENSIONS = (".ckpt", ".pt", ".pth", ".bin")
+
+#: The fields that describe a model in keepcool.json: where it goes, where it comes from, what it must be and its licence.
+MODEL_FIELDS = ("file", "folder", "url", "page", "sha256", "bytes", "license")
+
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
+_NAME_CHARACTERS = re.compile(r'[<>:"|?*\\/\x00-\x1f\x7f]')
+_RESERVED_NAME = re.compile(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?\Z", re.IGNORECASE)
+_LONGEST_NAME = 200
+
+
+def name_problem(name: Any) -> "str | None":
+    """What is wrong with one name in a path, a file or a folder: it must be the same thing on every system."""
+    if not isinstance(name, str) or not name:
+        return f"must be a text with something in it, found {_show(name)}"
+    if _NAME_CHARACTERS.search(name):
+        return f'{_show(name)} has a character that cannot be in a name here: a separator, ":", one of < > " | ? *, or a control character'
+    if name != name.strip() or name.endswith("."):
+        return f"{_show(name)} starts or ends with a space, or ends with a dot, which Windows drops, so it is not the name it looks like"
+    if _RESERVED_NAME.match(name):
+        return f"{_show(name)} is a name that Windows keeps for devices"
+    if len(name) > _LONGEST_NAME:
+        return f"is longer than {_LONGEST_NAME} characters"
+    return None
+
+
+def model_file_problem(file: Any) -> "str | None":
+    """A model file is one plain name, and a kind of file that holds numbers and cannot run code."""
+    problem = name_problem(file)
+    if problem:
+        return problem
+    lowered = file.lower()
+    for extension in UNSAFE_EXTENSIONS:
+        if lowered.endswith(extension):
+            return (
+                f"is a {extension} file, which can run code when it is loaded: KeepCool does not download these. "
+                "Look for a " + " or ".join(MODEL_EXTENSIONS) + " version of the model"
+            )
+    if not lowered.endswith(MODEL_EXTENSIONS):
+        return "must end in " + " or ".join(MODEL_EXTENSIONS) + f", found {_show(file)}"
+    return None
+
+
+def model_folder_problem(folder: Any) -> "str | None":
+    """A model folder is a path inside the models folder: plain names, separated by "/", none of them a way up or out."""
+    if not isinstance(folder, str) or not folder:
+        return f"must be a text with something in it, like \"checkpoints\", found {_show(folder)}"
+    if "\\" in folder:
+        return f'must use "/" between names, found {_show(folder)}'
+    for name in folder.split("/"):
+        problem = name_problem(name) if name else f'{_show(folder)} has an empty name in it: a "/" at the start or the end, or two in a row'
+        if problem:
+            return problem
+    return None
+
+
+def _address_problem(value: Any, schemes: "tuple[str, ...]") -> "str | None":
+    if not isinstance(value, str):
+        return f"must be a text, found {_spell(value)}"
+    try:
+        parts = urlsplit(value)
+        parts.port  # reading the port refuses one that is not a number
+        usable = (
+            parts.scheme in schemes
+            and bool(parts.hostname)
+            and parts.username is None
+            and parts.password is None
+            and not any(character <= " " or character == "\x7f" for character in value)
+        )
+    except ValueError:
+        usable = False
+    if usable:
+        return None
+    starts = " or ".join(scheme + "://" for scheme in schemes)
+    return f"must be an address that starts with {starts}, names a host, and has no name, password or space in it, found {_show(value)}"
+
+
+def _license_problems(license: Any) -> list[str]:
+    if not isinstance(license, dict):
+        return [f'field "license" must be an object, found {_spell(license)}']
+    problems = []
+    if not _has_text(license.get("name")):
+        problems.append('field "license" needs a "name", like "openrail++"')
+    if "url" in license:
+        problem = _address_problem(license["url"], ("https", "http"))
+        problems += [f'field "license": "url" {problem}'] if problem else []
+    if "commercial" in license and license["commercial"] is not None and type(license["commercial"]) is not bool:
+        problems.append(f'field "license": "commercial" must be true, false or null (not known), found {_show(license["commercial"])}')
+    return problems
+
+
+def model_problems(entry: Any, *, schemes: "tuple[str, ...]" = ("https",), complete: bool = False) -> list[str]:
+    """Everything wrong with one model a project needs, in words; empty if it is fine.
+
+    A model has a file and a folder. What is needed to download it, and to know that what was downloaded is the model, is
+    the url, the sha256 and the size in bytes; the licence says what may be done with what it makes. These are optional
+    here, because a model that a person placed by hand needs none of them, unless complete is true. schemes are the
+    schemes a url may start with.
+    """
+    if not isinstance(entry, dict):
+        return [f"a model must be an object, found {_spell(entry)}"]
+    problems = []
+    for name, check in (("file", model_file_problem), ("folder", model_folder_problem)):
+        if name not in entry:
+            problems.append(f'field "{name}" is missing')
+        elif check(entry[name]):
+            problems.append(f'field "{name}" {check(entry[name])}')
+    for name in ("url", "page"):
+        if name in entry and _address_problem(entry[name], schemes if name == "url" else ("https", "http")):
+            problems.append(f'field "{name}" {_address_problem(entry[name], schemes if name == "url" else ("https", "http"))}')
+    if "sha256" in entry and not (isinstance(entry["sha256"], str) and _SHA256.match(entry["sha256"])):
+        problems.append(f'field "sha256" must be 64 hexadecimal digits, found {_show(entry["sha256"])}')
+    if "bytes" in entry and not (type(entry["bytes"]) is int and entry["bytes"] > 0):
+        problems.append(f'field "bytes" must be a whole number of bytes, more than 0, found {_show(entry["bytes"])}')
+    if "license" in entry:
+        problems += _license_problems(entry["license"])
+    if complete:
+        problems += [f'field "{name}" is missing' for name in ("url", "sha256", "bytes", "license") if name not in entry]
+    return problems
+
+
+def _starter_models_problem(document: dict) -> "str | None":
+    """Each starter model is complete, has a key that names it, and no key is there twice."""
+    problems, keys = [], {}
+    for position, entry in enumerate(document["models"]):
+        found = [] if _has_text(entry.get("key")) else ['field "key" is missing: it names the model, like "sdxl-base"']
+        if _has_text(entry.get("key")):
+            keys.setdefault(entry["key"], []).append(position)
+        found += model_problems(entry, complete=True)
+        if "about" in entry and not isinstance(entry["about"], str):
+            found.append(f'field "about" must be a text, found {_spell(entry["about"])}')
+        if found:
+            problems.append(f"starter model {_label(position, entry.get('key'), _has_text(entry.get('key')))}: " + "; ".join(found))
+    problems += [f'starter key {_show(key)} is used {len(places)} times' for key, places in keys.items() if len(places) > 1]
+    return "; ".join(problems) or None
+
+
+def _known_models_problem(document: dict) -> "str | None":
+    """Each model that this machine knows says where it is and what was computed of it; no model is there twice."""
+    problems, seen = [], {}
+    for position, entry in enumerate(document["models"]):
+        found = [f'field "{name}" {problem}' for name, check in (("file", name_problem), ("folder", model_folder_problem)) if (problem := check(entry.get(name)))]
+        if not (isinstance(entry.get("sha256"), str) and _SHA256.match(entry["sha256"])):
+            found.append(f'field "sha256" must be 64 hexadecimal digits, found {_show(entry.get("sha256"))}')
+        for name in ("bytes", "mtime_ns"):
+            if not (type(entry.get(name)) is int and entry[name] >= 0):
+                found.append(f'field "{name}" must be a whole number from 0 up, found {_show(entry.get(name))}')
+        if type(entry.get("downloaded")) is not bool:
+            found.append(f'field "downloaded" must be true or false, found {_show(entry.get("downloaded"))}')
+        if "downloaded_at" in entry and not _is_timestamp(entry["downloaded_at"]):
+            found.append(f'field "downloaded_at" must be {_spell_type("timestamp")}, found {_show(entry["downloaded_at"])}')
+        if found:
+            problems.append(f'"models"[{position}]: ' + "; ".join(found))
+        elif (entry["folder"], entry["file"]) in seen:
+            problems.append(f'"models"[{position}] is {_show(entry["folder"] + "/" + entry["file"])} again, the same as "models"[{seen[(entry["folder"], entry["file"])]}]')
+        else:
+            seen[(entry["folder"], entry["file"])] = position
+    return "; ".join(problems) or None
+
+
 def _config_problem(document: dict) -> "str | None":
     """The counts of rounds, which are asked for as a whole number of at least one."""
     problems = [
@@ -815,7 +978,7 @@ KINDS: dict[str, Kind] = {
             check=_config_problem,
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
-        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array"}, object_lists=("projects",)),
+        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string"}, object_lists=("projects",)),
         # approved.json in the user's .keepcool folder: the commands of projects that a person has said yes or no to.
         Kind("approved", 1, required={"commands": "array"}, object_lists=("commands",)),
         # data.json next to the page where commands are approved: the commands, with what each is for.
@@ -939,6 +1102,11 @@ KINDS: dict[str, Kind] = {
             object_lists=("subjects",),
             check=recipe_problem,
         ),
+        # starter_models.json in the plugin: models to offer to a project, each complete: where to get it, what it must be.
+        Kind("starter_models", 1, required={"models": "array"}, object_lists=("models",), check=_starter_models_problem),
+        # models.json in the user's .keepcool folder: the models known on this machine, with the fingerprint computed once, the
+        # size and time of the file when it was computed, and whether KeepCool downloaded it.
+        Kind("models", 1, required={"models": "array"}, object_lists=("models",), check=_known_models_problem),
         # The list a project command may write next to its images: subject, family, frames with their durations, scene.
         Kind("sources", 1, required={"items": "array"}, object_lists=("items",)),
         # drafts/<page id>.json in the user's .keepcool folder: the choices not sent yet, as the page server last got them.
