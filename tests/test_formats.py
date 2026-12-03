@@ -226,6 +226,7 @@ SAMPLES = {
         "evidence": [{"round": "potions-02", "item": "red-potion-1"}],
         "contradicts": [{"rule": "r-002", "text": "It asks for a heavy outline."}],
         "taste": [{"id": "k1", "file": "keepcool/styles/icons-16.json", "field": "look.outline", "before": "bold", "after": "thin"}],
+        "proposed": {"text": "Thin outlines.", "scope": {"level": "family", "name": "potions"}, "acts": {"as": "prompt", "prompt": "thin outline"}, "defect": "thick outline"},
         "pending": {"rule": {"decision": "none"}},
         "answer": {"rule": {"decision": "none"}, "problems": []},
         "answered": "2026-01-31T11:00:00Z",

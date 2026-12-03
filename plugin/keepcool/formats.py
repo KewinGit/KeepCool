@@ -1119,7 +1119,7 @@ KINDS: dict[str, Kind] = {
                 "contradicts": "array",
                 "taste": "array",
             },
-            optional={"rule": "string", "pending": "object", "answer": "object", "answered": "timestamp"},
+            optional={"rule": "string", "proposed": "object", "pending": "object", "answer": "object", "answered": "timestamp"},
             choices={"state": PROPOSAL_STATES},
             object_lists=("scopes", "acts", "evidence", "contradicts", "taste"),
             check=proposal_problem,
