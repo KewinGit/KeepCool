@@ -244,10 +244,10 @@ class Draft(Case):
         self.assertEqual((self.state()["draft"], self.state()["revision"]), (None, 0))
         status, body, _ = self.call("POST", "/api/draft", self.signed(draft={"red-potion-1": "like"}))
         self.assertEqual((status, body["revision"]), (200, 1))
-        status, body, _ = self.call("POST", "/api/draft", self.signed(draft={"red-potion-1": "reject", "note": "già vista"}))
+        status, body, _ = self.call("POST", "/api/draft", self.signed(draft={"red-potion-1": "reject", "note": "déjà vu"}))
         self.assertEqual((status, body["revision"]), (200, 2))
         seen_elsewhere = self.state()
-        self.assertEqual((seen_elsewhere["draft"], seen_elsewhere["revision"]), ({"red-potion-1": "reject", "note": "già vista"}, 2))
+        self.assertEqual((seen_elsewhere["draft"], seen_elsewhere["revision"]), ({"red-potion-1": "reject", "note": "déjà vu"}, 2))
 
     def test_the_draft_is_also_on_disk_and_not_among_the_page_files(self) -> None:
         self.call("POST", "/api/draft", self.signed(draft={"red-potion-1": "like"}))
