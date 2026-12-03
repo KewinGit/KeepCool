@@ -29,7 +29,44 @@ claude plugin marketplace add /path/to/this/clone
 claude plugin install keepcool@keepcool
 ```
 
-## Layout
+## First use
+
+Open Claude Code in your project and ask for what you need, in your language:
+
+1. "Set up KeepCool here." It makes the folder `keepcool/` and offers the
+   starter rules. Nothing else in the project is touched.
+2. "I want to judge the icons in `out/icons`." It makes a round and gives you
+   the address of a page. You like, reject, or mark what is almost right; on a
+   phone screen too. The page stays open for three days.
+3. "I answered." It collects your choices, keeps what you approved in
+   `keepcool/approved/`, and starts on the corrections you asked for.
+4. When the same defect comes back three times, it proposes a rule on a page.
+   The rule counts only if you accept it there.
+
+To draw pictures you need [ComfyUI](https://github.com/comfyanonymous/ComfyUI)
+on this machine or on one you reach with SSH: ask "set up image generation".
+Nothing is downloaded or drawn before your yes to the exact list.
+
+## What you approve, and what that covers
+
+A project can name commands: to draw its pictures, check them, or carry an
+approved one into the product. A command runs only after you approved its
+exact line on a local page, and is asked again when the line changes.
+
+**An approval covers the line, not the scripts it starts.** If you open a
+project made by somebody else, read those scripts before you approve a line
+that runs them.
+
+## What is where
+
+| Place | What it holds | In git |
+|---|---|---|
+| `keepcool/keepcool.json`, `rules.json`, `styles/`, `recipes/`, `workflows/` | the settings, the rules, how pictures are made | yes |
+| `keepcool/votes/`, `keepcool/approved/` | what you chose, and the approved pictures | yes |
+| `keepcool/rounds/`, `keepcool/generated/` | working copies, which can be cleaned | no |
+| `.keepcool` in your home folder | this machine: approved commands, open pages, where ComfyUI is | never |
+
+## Layout of this repository
 
 | Path | What it holds |
 |---|---|
@@ -39,7 +76,8 @@ claude plugin install keepcool@keepcool
 
 ## Requirements
 
-Python 3.10 or newer. The core uses the standard library only.
+Python 3.10 or newer. The core uses the standard library only. Pixel art uses
+Pillow and NumPy, put in a folder of their own only after your yes.
 
 ## Tests
 
@@ -49,5 +87,7 @@ python -m unittest discover -s tests -t .
 
 ## License
 
-[MIT](LICENSE). KeepCool talks to ComfyUI over the network and contains none
-of its code. Models are never part of this repository.
+[MIT](LICENSE). KeepCool talks to ComfyUI (GPL-3.0) over the network and
+contains none of its code. Pillow (MIT-CMU) and NumPy (BSD-3-Clause) are
+installed from PyPI and are not part of this repository; neither are models,
+each of which has a licence of its own that is shown before a download.
