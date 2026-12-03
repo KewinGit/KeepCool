@@ -1247,13 +1247,13 @@ def _carried(old: dict) -> dict:
 def _kept(root: Path, round_folder: Path, old: dict, into: Path, family: str) -> dict:
     """An item that is not redone, as it was: its files copied next to the new pictures, its origin as it was."""
 
-    def copied(name: str) -> str:
+    def copied(name: str, prefix: str = "") -> str:
         source = (round_folder / name).resolve()
         if not source.is_relative_to(round_folder.resolve()) or not source.is_file():
             raise GenerateError(f'the file of "{old["id"]}" is not in the round any more: {name}.')
         if source.suffix.lower() not in rounds.FILES:
             raise GenerateError(f'the file of "{old["id"]}" is not a kind of file that a round has: {name}.')
-        target = into / f"{old['id']}-{Path(name).name}" if "frames" not in old else into / old["id"] / Path(name).name
+        target = into / f"{old['id']}-{prefix}{Path(name).name}" if "frames" not in old else into / old["id"] / Path(name).name
         inside.copy(root, source, target)
         return target.relative_to(into.parent).as_posix()
 
@@ -1263,7 +1263,7 @@ def _kept(root: Path, round_folder: Path, old: dict, into: Path, family: str) ->
     else:
         entry["file"] = copied(old["file"])
         if old.get("large"):
-            entry["large"] = copied(old["large"])
+            entry["large"] = copied(old["large"], "large-")  # its name differs from the small one's, whose folder it no longer is
     if isinstance(old.get("origin"), dict):
         entry["origin"] = {name: value for name, value in old["origin"].items() if name != "file"}
     return entry

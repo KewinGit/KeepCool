@@ -49,11 +49,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import approvals, comfy, formats, generate, inside, pictures, recipes, review, rounds, server
+from . import approvals, comfy, formats, generate, inside, pictures, recipes, remote, review, rounds, server
 from . import votes as votes_module
 
 #: How many pictures a correction draws, at most, whatever is asked.
 MOST_IMAGES = 4
+
+#: The largest file of a round that is read to be compared with a picture.
+MOST_BYTES = 100 * 1024 * 1024
 
 #: The model works on pictures whose sides are multiples of this.
 SIDE_MULTIPLE = 8
@@ -118,8 +121,18 @@ def _picture_file(project: Path, name: str) -> "tuple[Path, str]":
     return found, kind
 
 
+def _round_file(folder: Path, name: Any) -> Path:
+    """A file that round.json names: a regular file inside the folder of the round, no link, not a network or device name, not huge. ValueError otherwise."""
+    path = folder / name if isinstance(name, str) else None
+    if path is None or not formats.is_project_path(name) or inside.is_link(path) or not path.resolve().is_relative_to(folder.resolve()) or not path.is_file() or path.stat().st_size > MOST_BYTES:
+        raise ValueError(f"{name}: not a file inside the round")
+    return path
+
+
 def known_origin(project: Path, content: bytes) -> "dict | None":
-    """What the project knows of a picture with exactly this content: {"origin", "subject", "family", "found"}, or None.
+    """What the project knows of a picture with exactly this content: {"origin", "subject", "family", "found", "large"}, or None.
+
+    "large" is the path of the large version that was kept with it (pixel art), or None.
 
     The approved pictures are looked at first, then the items of the rounds, the newest round first.
     """
@@ -136,7 +149,7 @@ def known_origin(project: Path, content: bytes) -> "dict | None":
             except (ValueError, OSError):
                 same = False
             if same:
-                return {"origin": entry.get("origin") or {}, "subject": entry["subject"], "family": entry["family"], "found": f"approved {entry['id']}"}
+                return {"origin": entry.get("origin") or {}, "subject": entry["subject"], "family": entry["family"], "found": f"approved {entry['id']}", "large": _large_of(lambda name: approvals._file_in(project, name), entry.get("files", {}).get("large"))}
     folders = sorted((project / "keepcool" / "rounds").glob("*/round.json"), key=lambda path: path.stat().st_mtime, reverse=True)
     for path in folders:
         try:
@@ -147,12 +160,22 @@ def known_origin(project: Path, content: bytes) -> "dict | None":
             names = [item.get("file")] + [frame.get("file") for frame in item.get("frames") or [] if isinstance(frame, dict)]
             for name in names:
                 try:
-                    same = isinstance(name, str) and _digest((path.parent / name).read_bytes()) == wanted
+                    same = isinstance(name, str) and _digest(_round_file(path.parent, name).read_bytes()) == wanted
                 except (ValueError, OSError):
                     same = False
                 if same:
-                    return {"origin": item.get("origin") or {}, "subject": item["subject"], "family": document["family"], "found": f"round {document['round']} item {item['id']}"}
+                    return {"origin": item.get("origin") or {}, "subject": item["subject"], "family": document["family"], "found": f"round {document['round']} item {item['id']}", "large": _large_of(lambda name: _round_file(path.parent, name), item.get("large"))}
     return None
+
+
+def _large_of(find: "Callable[[Any], Path]", name: Any) -> "Path | None":
+    """The path of a kept large picture, or None if there is none or it cannot be used."""
+    if not name:
+        return None
+    try:
+        return find(name)
+    except (ValueError, OSError):
+        return None
 
 
 # Opening
@@ -195,6 +218,10 @@ def open_picture(
                 content = approvals._file_in(root, listed["file"]).read_bytes()
                 files.append((f"picture{_suffix(content, listed['file'])}", content))
                 item["file"] = files[0][0]
+                if listed.get("large"):
+                    kept = approvals._file_in(root, listed["large"])
+                    files.append((f"large{kept.suffix.lower()}", kept.read_bytes()))
+                    item["large"] = files[-1][0]
         except (ValueError, OSError) as error:
             raise FixError(f'the approved item "{approved}" cannot be opened: {error}') from None
         shown = entry["subject"]
@@ -206,6 +233,9 @@ def open_picture(
         known = known_origin(root, content)
         if known:
             item = {"subject": known["subject"], "family": known["family"], "origin": known["origin"], "file": files[0][0]}
+            if known.get("large"):
+                files.append((f"large{known['large'].suffix.lower()}", known["large"].read_bytes()))
+                item["large"] = files[-1][0]
         else:
             subject = rounds._TRY.sub("", path.stem) or path.stem
             item = {"subject": subject, "family": None, "origin": {"from": "file", "path": path.relative_to(root).as_posix()}, "file": files[0][0]}
@@ -438,7 +468,11 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
         if one["how"] == "command":
             one["command"] = {name: origin[name] for name in ("name", "run") if name in origin}
         found.append(one)
-    return {"round": round_name, "kind": document["kind"], "family": document["family"], "items": found}
+    try:
+        where = recipes.load_workflow(root, "retouch")[1]
+    except (recipes.RecipeError, formats.FormatError, OSError):
+        where = None
+    return {"round": round_name, "kind": document["kind"], "family": document["family"], "retouch_workflow": where, "items": found}
 
 
 def _how(item: dict, origin: dict, marked: bool, retouch: "str | None") -> "tuple[str, str]":
@@ -490,12 +524,14 @@ def retouch(
     feather: int = DEFAULT_FEATHER,
     seed: "int | None" = None,
     keep_server: "bool | None" = None,
+    confirmed: bool = False,
     home: "str | Path | None" = None,
     say: "Callable[[str], None]" = _say,
 ) -> dict:
     """Draws again the marked part of an item, images times (1 to 4), and makes the round that corrects round_name with the results.
 
-    The person asked for the correction in the page ("almost"), so no other yes is needed; the number of pictures is never more than
+    The marks in the votes file prove nothing about who asked (a project can ship them), so confirmed must be True: the caller
+    passes it only after the person said yes, in the conversation, to this number of pictures. The number is never more than
     MOST_IMAGES, and the result says how many were made. Each picture is the original outside the mask. keep_server False stops the
     server at the end if this run started it; the default leaves it as it is.
     """
@@ -505,6 +541,8 @@ def retouch(
         raise FixError("--denoise is how far the marked part may move from what it was, above 0 and at most 1.")
     if seed is not None and (type(seed) is not int or not 0 <= seed <= formats.LARGEST_SEED - images):
         raise FixError(f"--seed is a whole number from 0 to {formats.LARGEST_SEED - images}.")
+    if confirmed is not True:
+        raise FixError(f"a retouch draws {images} new picture(s) with the workflow of this project: ask the person if they want that many, and only when they have said yes pass --yes-from-person.")
     root = _project(project)
     folder, document, voted = _answered(root, round_name, home)
     item = next((each for each in document["items"] if each["id"] == item_id), None)
@@ -526,7 +564,10 @@ def retouch(
     problem = _retouch_problem(root)
     if problem:
         raise FixError(f"cannot retouch: {problem}.")
-    original = pictures.read(_file_of(folder, item, 0).read_bytes())
+    sent = _file_of(folder, item, 0).read_bytes()
+    if sent[:8] == b"\x89PNG\r\n\x1a\n" and sent[24:25] == b"\x10":
+        raise FixError(f'"{item_id}" is a PNG with 16 bits for each colour: it would come back with 8, everywhere, and not the original outside the mask. Make it 8 bits first.')
+    original = pictures.read(sent)
     mask = mask_of(original.width, original.height, marks, grow, feather)
     if not any(mask):
         raise FixError("the marks leave nothing of the picture to change.")
@@ -540,7 +581,7 @@ def retouch(
     except recipes.RecipeError as error:
         raise FixError(f"cannot retouch with the origin of this picture: {error}") from None
     try:
-        client, started = server.ensure(home)
+        client, started = (remote.ensure if remote.in_use(home) else server.ensure)(home)
     except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError) as error:
         raise FixError(f"ComfyUI cannot be reached or started: {error}") from None
     say("ComfyUI was not running: it was started for this correction" if started else "ComfyUI is running already: it is used as it is")
@@ -548,11 +589,9 @@ def retouch(
         return _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say)
     finally:
         if started and keep_server is False:
-            try:
-                server.stop(home)
-                say("ComfyUI, which this correction started, was stopped")
-            except server.ServerError as error:
-                say(f"ComfyUI could not be stopped: {error}")
+            ended = generate._end_server(home, {"server": {"started": True}}, False, say)
+            if not ended["stopped"]:
+                say(f"ComfyUI could not be stopped: {ended['why']}")
 
 
 def _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say) -> dict:  # noqa: ANN001
@@ -574,8 +613,9 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
     except comfy.ComfyError as error:
         raise FixError(f"ComfyUI did not take the picture: {error}") from None
     made, failed, entries = [], [], []
+    identifiers = _try_ids(item["id"], {each["id"] for each in document["items"]}, len(seeds))
     for number, seed in enumerate(seeds):
-        identifier = item["id"] if number == 0 else f"{item['id']}-{number + 1}"
+        identifier = identifiers[number]
         job = _job(origin, identifier, seed, words, bad, denoise, names[0], names[1], found)
         queued = None
         try:
@@ -618,7 +658,7 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
     if not made:
         raise FixError("no picture was made: " + "; ".join(f"seed {each['seed']}: {each['reason']}" for each in failed))
     formats.write(inside.place(root, work / "sources.json"), "sources", {"items": entries, "created": formats.timestamp()})
-    corrected = rounds.create(root, kind=document["kind"], source={"folder": work.relative_to(root).as_posix(), "family": document["family"]}, family=document["family"], corrects=round_name, home=home)
+    corrected = rounds.create(root, kind=document["kind"], source={"folder": work.relative_to(root).as_posix(), "family": document["family"]}, family=document["family"], corrects=round_name, only=[item["id"]], home=home)
     _restore_origins(root, corrected, {each["id"]: each["origin"] for each in entries})
     return {
         "round": corrected.name,
@@ -632,6 +672,18 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
         "server": {"started_by_this_run": started, "left_running": not (started and keep_server is False)},
         "next": f'open its page: review open --round {corrected.name} --title "..."; it shows each picture next to what it was',
     }
+
+
+def _try_ids(identifier: str, taken: "set[str]", count: int) -> "list[str]":
+    """The ids of the new tries: the id of the item, then <id>-2, <id>-3 ... that no item of the round has, short enough to fit with the number."""
+    found = [identifier]
+    number = 2
+    while len(found) < count:
+        candidate = f"{identifier[:50]}-{number}"
+        number += 1
+        if candidate not in taken and candidate not in found:
+            found.append(candidate)
+    return found
 
 
 def _workflow(project: Path) -> dict:
@@ -668,6 +720,7 @@ def main(arguments: "list[str] | None" = None) -> int:
             one.add_argument("--grow", type=int, default=DEFAULT_GROW, help="pixels the marks are made larger by")
             one.add_argument("--feather", type=int, default=DEFAULT_FEATHER, help="pixels of soft edge round the marked part")
             one.add_argument("--seed", type=int, help="the first seed; the others follow it")
+            one.add_argument("--yes-from-person", action="store_true", help="the person has said yes, in the conversation, to this many pictures (required)")
             stop = one.add_mutually_exclusive_group()
             stop.add_argument("--keep-server", action="store_true", help="leave ComfyUI running (the default)")
             stop.add_argument("--stop-server", action="store_true", help="stop ComfyUI at the end if this command started it")
@@ -681,7 +734,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         else:
             result = retouch(
                 options.project, options.round, options.item, options.images, prompt=options.prompt, negative=options.negative, denoise=options.denoise,
-                grow=options.grow, feather=options.feather, seed=options.seed, keep_server=False if options.stop_server else None, home=home,
+                grow=options.grow, feather=options.feather, seed=options.seed, keep_server=False if options.stop_server else None, confirmed=options.yes_from_person, home=home,
             )
         print(json.dumps(result))
     except (OSError, ValueError) as error:  # FixError, RoundError, FormatError, ReviewError and RecipeError are ValueErrors

@@ -601,6 +601,7 @@ def create(
     family: "str | None" = None,
     label: "str | None" = None,
     corrects: "str | None" = None,
+    only: "list[str] | None" = None,
     allowed: "Callable[[dict], bool]" = lambda command: False,
     replaces: "str | None" = None,
     redone: "dict | None" = None,
@@ -613,7 +614,8 @@ def create(
 
     corrects is the name of a voted round: the new one has only the items that were almost right there,
     found by their id, each with what it was before and what was asked. All of them must be there, and be
-    what they were: a missing one, or another thing that has taken its id, is refused by name.
+    what they were: a missing one, or another thing that has taken its id, is refused by name. only, with corrects, limits that to
+    the ids it lists (a correction of one item of a round that has several almost right ones); an id that is not almost right there is refused.
 
     replaces is the name of a round that nobody has seen, that this one takes the place of. redone says,
     for the ids of some of its items, {"why": what was wrong, "how": what was done about it (optional)}:
@@ -635,6 +637,11 @@ def create(
     earlier = _replaceable(project, replaces, home) if replaces is not None else None
     passes = _passes(earlier, wanted) if earlier else {}
     asked = _almost_right(project, corrects) if corrects else None
+    if asked is not None and only is not None:
+        lacking = sorted(name for name in only if name not in asked)
+        if lacking:
+            raise RoundError(f'the round "{corrects}" has no item that was almost right with the id: {", ".join(lacking)}')
+        asked = {name: value for name, value in asked.items() if name in only}
     rounds = inside.place(project, project / "keepcool" / "rounds")
     rounds.mkdir(parents=True, exist_ok=True)
     _clear_old(rounds)
@@ -962,13 +969,13 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
         name = item.id or (item.subject if item.type == "animation" else str(own.with_suffix("")))
         identifier = _free(slug(name) or "item", taken)
         key = identifier
-        if asked is not None and identifier not in asked:
-            key = item.extra.get("candidate_of")  # one of several new tries at an item that was almost right: it says whose
-            if not isinstance(key, str) or key not in asked:
+        if asked is not None:
+            tried = item.extra.get("candidate_of")  # one of several new tries at an item that was almost right: it says whose, and that wins over the id
+            if isinstance(tried, str) and tried in asked:
+                key = tried
+            elif identifier not in asked:
                 continue
             found.add(key)
-        elif asked is not None:
-            found.add(identifier)
         entry: dict = {"id": identifier, "type": item.type, "subject": item.subject, **item.extra}
         if asked is not None:
             entry["before"] = _before(asked[key], ready, identifier)
@@ -980,7 +987,7 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
             entry["file"] = f"images/{identifier}{item.file.suffix.lower()}"
             _put(ready / entry["file"], item.file)
         if item.large is not None:
-            entry["large"] = f"images/{identifier}-large{item.large.suffix.lower()}"
+            entry["large"] = f"large/{identifier}{item.large.suffix.lower()}"
             _put(ready / entry["large"], item.large)
         if frames:
             entry["type"] = "animation"

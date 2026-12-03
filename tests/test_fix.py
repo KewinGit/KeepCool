@@ -291,6 +291,36 @@ class Opening(Case):
         with self.assertRaises(FixError):
             self.open(image="a.png", approved="b")
 
+    def test_an_approved_item_with_a_large_picture_keeps_it_when_it_is_opened(self) -> None:
+        self.put("approved/large.png", png(GREEN, 8, 8))
+        self.approve(files={"file": "art/approved/potions/red-potion/item.png", "large": "art/approved/large.png"})
+        opened = self.open(approved="potions/red-potion")
+        folder = self.project / "keepcool" / "rounds" / opened["round"]
+        item = self.round_of(opened["round"])["items"][0]
+        self.assertEqual((folder / item["large"]).read_bytes(), png(GREEN, 8, 8))
+
+    def test_a_file_that_a_round_knows_with_its_large_picture_is_opened_with_it(self) -> None:
+        self.put("source/potion.png", png(GREEN))
+        self.put("source/big.png", png(RED, 8, 8))
+        formats.write(self.art / "source" / "sources.json", "sources", {"items": [{"id": "potion", "subject": "red potion", "family": "potions", "file": "potion.png", "large": "big.png", "origin": COMFY_ORIGIN}]})
+        rounds.create(self.project, kind="choose", source={"folder": "art/source"}, family="potions")
+        self.put("copy.png", png(GREEN))
+        opened = self.open(image=str(self.art / "copy.png"))
+        item = self.round_of(opened["round"])["items"][0]
+        self.assertEqual((self.project / "keepcool" / "rounds" / opened["round"] / item["large"]).read_bytes(), png(RED, 8, 8))
+
+    def test_names_in_a_round_that_lead_outside_it_are_not_read(self) -> None:
+        folder = self.project / "keepcool" / "rounds" / "x-01"
+        folder.mkdir(parents=True)
+        (self.project / "secret.png").write_bytes(png())
+        for name in ("//server/share/a.png", "C:/Windows/win.ini", "../../../secret.png", "/etc/passwd", 5):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                fix._round_file(folder, name)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 
 class Fake(FakeComfy):
     """The fake server, saving a picture as large as the one that was uploaded for the retouch."""
@@ -360,6 +390,7 @@ class Voted(Case):
     def retouch(self, round_name: str = "potions-01", images: int = 1, **options: object) -> dict:
         options.setdefault("home", self.home)
         options.setdefault("say", self.said.append)
+        options.setdefault("confirmed", True)
         return fix.retouch(self.project, round_name, "potion", images, **options)  # type: ignore[arg-type]
 
     def refused(self, *words: str, **options: object) -> None:
@@ -483,7 +514,7 @@ class Retouch(Voted):
     def test_an_item_that_is_not_in_the_round_is_refused(self) -> None:
         self.make_round()
         with self.assertRaises(FixError):
-            fix.retouch(self.project, "potions-01", "other", 1, home=self.home)
+            fix.retouch(self.project, "potions-01", "other", 1, confirmed=True, home=self.home)
 
     def test_almost_with_no_mark_cannot_be_retouched(self) -> None:
         self.make_round(marks=[])
@@ -552,7 +583,7 @@ class Retouch(Voted):
         self.assertEqual((code, out.getvalue()), (1, ""))
         self.assertIn("1 to 4", err.getvalue())
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = fix.main([*arguments[:-3], "1", "--seed", "5", "--home", str(self.home)])
+            code = fix.main([*arguments[:-3], "1", "--seed", "5", "--yes-from-person", "--home", str(self.home)])
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual(json.loads(out.getvalue())["round"], "potions-02")
 
@@ -564,7 +595,7 @@ class Hardening(Voted):
         for path in (self.project / "keepcool" / "rounds" / name / "round.json", self.project / "keepcool" / "votes" / f"{name}.json"):
             path.write_text(path.read_text(encoding="utf-8").replace('"id": "potion"', f'"id": "{evil}"'), encoding="utf-8")
         with self.assertRaises(FixError):
-            fix.retouch(self.project, name, evil, 1, home=self.home, say=self.said.append)
+            fix.retouch(self.project, name, evil, 1, confirmed=True, home=self.home, say=self.said.append)
         self.assertEqual(self.fake.history, {})
         self.assertEqual(list((self.project / "keepcool" / "generated").glob("evil*")), [])
 
@@ -639,5 +670,96 @@ class Showing(Voted):
             fix.show(self.project, "nothing-01", self.home)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class Several(Voted):
+    """Rounds with several items that were almost right, and the correction of one of them."""
+
+    def make_items(self, ids: "list[str]", large: "list[str]" = ()) -> str:
+        source = self.art / "several"
+        source.mkdir(parents=True, exist_ok=True)
+        entries, answers = [], []
+        for name in ids:
+            (source / f"{name}.png").write_bytes(pictures.write_png(self.original))
+            entry = {"id": name, "subject": f"subject of {name}", "family": "potions", "file": f"{name}.png", "origin": COMFY_ORIGIN}
+            if name in large:
+                (source / f"{name}-big.png").write_bytes(pictures.write_png(gradient(40, 26)))
+                entry["large"] = f"{name}-big.png"
+            entries.append(entry)
+            answers.append({"id": name, "choice": "almost", "almost": {"marks": [self.MARK], "text": "wrong", "reasons": ["shape"]}})
+        formats.write(source / "sources.json", "sources", {"items": entries})
+        folder = rounds.create(self.project, kind="verdict", source={"folder": "art/several"}, family="potions")
+        fix._restore_origins(self.project, folder, {name: COMFY_ORIGIN for name in ids})
+        formats.write(folder / "answers.json", "answers", {"page": "p-1", "sent": "2026-01-31T09:30:00Z", "answers": {"round": folder.name, "kind": "verdict", "items": answers}})
+        votes.write(self.project, folder)
+        return folder.name
+
+    def corrected_ids(self, name: str = "potions-02") -> "list[str]":
+        return [item["id"] for item in self.round_of(name)["items"]]
+
+    def test_retouching_one_of_two_items_that_were_almost_right_makes_the_round_of_that_one(self) -> None:
+        self.make_items(["potion", "shield"])
+        done = self.retouch(images=2, seed=5)
+        self.assertEqual((done["made"], self.corrected_ids()), (2, ["potion", "potion-2"]))
+
+    def test_a_new_try_never_takes_the_id_of_another_item_of_the_round(self) -> None:
+        self.make_items(["potion", "potion-2"])
+        done = self.retouch(images=2, seed=5)
+        self.assertEqual((done["made"], self.corrected_ids()), (2, ["potion", "potion-3"]))
+        for item in self.round_of("potions-02")["items"]:
+            self.assertEqual(item["before"]["almost"]["text"], "wrong")
+            before = (self.project / "keepcool" / "rounds" / "potions-02" / item["before"]["file"]).read_bytes()
+            self.assertEqual(before, pictures.write_png(self.original))
+
+    def test_the_id_of_sixty_characters_still_has_room_for_the_number_of_a_try(self) -> None:
+        name = "a" * 60
+        self.make_items([name])
+        with mock.patch.object(Voted, "retouch", Voted.retouch):
+            done = fix.retouch(self.project, "potions-01", name, 3, seed=5, confirmed=True, home=self.home, say=self.said.append)
+        self.assertEqual(done["made"], 3)
+        self.assertEqual(len(set(self.corrected_ids())), 3)
+
+    def test_the_large_picture_of_an_item_is_not_overwritten_by_the_picture_of_an_item_named_like_it(self) -> None:
+        art = self.art / "named"
+        art.mkdir()
+        (art / "potion.png").write_bytes(png(RED, 4, 4))
+        (art / "potion-big.png").write_bytes(png(GREEN, 8, 8))
+        (art / "potion-large.png").write_bytes(png(RED, 5, 5))
+        for order in (["potion", "potion-large"], ["potion-large", "potion"]):
+            entries = {
+                "potion": {"id": "potion", "subject": "a", "family": "potions", "file": "potion.png", "large": "potion-big.png"},
+                "potion-large": {"id": "potion-large", "subject": "b", "family": "potions", "file": "potion-large.png"},
+            }
+            formats.write(art / "sources.json", "sources", {"items": [entries[name] for name in order]})
+            folder = rounds.create(self.project, kind="choose", source={"folder": "art/named"}, family="potions")
+            items = {item["id"]: item for item in rounds.read(folder)["items"]}
+            self.assertEqual((folder / items["potion"]["large"]).read_bytes(), png(GREEN, 8, 8), order)
+            self.assertEqual((folder / items["potion-large"]["file"]).read_bytes(), png(RED, 5, 5), order)
+
+    def test_without_the_yes_of_the_person_nothing_is_drawn(self) -> None:
+        self.make_round()
+        self.refused("yes-from-person", confirmed=False)
+
+    def test_a_sixteen_bit_picture_is_refused_because_it_would_come_back_with_eight(self) -> None:
+        import struct
+        import zlib
+
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        row = b"\x00" + b"\x12\x34\x56\x78\x9a\xbc" * WIDTH
+        deep = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", WIDTH, HEIGHT, 16, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(row * HEIGHT)) + chunk(b"IEND", b"")
+        self.make_round()
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        (folder / self.round_of("potions-01")["items"][0]["file"]).write_bytes(deep)
+        self.refused("16 bits")
+
+    def test_with_a_remote_set_the_machine_over_there_is_used_and_stopped_and_not_a_local_one(self) -> None:
+        self.make_round()
+        self.ended_by_down = "the local server must not be asked"
+        stopped = []
+        client = Comfy(self.fake.address, poll_s=0.02, settle_s=0.05, lost_polls=2, lost_s=0.2, down_s=2.0, request_s=5)
+        with mock.patch("keepcool.fix.remote.in_use", return_value=True), mock.patch("keepcool.fix.remote.ensure", return_value=(client, True)), mock.patch("keepcool.generate.remote.in_use", return_value=True), mock.patch(
+            "keepcool.generate.remote.stop", side_effect=lambda home: stopped.append(home) or {"server": {"stopped": True}}
+        ):
+            done = self.retouch(seed=1, keep_server=False)
+        self.assertEqual((done["made"], len(stopped), self.stopped), (1, 1, []))
+

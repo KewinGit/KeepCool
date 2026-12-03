@@ -1515,7 +1515,7 @@ class LargeVersion(Case):
     def test_the_large_picture_is_copied_into_the_round_next_to_the_file_and_the_round_stays_sound(self) -> None:
         self.listed_with()
         item = self.make()["items"][0]
-        self.assertEqual((item["file"], item["large"]), ("images/potion.png", "images/potion-large.png"))
+        self.assertEqual((item["file"], item["large"]), ("images/potion.png", "large/potion.png"))
         self.assertEqual((self.folder / item["large"]).read_bytes(), png(BLUE, 8, 8))
         self.assertEqual((self.folder / item["file"]).read_bytes(), png(RED))
         self.assertNotIn("large", item["origin"])

@@ -850,6 +850,58 @@ class Again(Case):
         self.assertIn("no round", error.getvalue())
 
 
+    def second_round(self, items: "list[dict]") -> str:
+        art = self.project / "art2"
+        art.mkdir()
+        (art / "potion.png").write_bytes(png(RED))
+        (art / "still.gif").write_bytes(gif((0, 10)))
+        formats.write(art / "sources.json", "sources", {"items": items})
+        return rounds.create(self.project, kind="choose", source={"folder": "art2"}, family="potions").name
+
+    def test_a_gif_in_the_round_does_not_stop_the_other_pictures(self) -> None:
+        origin = {"style": "flat"}
+        name = self.second_round([
+            {"id": "potion", "subject": "potion", "family": "potions", "file": "potion.png", "origin": origin},
+            {"id": "still", "subject": "still", "family": "potions", "file": "still.gif", "origin": origin},
+        ])
+        done = self.again(round_name=name)
+        self.assertEqual((done["made"], done["refused"]), (1, []))
+        self.assertEqual([entry["item"] for entry in done["skipped"]], ["still"])
+        self.assertEqual(sorted(self.items(done["round"])), ["potion", "still"])
+
+    def test_what_made_a_picture_is_still_said_after_it_is_made_small_again(self) -> None:
+        name = self.second_round([{"id": "potion", "subject": "potion", "family": "potions", "file": "potion.png", "origin": {"style": "flat"}}])
+        folder = self.project / "keepcool" / "rounds" / name
+        document = rounds.read(folder)
+        document["items"][0]["origin"].update({"from": "command", "run": "python make.py", "name": "maker"})
+        formats.write(folder / "round.json", "round", document)
+        done = self.again(round_name=name)
+        origin = self.items(done["round"])["potion"]["origin"]
+        self.assertEqual((origin["from"], origin["run"], origin["name"]), ("command", "python make.py", "maker"))
+        self.assertEqual(origin["again"], {"of": name})
+
+    def test_the_large_picture_of_one_item_is_not_the_picture_of_another_that_is_named_like_it(self) -> None:
+        origin = {"style": "flat"}
+        art = self.project / "art2"
+        art.mkdir()
+        (art / "a.png").write_bytes(png(RED))
+        (art / "a-big.png").write_bytes(png(RED, 8, 8))
+        (art / "a-large.png").write_bytes(png(RED, 5, 5))
+        (art / "ok.png").write_bytes(png(RED))
+        formats.write(art / "sources.json", "sources", {"items": [
+            {"id": "a", "subject": "a", "family": "potions", "file": "a.png", "large": "a-big.png", "origin": origin},
+            {"id": "a-large", "subject": "b", "family": "potions", "file": "a-large.png", "origin": origin},
+            {"id": "ok", "subject": "ok", "family": "potions", "file": "ok.png", "origin": origin},
+        ]})
+        name = rounds.create(self.project, kind="choose", source={"folder": "art2"}, family="potions").name
+        self.stand.refuse = {"a.png", "a-large.png"}  # both are carried over as they were: the names of their kept files must differ
+        done = self.again(round_name=name)
+        folder = self.project / "keepcool" / "rounds" / done["round"]
+        items = self.items(done["round"])
+        self.assertEqual((folder / items["a"]["large"]).read_bytes(), png(RED, 8, 8))
+        self.assertEqual((folder / items["a-large"]["file"]).read_bytes(), png(RED, 5, 5))
+
+
 class TheCommandLine(Case):
     def kc(self, *arguments: str) -> "tuple[int, str, str]":
         import subprocess

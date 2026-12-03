@@ -762,6 +762,9 @@ def again(project: "str | Path", round_name: str, home: "str | Path | None", all
             skipped.append({"item": item["id"], "why": "it has no file"})
         else:
             origin = item.get("origin") if isinstance(item.get("origin"), dict) else {}
+            if Path(item.get("large") or item["file"]).suffix.lower() not in rounds.LARGE_SUFFIXES:
+                skipped.append({"item": item["id"], "why": "its picture is not a kind that a large version can be (PNG, JPEG or WebP): it comes over as it was"})
+                continue
             style = origin.get("style") if isinstance(origin.get("style"), str) else None
             recipe = (origin.get("recipe") or {}).get("name") if isinstance(origin.get("recipe"), dict) else None
             try:
@@ -812,12 +815,13 @@ def again(project: "str | Path", round_name: str, home: "str | Path | None", all
             else:
                 entry["file"] = _carry(folder, item["file"], work / "kept" / f"{item['id']}{Path(item['file']).suffix}", work)
                 if item.get("large"):
-                    entry["large"] = _carry(folder, item["large"], work / "kept" / f"{item['id']}-large{Path(item['large']).suffix}", work)
+                    entry["large"] = _carry(folder, item["large"], work / "kept-large" / f"{item['id']}{Path(item['large']).suffix}", work)
             if origin:
                 entry["origin"] = origin
             listed.append(entry)
         formats.write(work / "sources.json", "sources", {"items": listed, **({"sequences": document["sequences"]} if document.get("sequences") else {})})
         made_round = rounds.create(project, kind=document["kind"], source={"folder": str(work), "family": family}, family=family, label=f"pixel art again, of {round_name}", home=home)
+    _restore_origins(project, made_round, {each["id"]: each["origin"] for each in listed if isinstance(each.get("origin"), dict)})
     return {
         "round": made_round.name,
         "of": round_name,
@@ -827,6 +831,16 @@ def again(project: "str | Path", round_name: str, home: "str | Path | None", all
         "warnings": warnings,
         "note": f"this is a new round, {made_round.name}, and does not replace {round_name}, which is as it was",
     }
+
+
+def _restore_origins(project: Path, folder: Path, given: "dict[str, dict]") -> None:
+    """A round made from a folder says "from folder" of every item; what an item said of itself (a command, a file, ComfyUI) wins over that."""
+    document = rounds.read(folder)
+    for item in document["items"]:
+        told = {name: value for name, value in given.get(item["id"], {}).items() if name not in ("file", "pixel", "again")}
+        if told:
+            item["origin"] = {**item["origin"], **told}
+    formats.write(inside.place(project, folder / "round.json"), "round", document)
 
 
 def _in_round(folder: Path, name: Any) -> Path:
