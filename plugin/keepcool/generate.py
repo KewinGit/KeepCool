@@ -594,6 +594,8 @@ class _Painter:
 
     def card(self) -> None:
         """Waits while the card is busy by the limits of the machine config; stops the run if it stays busy."""
+        if remote.in_use(self.home):  # the card that server.load would look at is the one of this machine, not the one that draws
+            return
         done = server.wait_until_free(self.home, say=self.say)
         if not done["free"]:
             raise _Stopped(f"the graphics card stayed busy for {done['waited_s']:g} seconds: {done['why']}")

@@ -36,6 +36,7 @@ import argparse
 import contextlib
 import json
 import os
+import secrets
 import shlex
 import subprocess
 import sys
@@ -69,6 +70,10 @@ DOWNLOAD_S = 6 * 3600.0
 ASK_S = 2.0
 STOP_WAIT_S = 20.0
 _LOG_TAIL = 2000
+#: A slow ComfyUI (one that is loading a model) may take this long to answer, and one question to it is asked with this limit before a tunnel that stands is called dead.
+SLOW_ASK_S = 20.0
+#: Characters that a shell other than cmd.exe acts on, and that no argument for the other machine has.
+_SHELL_ACTIVE = set("$`;(){}")
 
 
 class RemoteError(ServerError):
@@ -157,6 +162,9 @@ def command_line(remote: Remote, arguments: "list[str]") -> str:
     parts = [remote.python, remote.kc, *arguments]
     if remote.system == "posix":
         return shlex.join(parts)
+    for part in arguments:  # the shell of ssh on Windows may be PowerShell or bash, which run what is inside $( ) and backticks before anything else
+        if any(character in _SHELL_ACTIVE for character in part):
+            raise RemoteError(f"{formats._show(part)} cannot be put in a command for Windows: it has a $, a backtick, ;, ( ), {{ or }} in it.")
     for part in parts:
         if not part or any(character in formats._REMOTE_FORBIDDEN for character in part):
             raise RemoteError(f"{formats._show(part)} cannot be put in a command for Windows: it has a quote, %, !, ^, &, |, <, > or a line break in it, or nothing at all.")
@@ -164,9 +172,10 @@ def command_line(remote: Remote, arguments: "list[str]") -> str:
 
 
 def _ssh_program(remote: Remote) -> str:
-    if remote.ssh:
+    if remote.ssh and Path(remote.ssh).is_absolute():
         return remote.ssh
-    found = rounds.find_program("ssh", Path.home())
+    # A name without a folder is looked for in the PATH only: Windows would look in the current folder first, which can be a project.
+    found = rounds.find_program(remote.ssh or "ssh", Path.home())
     if found is None:
         raise RemoteError('The ssh program is not there (a name without a folder is looked for in the PATH only). Give its path with: python kc.py remote config --ssh PATH ...')
     return found
@@ -185,14 +194,15 @@ def _call(remote: Remote, arguments: "list[str]", *, stdin: "bytes | None" = Non
     timeout = SSH_S if timeout is None else timeout
     line = [_ssh_program(remote), *_ssh_options(), "--", remote.host, command_line(remote, arguments)]
     try:
-        with subprocess.Popen(line, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW if _ON_WINDOWS else 0) as process:
-            try:
-                said, complained = process.communicate(stdin, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                server._kill_tree(process.pid)  # with what it started: a program that holds the pipes open would keep the wait going
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    process.communicate(timeout=5)
-                raise RemoteError(f"ssh to {remote.host} did not answer within {timeout:g} seconds.") from None
+        # No "with": on leaving it the pipes are closed and waited for, and a program that ssh started and that holds them open would keep that going for as long as it lives.
+        process = subprocess.Popen(line, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW if _ON_WINDOWS else 0)
+        try:
+            said, complained = process.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            server._kill_tree(process.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                process.communicate(timeout=2)  # the pipes are left to the threads that read them, which end with the program that holds them
+            raise RemoteError(f"ssh to {remote.host} did not answer within {timeout:g} seconds.") from None
         done = subprocess.CompletedProcess(line, process.returncode, said, complained)
     except (OSError, ValueError) as error:
         raise RemoteError(f"ssh could not be run ({error})") from None
@@ -234,10 +244,31 @@ def _forget(home: Path, pid: int) -> None:
                 (home / RECORD).unlink()
 
 
-def _answers(remote: Remote) -> "str | None":
-    """The version of ComfyUI if it answers at the end of the tunnel, else None; something that is not ComfyUI there is no answer."""
+def _ours(home: Path, remote: Remote) -> "dict | None":
+    """The record of the tunnel if one that KeepCool opened for this host and these ports is alive, else None."""
     try:
-        comfy = Comfy(remote.address, request_s=ASK_S)
+        record = _read_record(home)
+    except formats.FormatError:
+        return None
+    if record is None or not server.is_alive(record):
+        return None
+    return record if (record.get("host"), record.get("port"), record.get("local_port")) == (remote.host, remote.port, remote.local_port) else None
+
+
+def _something_else_listens(remote: Remote) -> "RemoteError | None":
+    """The error to raise if a program that is not our tunnel accepts connections on the local port, else None."""
+    if not server._listening(Comfy(remote.address, request_s=ASK_S)):
+        return None
+    return RemoteError(f"Another program than the tunnel of KeepCool listens on port {remote.local_port} of this machine (it may be a ComfyUI of this machine), so it is not taken for the ComfyUI of {remote.host}. Choose another port for the tunnel with: python kc.py remote config --host {remote.host} --python PATH --kc PATH --local-port PORT")
+
+
+def _answers(remote: Remote, ask_s: float = ASK_S) -> "str | None":
+    """The version of ComfyUI if it answers at the end of the tunnel, else None; something that is not ComfyUI there is no answer.
+
+    Whether the one that answers is our tunnel is for the caller to check (_ours).
+    """
+    try:
+        comfy = Comfy(remote.address, request_s=ask_s)
         return comfy.version().version if server._listening(comfy) else None
     except ComfyError:
         return None
@@ -256,12 +287,14 @@ def _open_tunnel(home: Path, remote: Remote, wait_s: float, poll_s: float) -> di
         with locks.alone(home / RECORD):  # two sessions that start at once make one tunnel
             record = _read_record(home)
             if record is not None and server.is_alive(record):
-                if _answers(remote) is not None:
+                if _answers(remote) is not None or _answers(remote, SLOW_ASK_S) is not None:  # a ComfyUI that loads a model answers late, and another session may be using this tunnel
                     return {"opened": False, "pid": record["pid"]}
                 server._kill_tree(record["pid"])  # it stands and does not carry: it is ours, and it is made again
             if record is not None:
                 with contextlib.suppress(FileNotFoundError):
                     (home / RECORD).unlink()
+            if (found := _something_else_listens(remote)) is not None:  # the answer of a program on the port would be taken for the tunnel while ssh is still failing to open it
+                raise found
             line = [_ssh_program(remote), *_ssh_options(["-o", "ExitOnForwardFailure=yes"]), "-N", "-L", f"127.0.0.1:{remote.local_port}:127.0.0.1:{remote.port}", "--", remote.host]
             group: "dict[str, Any]" = {"creationflags": _NO_WINDOW} if _ON_WINDOWS else {"start_new_session": True}
             try:
@@ -275,10 +308,12 @@ def _open_tunnel(home: Path, remote: Remote, wait_s: float, poll_s: float) -> di
     except TimeoutError as error:
         raise RemoteError(str(error)) from None
     end = time.monotonic() + wait_s
-    while _answers(remote) is None:
-        if process.poll() is not None:
+    while True:
+        if process.poll() is not None:  # first: what answers on the port is not our tunnel if the tunnel is gone
             _forget(home, process.pid)
-            raise RemoteError(f"The tunnel to {remote.host} ended at once with {process.returncode}, so port {remote.local_port} of this machine is not forwarded. Its log ({log}) says:\n{_tail(log)}")
+            raise RemoteError(f"The tunnel to {remote.host} ended at once with {process.returncode}, so port {remote.local_port} of this machine is not forwarded (another program may use it). Its log ({log}) says:\n{_tail(log)}")
+        if _answers(remote) is not None:
+            break
         if time.monotonic() > end:
             raise RemoteError(f"ComfyUI does not answer through the tunnel (process {process.pid}, port {remote.local_port}) after {wait_s:g} seconds. The tunnel stays open: run the start command again to go on waiting. Its log ({log}) says:\n{_tail(log)}")
         time.sleep(poll_s)
@@ -302,8 +337,10 @@ def status(home: "str | Path | None" = None) -> dict:
     except RemoteError as error:
         result["ssh"]["problem"] = str(error)
     record = _read_record(home)
-    ours = record is not None and server.is_alive(record)
-    result["tunnel"].update(standing=ours, pid=record["pid"] if ours else None, answers=_answers(remote) is not None)
+    ours = _ours(home, remote) is not None
+    result["tunnel"].update(standing=ours, pid=record["pid"] if ours else None, answers=ours and _answers(remote) is not None)
+    if not ours and (found := _something_else_listens(remote)) is not None:
+        result["tunnel"]["problem"] = str(found)
     return result
 
 
@@ -316,11 +353,13 @@ def start(home: "str | Path | None" = None, *, wait_s: float = server.START_WAIT
     """
     home = server._home(home)
     remote = _need(home)
-    version = _answers(remote)
+    record = _ours(home, remote)
+    version = _answers(remote) if record is not None else None
     if version is not None:
-        record = _read_record(home)
-        pid = record["pid"] if record is not None and server.is_alive(record) else None
+        pid = record["pid"]
         return {"started": False, "how": "already running", "address": remote.address, "version": version, "waited_s": 0.0, "warnings": [], "tunnel": {"opened": False, "pid": pid}}
+    if record is None and (found := _something_else_listens(remote)) is not None:
+        raise found
     began = time.monotonic()
     arguments = ["comfy", "start", "--wait", f"{wait_s:g}", *(["--as-task"] if remote.system == "windows" else [])]
     there = _kc(remote, arguments, timeout=wait_s + 60)
@@ -335,13 +374,17 @@ def ensure(home: "str | Path | None" = None, **options: Any) -> "tuple[Comfy, bo
 
 
 def stop(home: "str | Path | None" = None) -> dict:
-    """Closes the tunnel that was opened, and only that process, then asks the other machine to stop its server.
+    """Asks the other machine to stop its server, and then closes the tunnel that was opened, and only that process.
 
     The server over there is stopped by its own rules: only one that KeepCool started, and only with an empty queue. If it is
-    not stopped, RemoteError says why; the tunnel is closed in any case.
+    not stopped, RemoteError says why and the tunnel is left open: another session may be drawing through it.
     """
     home = server._home(home)
     remote = _need(home)
+    try:
+        there = _kc(remote, ["comfy", "stop"])
+    except RemoteError as error:
+        raise RemoteError(f"The server on {remote.host} was not stopped (the tunnel was left open): {error}") from None
     record = _read_record(home)
     closed: dict = {"closed": False, "pid": None}
     if record is None:
@@ -356,10 +399,6 @@ def stop(home: "str | Path | None" = None) -> dict:
             time.sleep(0.1)
         _forget(home, record["pid"])
         closed.update(closed=server.process_began(record["pid"]) != record["began"], pid=record["pid"])
-    try:
-        there = _kc(remote, ["comfy", "stop"])
-    except RemoteError as error:
-        raise RemoteError(f"The server on {remote.host} was not stopped ({'the tunnel was closed' if closed['closed'] else 'no tunnel was closed'}): {error}") from None
     return {"tunnel": closed, "server": there}
 
 
@@ -380,11 +419,9 @@ def models_of(home: "str | Path | None", what: str, project: "str | Path", *, fi
     entries = formats.read(path, "config").get("models", [])
     arguments = ["models", "for-remote", what]
     arguments += ["--check"] if check else []
-    for name in files or []:
-        arguments += ["--file", name]
-    for yes in yes_to or []:
-        arguments += ["--yes-to", yes]
-    done = _call(remote, arguments, stdin=json.dumps(entries).encode("utf-8"), timeout=LIST_S if what == "list" else DOWNLOAD_S)
+    # The names of files and the yes go on standard input, not in the command: a name is the text of a project, and a shell over there could act on it.
+    sent = {"models": entries, "files": list(files or []), "yes_to": list(yes_to or [])}
+    done = _call(remote, arguments, stdin=json.dumps(sent).encode("utf-8"), timeout=LIST_S if what == "list" else DOWNLOAD_S)
     if not done.stdout.strip():
         raise RemoteError(f"kc.py on {remote.host} ended with {done.returncode}: {_said(done)}")
     return _json_of(remote, done), done.returncode
@@ -407,8 +444,8 @@ def start_as_task(
 ) -> dict:
     """Starts ComfyUI through a task of the Windows scheduler, so that it goes on when the ssh connection that asked is closed.
 
-    A server that answers is used, and no task is made. Otherwise the task KeepCool ComfyUI is made (/f replaces a task of
-    that name, and no other name is ever used), run with pythonw.exe on kc.py "comfy start", whose output goes to a file in
+    A server that answers is used, and no task is made. Otherwise a task named KeepCool ComfyUI and four random bytes in hexadecimal is made (never with /f, so a task of
+    the person is never replaced, and only a task that this call made is removed), run with pythonw.exe on kc.py "comfy start", whose output goes to a file in
     the home folder because there is no console, and waited for until the server answers. The task is removed in the end,
     also when the server did not start; the server that it started goes on without it. It is made to start at 00:00 once, which
     has passed, so it never starts by itself. runner takes the whole command line of schtasks; tests give it a fake.
@@ -439,15 +476,18 @@ def start_as_task(
             raise ServerError(f"schtasks could not be run ({error})") from None
 
     warnings: "list[str]" = []
+    name = f"{TASK_NAME} {secrets.token_hex(4)}"  # never the name of a task of the person, and never one that another session made
+    made = False
     began = time.monotonic()
     try:
         for arguments, what in (
-            (("/create", "/tn", TASK_NAME, "/tr", command, "/sc", "once", "/st", "00:00", "/f"), "make the task"),
-            (("/run", "/tn", TASK_NAME), "run the task"),
+            (("/create", "/tn", name, "/tr", command, "/sc", "once", "/st", "00:00"), "make the task"),
+            (("/run", "/tn", name), "run the task"),
         ):
             done = ask(*arguments)
             if done.returncode != 0:
                 raise ServerError(f"The scheduler would not {what}: {' '.join((done.stderr + ' ' + done.stdout).split())[:300] or 'it said nothing'}")
+            made = made or what == "make the task"
         end = began + wait_s
         while True:
             found = server._answering_while_starting(comfy)
@@ -457,14 +497,15 @@ def start_as_task(
                 raise ServerError(f"ComfyUI does not answer at {config.address} after {wait_s:g} seconds. What the task said ({log}):\n{_tail(log)}")
             time.sleep(poll_s)
     finally:
-        try:
-            if ask("/delete", "/tn", TASK_NAME, "/f").returncode != 0:
-                warnings.append(f'The task "{TASK_NAME}" could not be removed: remove it with schtasks /delete /tn "{TASK_NAME}" /f.')
-        except ServerError as error:
-            warnings.append(str(error))
+        if made:  # only a task that this call made is taken away
+            try:
+                if ask("/delete", "/tn", name, "/f").returncode != 0:
+                    warnings.append(f'The task "{name}" could not be removed: remove it with schtasks /delete /tn "{name}" /f.')
+            except ServerError as error:
+                warnings.append(str(error))
     record = server.read_record(home)
     ours = bool(record) and record["address"] == config.address and server.is_alive(record)
-    return {"started": True, "how": f'a task of the scheduler, "{TASK_NAME}", removed again', "address": config.address, "version": found.version, "pid": record["pid"] if ours else None, "log": record["log"] if ours else None, "waited_s": round(time.monotonic() - began, 1), "warnings": warnings}
+    return {"started": True, "how": f'a task of the scheduler, "{name}", removed again', "address": config.address, "version": found.version, "pid": record["pid"] if ours else None, "log": record["log"] if ours else None, "waited_s": round(time.monotonic() - began, 1), "warnings": warnings}
 
 
 # The command

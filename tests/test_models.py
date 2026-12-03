@@ -874,6 +874,16 @@ class Unused(Case):
     def unused(self) -> dict:
         return models.unused(home=self.home, models_folder=self.models)
 
+    def test_a_model_downloaded_for_a_project_of_another_machine_is_not_called_unused(self) -> None:
+        self.needs(self.project)
+        self.needs(self.second)
+        done = [{"file": "two.gguf", "folder": "unet/flux", "state": "downloaded", "path": str(self.two), "bytes": 20, "sha256": "a" * 64}]
+        entries = [{"file": "two.gguf", "folder": "unet/flux"}]
+        with mock.patch.object(sys, "stdin", mock.Mock(buffer=io.BytesIO(json.dumps({"models": entries, "files": ["two.gguf"], "yes_to": ["two.gguf=20"]}).encode()))), mock.patch.object(models, "download", return_value=done) as called:
+            models.for_remote("download", home=self.home, models_folder=self.models)
+        self.assertEqual(called.call_args.args[1:3], (["two.gguf"], ["two.gguf=20"]))  # the names and the yes came on standard input
+        self.assertEqual([entry["file"] for entry in self.unused()["unused"]], ["one.safetensors", "three.safetensors"])
+
     def test_what_no_project_needs_is_listed_with_where_it_is_and_what_it_weighs(self) -> None:
         self.needs(self.project, self.entry("one.safetensors", "checkpoints"))
         self.needs(self.second)

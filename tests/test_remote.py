@@ -364,10 +364,12 @@ class AsTask(Case):
         self.assertTrue(result["started"] or result["how"], result)
         self.assertEqual([call[1] for call in self.ran], ["/create", "/run", "/delete"])
         self.assertTrue(all(Path(call[0]).name.lower() == "schtasks.exe" for call in self.ran))
+        name = self.ran[0][self.ran[0].index("/tn") + 1]
+        self.assertRegex(name, r"^KeepCool ComfyUI [0-9a-f]{8}$")
         wanted = subprocess.list2cmdline([str(self.python / "pythonw.exe"), str(DOOR), "comfy", "start", "--home", str(self.bhome), "--wait", "10", "--output", str(self.bhome / remote.TASK_LOG)])
-        self.assertEqual(self.ran[0][1:], ["/create", "/tn", "KeepCool ComfyUI", "/tr", wanted, "/sc", "once", "/st", "00:00", "/f"])
-        self.assertEqual(self.ran[1][1:], ["/run", "/tn", "KeepCool ComfyUI"])
-        self.assertEqual(self.ran[2][1:], ["/delete", "/tn", "KeepCool ComfyUI", "/f"])
+        self.assertEqual(self.ran[0][1:], ["/create", "/tn", name, "/tr", wanted, "/sc", "once", "/st", "00:00"])  # no /f: a task of the person with the same name is never replaced
+        self.assertEqual(self.ran[1][1:], ["/run", "/tn", name])
+        self.assertEqual(self.ran[2][1:], ["/delete", "/tn", name, "/f"])
 
     def test_the_task_is_taken_away_also_when_the_server_does_not_start(self) -> None:
         (self.bhome / remote.TASK_LOG).write_text("boom: the models folder is missing\n", encoding="utf-8")
@@ -381,15 +383,26 @@ class AsTask(Case):
             self.start(runner=self.runner(create_ok=False))
         self.assertIn("Access is denied", str(caught.exception))
         self.assertNotIn("/run", [call[1] for call in self.ran])
-        self.assertEqual(self.ran[-1][1], "/delete")
+        self.assertEqual([call[1] for call in self.ran], ["/create"])  # nothing was made, so nothing is removed: a task of the person with that name is not ours to delete
 
     def test_no_task_has_another_name_and_a_server_that_answers_needs_none(self) -> None:
         self.start()
-        self.assertEqual({call[call.index("/tn") + 1] for call in self.ran}, {"KeepCool ComfyUI"})
+        self.assertEqual(len({call[call.index("/tn") + 1] for call in self.ran}), 1)  # one name for the three calls, which begins as it always did
         self.ran.clear()
         again = self.start()
         self.assertEqual(self.ran, [])
         self.assertFalse(again["started"])
+
+    def test_a_task_of_the_person_with_the_same_name_is_not_replaced_or_removed_and_two_calls_do_not_share_a_name(self) -> None:
+        with self.assertRaises(ServerError):
+            self.start(runner=self.runner(create_ok=False))
+        first = self.ran[0][self.ran[0].index("/tn") + 1]
+        self.assertNotIn("/f", self.ran[0])
+        self.assertNotIn("/delete", [call[1] for call in self.ran])
+        self.ran.clear()
+        self.start(runner=self.runner(), wait_s=10)
+        self.assertNotEqual(first, self.ran[0][self.ran[0].index("/tn") + 1])
+        self.assertNotEqual(self.ran[0][self.ran[0].index("/tn") + 1], remote.TASK_NAME)
 
     def test_a_command_that_the_scheduler_cannot_take_is_refused_before_anything_is_made(self) -> None:
         with mock.patch.object(remote, "TASK_COMMAND_MAX", 261), self.assertRaises(ServerError) as caught:
@@ -425,6 +438,116 @@ class AsTask(Case):
             self.assertEqual(server.main(["start", "--home", str(self.bhome), "--output", str(target)]), 0)
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["address"], fake.address)
+
+
+class Review6(Case):
+    """What the review of the remote machine found: the tunnel that is cut or taken for another, ssh, names, the task."""
+
+    def test_a_stop_that_the_server_refuses_leaves_the_tunnel_to_the_session_that_is_drawing(self) -> None:
+        remote.start(self.home, wait_s=60, poll_s=0.1)
+        record = remote._read_record(self.home)
+        workflow = {"1": {"class_type": "Hold", "inputs": {}}}
+        request = urllib.request.Request(f"http://127.0.0.1:{self.local}/prompt", data=json.dumps({"prompt": workflow}).encode(), headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(request, timeout=10).read()
+        with self.assertRaises(remote.RemoteError) as caught:
+            remote.stop(self.home)
+        self.assertIn("left open", str(caught.exception))
+        self.assertEqual(server.process_began(record["pid"]), record["began"])
+        self.assertTrue(answers(self.local))
+        self.assertEqual(remote._read_record(self.home)["pid"], record["pid"])
+
+    def test_a_program_on_the_local_port_is_not_taken_for_the_comfyui_of_the_other_machine(self) -> None:
+        real = fake_comfy.ThreadingHTTPServer
+        with mock.patch.object(fake_comfy, "ThreadingHTTPServer", lambda address, handler: real(("127.0.0.1", self.local), handler)):
+            local = FakeComfy()
+        self.addCleanup(local.stop)
+        with self.assertRaises(remote.RemoteError) as caught:
+            remote.start(self.home, wait_s=5, poll_s=0.1)
+        self.assertIn(str(self.local), str(caught.exception))
+        self.assertIn("Another program", str(caught.exception))
+        self.assertEqual(self.calls(), [])  # nothing was asked of the other machine, and no tunnel was tried
+        result = remote.status(self.home)
+        self.assertFalse(result["tunnel"]["answers"])
+        self.assertFalse(result["tunnel"]["standing"])
+        self.assertIn("Another program", result["tunnel"]["problem"])
+
+    def test_a_tunnel_that_ends_at_once_is_not_hidden_by_a_program_that_answers_on_its_port(self) -> None:
+        real = fake_comfy.ThreadingHTTPServer
+        with mock.patch.object(fake_comfy, "ThreadingHTTPServer", lambda address, handler: real(("127.0.0.1", self.local), handler)):
+            local = FakeComfy()
+        self.addCleanup(local.stop)
+        with self.assertRaises(remote.RemoteError) as caught:
+            remote._open_tunnel(self.home, remote.settings(self.home), 5, 0.1)
+        self.assertIn("Another program", str(caught.exception))
+        self.assertEqual(self.calls(), [])
+
+    def test_an_ssh_that_is_a_bare_name_is_looked_for_in_the_path_and_never_in_the_current_folder(self) -> None:
+        here = self.root / "project"
+        here.mkdir()
+        (here / "ssh").write_text("x")
+        (here / "ssh.exe").write_text("x")
+        previous = os.getcwd()
+        os.chdir(here)
+        self.addCleanup(os.chdir, previous)
+        for name in ("ssh", "ssh.exe", "." + os.sep + "ssh", "sub" + os.sep + "ssh"):
+            with self.subTest(name=name), self.assertRaises(remote.RemoteError):
+                remote._ssh_program(remote.Remote("h", "p", "k", 1, 1, name, "posix"))
+        self.assertEqual(remote._ssh_program(remote.Remote("h", "p", "k", 1, 1, str(self.wrapper), "posix")), str(self.wrapper))
+
+    def test_a_name_with_shell_syntax_is_not_put_in_a_command_for_windows(self) -> None:
+        windows = remote.Remote("h", r"C:\Program Files (x86)\Python\python.exe", r"C:\kc\kc.py", 8188, 8188, None, "windows")
+        self.assertTrue(remote.command_line(windows, ["comfy", "status"]).startswith("call "))  # what the person set is as it was
+        for bad in ("a$(ni x).safetensors", "a`b", "a;b", "a(b", "a)b", "a{b", "a}b"):
+            with self.subTest(bad=bad), self.assertRaises(remote.RemoteError):
+                remote.command_line(windows, ["models", "--file", bad])
+
+    def test_the_names_and_the_yes_of_the_models_go_on_standard_input_and_not_in_the_command(self) -> None:
+        project = self.root / "game"
+        (project / "keepcool").mkdir(parents=True)
+        entry = {"file": "a$(x).safetensors", "folder": "checkpoints", "url": "https://example.org/alpha", "sha256": "a" * 64, "bytes": 10, "license": {"name": "MIT", "commercial_use": True}}
+        formats.write(project / "keepcool" / "keepcool.json", "config", {"models": [entry]})
+        (self.b / "models").mkdir()
+        server.configure(self.bhome, models_folder=self.b / "models")
+        with self.assertRaises(remote.RemoteError) as caught:
+            remote.models_of(self.home, "download", project, files=["a$(x).safetensors"], yes_to=["a$(x).safetensors=11"])
+        self.assertIn("weighs 10 bytes", str(caught.exception))  # the other machine got the name and the yes, and checked them
+        command = self.calls()[-1][-1]
+        self.assertNotIn("a$(x)", command)
+        self.assertNotIn("--file", command)
+        self.assertNotIn("--yes-to", command)
+
+    def test_a_slow_answer_does_not_kill_a_tunnel_that_another_session_uses(self) -> None:
+        remote.start(self.home, wait_s=60, poll_s=0.1)
+        before = remote._read_record(self.home)
+        real = remote._answers
+        patched = lambda one, ask_s=remote.ASK_S: real(one, ask_s) if ask_s > remote.ASK_S else None  # it does not answer within the quick limit, and does within the long one
+        with mock.patch.object(remote, "_answers", patched):
+            result = remote._open_tunnel(self.home, remote.settings(self.home), 5, 0.1)
+        self.assertEqual(result, {"opened": False, "pid": before["pid"]})
+        self.assertEqual(server.process_began(before["pid"]), before["began"])
+        self.assertEqual(self.tunnels_opened(), 1)
+
+    def test_the_wait_for_a_busy_card_is_not_made_on_this_machine_when_the_card_is_on_the_other_one(self) -> None:
+        painter = object.__new__(generate._Painter)
+        painter.home, painter.say = self.home, lambda text: None
+        with mock.patch.object(server, "wait_until_free", side_effect=AssertionError("the card of this machine was looked at")):
+            painter.card()
+
+    def test_an_ssh_whose_helper_keeps_the_pipes_open_ends_at_its_time_limit(self) -> None:
+        helper = self.root / "helper.py"
+        helper.write_text("import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(12)'])\n", encoding="utf-8")
+        wrapper = self.root / ("ssh2.bat" if ON_WINDOWS else "ssh2")
+        if ON_WINDOWS:
+            wrapper.write_text(f'@"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+        else:
+            wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding="utf-8")
+            wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
+        self.configure(ssh=str(wrapper))
+        began = time.monotonic()
+        with mock.patch.object(remote, "SSH_S", 1.0):
+            result = remote.status(self.home)
+        self.assertLess(time.monotonic() - began, 9)
+        self.assertFalse(result["ssh"]["ok"])
 
 
 class Generating(Case):

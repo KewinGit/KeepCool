@@ -656,8 +656,9 @@ def unused(*, home: "str | Path | None" = None, models_folder: "str | Path | Non
         names = ", ".join(str(entry["project"]) for entry in unreadable)
         return {"can_tell": False, "unused": None, "unreadable": unreadable, "message": f"cannot tell which downloaded models are not needed any more: these projects cannot be read, and may need any of them: {names}."}
     found = []
+    for_remote = _remembered_for_remote(home)  # needed by a project on another machine, which this one cannot see
     for entry in _known(home).values():
-        if not entry["downloaded"] or _norm(f"{entry['folder']}/{entry['file']}") in needed:
+        if not entry["downloaded"] or _norm(f"{entry['folder']}/{entry['file']}") in needed | for_remote:
             continue
         place = folder.joinpath(*entry["folder"].split("/"), entry["file"])
         if place.is_file():  # one that was deleted by hand weighs nothing any more
@@ -698,6 +699,28 @@ def add(project: "str | Path", key: str) -> dict:
     return {"added": True, "model": model}
 
 
+#: Where the models that were downloaded for a project of another machine are remembered: no project of this machine needs them, and none lists them.
+FOR_REMOTE_NOTE = "models-for-remote.json"
+
+
+def _remembered_for_remote(home: Path) -> "set[str]":
+    try:
+        found = json.loads((home / FOR_REMOTE_NOTE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return {one for one in found if isinstance(one, str)} if isinstance(found, list) else set()
+
+
+def _remember_for_remote(home: Path, downloaded: "list[dict]") -> None:
+    if not downloaded:
+        return
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / FOR_REMOTE_NOTE
+    with locks.alone(path):
+        keys = _remembered_for_remote(home) | {_norm(f"{entry['folder']}/{entry['file']}") for entry in downloaded}
+        path.write_text(json.dumps(sorted(keys)), encoding="utf-8")
+
+
 #: How long the list of models that comes from another machine may be.
 MAX_REMOTE_LIST = 4 * 1024 * 1024
 
@@ -714,13 +737,20 @@ def for_remote(what: str, *, home: "str | Path | None" = None, models_folder: "s
         entries = json.loads(text.decode("utf-8")) if len(text) <= MAX_REMOTE_LIST else None
     except ValueError:
         entries = None
+    if isinstance(entries, dict) and isinstance(entries.get("models"), list):  # the names to download and the yes come here too, not in the command line
+        asked = [entries.get(name) for name in ("files", "yes_to")]
+        if not all(isinstance(each, list) and all(isinstance(one, str) for one in each) for each in asked):
+            raise ModelsError('what comes on standard input must have "files" and "yes_to" as lists of text.')
+        files, yes_to, entries = [*(files or []), *asked[0]], [*(yes_to or []), *asked[1]], entries["models"]
     if not isinstance(entries, list):
         raise ModelsError("what comes on standard input must be the list of models of a project: a JSON list, at most 4 MiB.")
     with tempfile.TemporaryDirectory(prefix="keepcool-remote-") as folder:
         formats.write(Path(folder) / "keepcool" / "keepcool.json", "config", {"models": entries})
         if what == "list":
             return {**report(folder, home=home, models_folder=models_folder, check=check), "project": None}
-        return download(folder, files or [], yes_to or [], home=home, models_folder=models_folder)
+        done = download(folder, files or [], yes_to or [], home=home, models_folder=models_folder)
+    _remember_for_remote(Path(home) if home is not None else default_home(), [entry for entry in done if entry["state"] == "downloaded"])
+    return done
 
 
 def main(arguments: "list[str] | None" = None) -> int:
