@@ -57,6 +57,10 @@ from . import formats
 HOSTS = ("127.0.0.1", "localhost")
 MAX_BODY = 1024 * 1024
 
+#: A body announced as too large is read and thrown away up to this size, for a moment, before the
+#: answer: an answer sent while the browser is still sending never arrives, the connection just breaks.
+DISCARD_UP_TO = 16 * 1024 * 1024
+
 #: How long serve() waits, at the end, for the answers still being written. Without the wait the
 #: process could end under the very request that closed the page, and "Send" would look failed.
 LAST_ANSWERS_S = 5
@@ -385,8 +389,21 @@ def _handler_for(page: PageServer) -> type:
             except ValueError:
                 length = 0
             if length > MAX_BODY:
+                self._discard(min(length, DISCARD_UP_TO))
                 return None
             return self.rfile.read(length) if length > 0 else b""
+
+        def _discard(self, amount: int) -> None:
+            """Throws away what the client is sending, waiting one second at most for each piece."""
+            self.connection.settimeout(1)
+            try:
+                while amount > 0:
+                    piece = self.rfile.read(min(amount, 65536))
+                    if not piece:
+                        break
+                    amount -= len(piece)
+            except OSError:  # the client stopped sending, or left
+                pass
 
         def _change(self, what: str, raw: bytes) -> None:
             """A POST that changes the page. Only JSON sent as JSON: a form of another site cannot send that."""

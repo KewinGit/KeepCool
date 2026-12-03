@@ -282,6 +282,12 @@ class Draft(Case):
                 self.assertEqual(self.call("POST", "/api/draft", raw=raw, headers={"Content-Type": content_type})[0], 415)
         self.assertEqual(self.state()["revision"], 0)
 
+    def test_a_body_that_is_too_large_is_told_so(self) -> None:
+        too_large = b'{"code": "' + b"x" * (2 * 1024 * 1024) + b'"}'
+        status, body, _ = self.call("POST", "/api/draft", raw=too_large, headers={"Content-Type": "application/json"})
+        self.assertEqual((status, "too large" in body["error"]), (413, True))
+        self.assertEqual(self.state()["revision"], 0)
+
     def test_a_body_announced_as_huge_is_refused_before_reading_it(self) -> None:
         connection = http.client.HTTPConnection("127.0.0.1", self.page.port, timeout=5)
         self.addCleanup(connection.close)
