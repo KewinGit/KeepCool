@@ -1,6 +1,7 @@
 """Small pictures and sounds made on the spot, for the tests."""
 
 import io
+import math
 import struct
 import wave
 
@@ -42,6 +43,19 @@ def gif(*frames: "tuple[int, int]", width: int = 2, height: int = 2) -> bytes:
         packed.append(held & 255)
         out += bytes([len(packed)]) + bytes(packed) + b"\0"
     return out + b"\x3b"
+
+
+def tone(seconds: float, rate: int = 22050) -> bytes:
+    """A sound that can be heard, and that gets softer."""
+    count = round(seconds * rate)
+    samples = (round(12000 * (1 - i / count) * math.sin(2 * math.pi * 330 * i / rate)) for i in range(count))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as sound:
+        sound.setnchannels(1)
+        sound.setsampwidth(2)
+        sound.setframerate(rate)
+        sound.writeframes(b"".join(struct.pack("<h", sample) for sample in samples))
+    return out.getvalue()
 
 
 def wav() -> bytes:

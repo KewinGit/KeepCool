@@ -13,7 +13,7 @@ from typing import Any
 from keepcool import formats, pages, rounds, scenes, trust, votes
 from keepcool.pageserver import PageServer
 
-from .pictures_for_tests import BLUE, GREEN, RED, png, wav
+from .pictures_for_tests import BLUE, GREEN, RED, png, tone, wav
 
 try:
     from playwright.sync_api import sync_playwright
@@ -60,7 +60,7 @@ class Case(unittest.TestCase):
         items.append({"id": "sway", "subject": "sway", "frames": [{"file": f"s{i}.png", "ms": 40} for i in (1, 2, 3)]})
         (art / "rustle.wav").write_bytes(wav())
         items.append({"file": "rustle.wav", "subject": "rustle"})
-        formats.write(art / "sources.json", "sources", {"items": items})
+        self.list(art, items)
         self.configure()
         self.folder = rounds.create(self.project, kind=self.kind, source={"folder": "art"}, family="plants")
         self.build()
@@ -73,6 +73,9 @@ class Case(unittest.TestCase):
         self.addCleanup(self.server.stop)
         self.problems: "list[str]" = []
         self.addCleanup(self.no_problems)
+
+    def list(self, art: Path, items: "list[dict]") -> None:
+        formats.write(art / "sources.json", "sources", {"items": items})
 
     def configure(self) -> None:
         formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"language": "en", "reasons": ["bent stem"]}})
@@ -273,6 +276,22 @@ class Choose(Case):
         self.assertEqual((width % natural, natural, sharp), (0, 16, "pixelated"))
         self.assertGreater(width, natural * 4)
 
+    def test_the_page_is_dark_whatever_the_system_prefers_and_states_can_be_read(self) -> None:
+        for scheme in ("light", "dark"):
+            with self.subTest(scheme):
+                page = self.open({**DESK, "color_scheme": scheme})
+                page.locator(".pic").first.click()
+                page.locator(".exp").first.click()
+                page.locator(".verd [data-v=like]").wait_for()
+                brightness = """e => { const of = (text) => { const c = text.match(/[0-9.]+/g).slice(0, 3).map((v) => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
+                    return .2126 * c[0] + .7152 * c[1] + .0722 * c[2]; }; const s = getComputedStyle(e); return [of(s.backgroundColor), of(s.color)]; }"""
+                back, ink = page.locator("body").evaluate(brightness)
+                self.assertLess(back, 0.05)
+                self.assertGreater((ink + 0.05) / (back + 0.05), 7)
+                for button in ("like",):
+                    back, ink = page.locator(f".verd [data-v={button}]").evaluate(brightness)
+                    self.assertGreater((max(back, ink) + 0.05) / (min(back, ink) + 0.05), 4.5)
+
     def test_the_choices_can_be_cleared(self) -> None:
         page = self.open()
         page.locator(".pic").first.click()
@@ -296,6 +315,118 @@ class Choose(Case):
         page = self.open()
         self.assertEqual(page.locator("h1").text_content(), document["title"])
         self.assertNotEqual(page.title(), "broken")
+
+
+class Explore(Case):
+    kind = "explore"
+
+    def list(self, art: Path, items: "list[dict]") -> None:
+        for number in (1, 2):
+            (art / f"hit-{number}.wav").write_bytes(tone(0.4))
+            items.append({"file": f"hit-{number}.wav", "subject": "hit"})
+        super().list(art, items)
+
+    def test_sounds_and_pictures_are_judged_and_nothing_is_approved(self) -> None:
+        for name, size in SIZES:
+            with self.subTest(name):
+                if name != SIZES[0][0]:
+                    self.doCleanups()
+                    self.setUp()
+                page = self.open(size)
+                self.no_sideways_scroll(page)
+                hit = page.locator('.snd[data-id="hit-1"]')
+                hit.locator(".wave small", has_text="0.4 s").wait_for()
+                hit.locator("[data-a=like]").click()
+                hit.locator("[data-a=note]").click()
+                hit.locator(".snote input").fill("short and dry ")
+                other = page.locator('.snd[data-id="hit-2"]')
+                other.locator("[data-a=reject]").click()
+                picture = page.locator('.tile[data-id="red-flower-1"]')
+                picture.locator(".pic").click()
+                picture = page.locator('.tile[data-id="red-flower-2"]')
+                for expected in ("like", "reject", None, "like", "reject"):
+                    picture.locator(".pic").click()
+                    self.assertEqual(picture.get_attribute("data-v"), expected)
+                page.locator('.tile[data-id="blue-flower-1"] [data-a=note]').click()
+                page.locator('.tile[data-id="blue-flower-1"] .snote input').fill("maybe")
+                self.assertEqual(page.locator(".bar-count").text_content(), "2 liked · 2 rejected · 6 no choice")
+                self.assertEqual(page.locator(".bar-actions .btn").count(), 1)
+                self.no_sideways_scroll(page)
+                answers = self.send(page, "Send")
+                self.assertEqual(
+                    self.said(answers),
+                    {"hit-1": {"choice": "like", "note": "short and dry"}, "hit-2": {"choice": "reject"}, "red-flower-1": {"choice": "like"}, "red-flower-2": {"choice": "reject"}, "blue-flower-1": {"note": "maybe"}},
+                )
+                self.no_sideways_scroll(page)
+                written = {item["id"]: item for item in formats.read(votes.write(self.project, self.folder), "votes")["items"]}
+                self.assertEqual((written["hit-1"]["note"], written["blue-flower-1"]["note"]), ("short and dry", "maybe"))
+                self.assertFalse(any(item.get("approved") for item in written.values()))
+
+    def test_one_sound_plays_at_a_time_and_stops_when_touched(self) -> None:
+        page = self.open()
+        waves = [page.locator(f'.snd[data-id="hit-{number}"] .wave') for number in (1, 2)]
+        waves[0].locator("small", has_text="0.4 s").wait_for()
+        playing = page.locator(".wave[aria-pressed=true]")
+        waves[0].click()
+        page.locator('.snd[data-id="hit-1"] .wave[aria-pressed=true]').wait_for()
+        waves[1].click()
+        page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=true]').wait_for()
+        self.assertEqual(playing.count(), 1)
+        waves[1].click()
+        page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=false]').wait_for()
+        self.assertEqual(playing.count(), 0)
+
+    def test_the_sounds_of_a_subject_play_one_after_the_other(self) -> None:
+        page = self.open()
+        page.locator('.snd[data-id="hit-2"] .wave small', has_text="0.4 s").wait_for()
+        page.locator(".allplay").click()
+        for number in (1, 2):
+            page.locator(f'.snd[data-id="hit-{number}"] .wave[aria-pressed=true]').wait_for()
+        page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=false]').wait_for()
+
+    def test_a_note_is_found_again_with_the_draft(self) -> None:
+        page = self.open()
+        page.locator('.snd[data-id="hit-1"] [data-a=note]').click()
+        page.locator('.snd[data-id="hit-1"] .snote input').fill("too long")
+        self.saved(page)
+        again = self.open(PHONE)
+        self.assertEqual(again.locator('.snd[data-id="hit-1"] .snote input').input_value(), "too long")
+
+
+class Sequence(Case):
+    kind = "verdict"
+
+    def list(self, art: Path, items: "list[dict]") -> None:
+        for name, colour in (("t1.png", GREEN), ("t2.png", RED)):
+            (art / name).write_bytes(png(colour, 30, 20))
+        items.append({"id": "bow", "subject": "bow", "frames": [{"file": "t1.png", "ms": 200}, {"file": "t2.png", "ms": 200}]})
+        formats.write(art / "sources.json", "sources", {"items": items, "sequences": [{"title": "Sway and bow", "items": ["sway", "bow"]}]})
+
+    def test_it_is_seen_in_a_row_and_each_step_is_judged(self) -> None:
+        for name, size in SIZES:
+            with self.subTest(name):
+                if name != SIZES[0][0]:
+                    self.doCleanups()
+                    self.setUp()
+                page = self.open(size)
+                self.no_sideways_scroll(page)
+                steps = page.locator(".seq .step")
+                self.assertEqual([text.split("\n")[0] for text in steps.all_inner_texts()], ["1. Sway", "2. Bow"])
+                for step in (0, 1, 0):  # it goes round by itself
+                    page.locator(".seq .step.on").filter(has_text=f"{step + 1}.").wait_for()
+                size_of = "e => [e.width, e.height]"
+                self.assertEqual(page.locator(".seqstage canvas").first.evaluate(size_of), [30, 30])
+                page.locator(".seq .pb .btn").first.click()
+                steps.nth(1).click()
+                self.assertIn("on", steps.nth(1).get_attribute("class").split())
+                colour = "e => [...e.getContext('2d').getImageData(15, 25, 1, 1).data]"
+                self.assertEqual(page.locator(".seqstage canvas").first.evaluate(colour), [*GREEN])
+                page.locator('.card[data-id="bow"] [data-a=reject]').click()
+                self.assertEqual(steps.nth(1).get_attribute("data-v"), "reject")
+                self.assertIsNone(steps.nth(0).get_attribute("data-v"))
+                page.locator('.card[data-id="sway"] [data-a=approve]').click()
+                answers = self.send(page, "Send")
+                self.assertEqual(self.said(answers), {"sway": {"choice": "like", "approved": True}, "bow": {"choice": "reject"}})
 
 
 class InPlace(Case):

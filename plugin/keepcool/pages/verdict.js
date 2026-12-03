@@ -1,8 +1,10 @@
 /* The "verdict" round, in one step: each item is approved, rejected or almost right. "All good" approves the rest. */
 
 import { ask, chipRow, h, icon } from './kit.js';
-import { durationsOf, Player, Screen, soundButton } from './motion.js';
+import { durationsOf, Player, Screen } from './motion.js';
 import { checksOf, noteField, redoneSection } from './page.js';
+import { sequencesOf } from './sequence.js';
+import { soundButton } from './sound.js';
 
 const BADGES = { approve: ['star', 'approved'], reject: ['cross', 'rejected'], almost: ['pencil', 'almost'] };
 
@@ -152,11 +154,12 @@ export function buildVerdict(page, main) {
       }
       if (frames) frames.paint();
     }
+    for (const sequence of page.sequences) sequence.paint();
     page.count.textContent = words.countVerdict(counts.approve, counts.reject, counts.almost, items.length - counts.approve - counts.reject - counts.almost);
     page.actions.replaceChildren(h('button', { class: 'btn primary', type: 'button', onclick: page.send }, words.send));
   };
 
-  main.append(h('button', { class: 'btn vgo', type: 'button', onclick: allGood }, words.allGood),
+  main.append(h('button', { class: 'btn vgo', type: 'button', onclick: allGood }, words.allGood), ...sequencesOf(page),
     h('div', { class: 'cards' }, items.map(buildCard)), redoneSection(page), ...noteField(page), h('p', { class: 'hint' }, words.noteApprovesNothing));
   new ResizeObserver(() => { for (const { shown } of cards.values()) shown.layout(); }).observe(main);
 }

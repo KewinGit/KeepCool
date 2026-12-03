@@ -7,11 +7,12 @@ import { textsFor } from './texts.js';
 import { readState, Sync } from './sync.js';
 import { openBig } from './big.js';
 import { buildChoose } from './choose.js';
+import { buildExplore } from './explore.js';
 import { buildVerdict } from './verdict.js';
 
-const BUILDERS = { choose: buildChoose, verdict: buildVerdict };
+const BUILDERS = { choose: buildChoose, explore: buildExplore, verdict: buildVerdict };
 
-const EMPTY = { choices: {}, approved: {}, reasons: {}, marks: {}, flags: {}, note: '', step: 1 };
+const EMPTY = { choices: {}, approved: {}, reasons: {}, marks: {}, flags: {}, notes: {}, note: '', step: 1 };
 
 /** The choices of the person, every change saved. Everything on the page reads them from here. */
 class Choices {
@@ -58,6 +59,11 @@ class Choices {
     this.onChange();
   }
 
+  setNote(id, text) {
+    if (text.trim()) this.notes[id] = text; else delete this.notes[id];
+    this.onChange();
+  }
+
   clear() {
     this.load(null);
     this.onChange();
@@ -77,6 +83,7 @@ function answersOf(page) {
     if (choice === 'almost' && choices.marks[id]) entry.almost = choices.marks[id];
     const flags = Object.entries(choices.flagsOf(id)).map(([frame, note]) => ({ frame: Number(frame), ...(note ? { note } : {}) }));
     if (flags.length) entry.frames = flags.sort((one, other) => one.frame - other.frame);
+    if ((choices.notes[id] || '').trim()) entry.note = choices.notes[id].trim();
     if (Object.keys(entry).length > 1) entries.push(entry);
   }
   const answers = { round: page.data.round.round, kind: page.data.round.kind, items: entries };
@@ -105,7 +112,7 @@ function head(page) {
   return h('header', {},
     h('p', { class: 'kline' }, ['KeepCool', data.project, round.round].filter(Boolean).join(' · ')),
     h('h1', {}, data.title),
-    h('p', { class: 'lead' }, data.lead || (round.kind === 'verdict' ? words.leadVerdict : words.leadChoose)),
+    h('p', { class: 'lead' }, data.lead || { choose: words.leadChoose, explore: words.leadExplore, verdict: words.leadVerdict }[round.kind]),
     (round.uncommitted || []).length ? h('p', { class: 'uncommitted' }, icon('warn'), words.uncommittedLine) : '',
     h('details', { class: 'det' }, h('summary', {}, words.roundDetails),
       h('dl', {}, rows.map(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])),
@@ -174,7 +181,7 @@ function sentView(page, state, here) {
       const item = byId.get(entry.id);
       const screen = new Screen(item);
       screen.fit(96, 96);
-      const said = [...(entry.reasons || (entry.almost && entry.almost.reasons) || []).map((code) => chips.get(code) || code), entry.almost && entry.almost.text,
+      const said = [...(entry.reasons || (entry.almost && entry.almost.reasons) || []).map((code) => chips.get(code) || code), entry.almost && entry.almost.text, entry.note,
         ...(entry.frames || []).map((frame) => words.frameMarked(frame.frame + 1) + (frame.note ? `: ${frame.note}` : ''))].filter(Boolean);
       return h('div', { class: 'rif' }, h('div', { class: 'th' }, item.type === 'audio' ? icon('sound') : screen.element),
         h('div', {}, h('b', {}, item.full), said.map((line) => h('span', { class: 'mut' }, line))));
@@ -222,6 +229,7 @@ async function start() {
     onNewer: (draft) => { page.choices.load(draft); page.rebuild(); },
   });
   page.choices = new Choices(page.sync.draft, () => { page.saved(); page.refresh(); });
+  page.sequences = [];
   page.saved = () => page.sync.save(page.choices.asDraft());
   page.send = () => send(page);
   page.big = (item, options = {}) => openBig({

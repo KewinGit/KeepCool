@@ -2,8 +2,9 @@
 what is almost right. It opens over the page and goes from one item to the next. */
 
 import { chipRow, h, icon, justLongPressed } from './kit.js';
-import { Player, Screen, soundButton } from './motion.js';
+import { Player, Screen } from './motion.js';
 import { PlaceScreen } from './place.js';
+import { soundButton } from './sound.js';
 
 /**
  * Opens the large view.

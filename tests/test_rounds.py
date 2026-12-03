@@ -256,6 +256,23 @@ class FromList(Case):
         self.listed({"file": "a.png", "family": "icons"})
         self.assertEqual(self.make(family=None, source={"folder": "art", "family": "doors"})["family"], "icons", "what the item says comes before what the source says")
 
+    def test_a_sequence_names_items_of_the_round(self) -> None:
+        for name in ("slash.png", "Up_Cut.png", "guard.png"):
+            self.put(name)
+        items = [{"id": "slash", "file": "slash.png", "family": "combo"}, {"id": "Up Cut", "file": "Up_Cut.png", "family": "combo"}, {"id": "guard", "file": "guard.png", "family": "other"}]
+        sequences = [{"title": "Combo", "items": ["slash", "Up Cut", "guard"]}, {"items": ["guard", "slash"]}]
+        formats.write(self.art / "sources.json", "sources", {"items": items, "sequences": sequences})
+        # What is of another family is not in the round, and one thing alone is not a sequence.
+        self.assertEqual(self.make(family="combo")["sequences"], [{"title": "Combo", "items": ["slash", "up-cut"]}])
+        self.assertNotIn("sequences", self.make(family="other"))
+
+    def test_a_sequence_not_written_as_it_should_is_refused(self) -> None:
+        self.put("slash.png")
+        for wrong, word in ((["slash"], "must be a list of ids"), ([{"items": ["slash", 3]}], "must be a list of ids"), ([{"items": ["slash", "kick"]}], "kick"), ([{"title": " ", "items": ["slash"]}], "title"), ({"a": 1}, "must be a list")):
+            with self.subTest(wrong):
+                formats.write(self.art / "sources.json", "sources", {"items": [{"id": "slash", "file": "slash.png"}], "sequences": wrong})
+                self.refused("sequence", word)
+
     def test_what_is_wrong_is_told_with_its_position(self) -> None:
         self.put("ok.png")
         self.put("cry.wav", wav())

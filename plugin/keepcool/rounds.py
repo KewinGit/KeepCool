@@ -14,7 +14,12 @@ there is. One item:
     {"subject": "knight-walk", "sheet": {"file": "walk.png", "columns": 6, "rows": 1}, "ms": 80}
 
 with, if wanted, an "id", a "title" to show, "ms" (one number, or one per frame) for a sheet, and any
-field of the project's own, which is kept. Without sources.json the names speak:
+field of the project's own, which is kept. Next to the items, "sequences" says which of them are also seen
+one after the other, named by their id:
+
+    "sequences": [{"title": "Combo", "items": ["slash", "backslash", "uppercut"]}]
+
+Without sources.json the names speak:
 
 - "red-potion-2.png" is another try at the subject "red-potion";
 - a file in a subfolder belongs to the subject named like the subfolder;
@@ -524,6 +529,9 @@ def create(
             if changed:
                 origin["uncommitted"] = True
         document["items"] = _copy(items, root, ready, origin, asked)
+        sequences = _sequences(root, {entry["id"] for entry in document["items"]})
+        if sequences:
+            document["sequences"] = sequences
         if corrects:
             document["corrects"] = corrects
         return _place(project, ready, document)
@@ -674,6 +682,38 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
     if asked is not None and not written:
         raise RoundError(f"none of the items to correct is here: {', '.join(sorted(asked))}")
     return written
+
+
+def _sequences(root: Path, here: "set[str]") -> "list[dict]":
+    """The sequences the list of the source declares, with only the items that are in the round, named as the round names them.
+
+    What is left of a sequence is kept if at least two of its items are here: a round may be about one
+    family, or only about what has to be corrected. A name that is of no item of the list is refused.
+    """
+    listed = root / "sources.json"
+    if not listed.is_file():
+        return []
+    source = formats.read(listed, "sources")
+    declared = source.get("sequences", [])
+    if not isinstance(declared, list):
+        raise RoundError(f'{listed}: "sequences" must be a list.')
+    named = {slug(entry["id"]) for entry in source["items"] if isinstance(entry.get("id"), str)}
+    found = []
+    for position, sequence in enumerate(declared):
+        where = f"{listed}: sequence {position}"
+        names = sequence.get("items") if isinstance(sequence, dict) else None
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise RoundError(f'{where}: "items" must be a list of ids.')
+        title = sequence.get("title")
+        if title is not None and (not isinstance(title, str) or not title.strip()):
+            raise RoundError(f'{where}: "title" must be a text that is not empty.')
+        unknown = [name for name in names if slug(name) not in named]
+        if unknown:
+            raise RoundError(f"{where}: no item of the list has the id {', '.join(unknown)}.")
+        kept = [slug(name) for name in names if slug(name) in here]
+        if len(kept) > 1:
+            found.append({**({"title": title} if title else {}), "items": kept})
+    return found
 
 
 def _frames(item: Item) -> "list[tuple[Path | bytes, str, int]]":

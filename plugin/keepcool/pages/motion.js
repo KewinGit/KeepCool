@@ -3,7 +3,7 @@
 The frames are loaded once and kept: the server tells the browser not to keep files, so changing the
 address of a picture at every frame would ask for it again each time. */
 
-import { h, icon, scaleToFit } from './kit.js';
+import { h, scaleToFit } from './kit.js';
 
 /** Plays a list of durations: calls show(i) at every frame. */
 export class Player {
@@ -125,22 +125,3 @@ export class Screen {
 
 /** The durations of an item's frames. */
 export const durationsOf = (item) => (item.frames || []).map((frame) => frame.ms);
-
-/** A button that plays the sound of an item. One sound at a time. */
-let sounding = null;
-export function soundButton(item, words) {
-  const audio = new Audio(item.file);
-  audio.preload = 'none';
-  const button = h('button', { class: 'btn sound', type: 'button', 'aria-label': `${words.listen}: ${item.full}` }, icon('play'), words.listen);
-  const paint = () => button.replaceChildren(icon(audio.paused ? 'play' : 'pause'), audio.paused ? words.listen : words.pause);
-  button.addEventListener('click', (event) => {
-    event.stopPropagation();
-    if (!audio.paused) { audio.pause(); return; }
-    if (sounding && sounding !== audio) sounding.pause();
-    sounding = audio;
-    audio.currentTime = 0;
-    audio.play().catch(paint);
-  });
-  for (const name of ['play', 'pause', 'ended']) audio.addEventListener(name, paint);
-  return button;
-}

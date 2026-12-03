@@ -21,7 +21,7 @@ from . import formats, rounds
 ASSETS = Path(__file__).resolve().parent / "pages"
 
 #: The rounds this version has a page for.
-KINDS = ("choose", "verdict")
+KINDS = ("choose", "explore", "verdict")
 
 
 def preferences(project: "str | Path") -> dict:

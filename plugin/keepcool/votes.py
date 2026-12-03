@@ -6,7 +6,7 @@ the round itself is not in git and may be cleaned away. An item is:
 
     {"id": ..., "type": ..., "subject": ..., "choice": "like" | "reject" | "almost", "approved": true,
      "reasons": [...], "almost": {"marks": [...], "text": ..., "reasons": [...], "frame": ...},
-     "frames": [{"frame": ..., "note": ...}], "thumbnail": "<round>/<id>.png", "origin": {...}}
+     "frames": [{"frame": ..., "note": ...}], "note": ..., "thumbnail": "<round>/<id>.png", "origin": {...}}
 
 with only the fields that say something. The "hypotheses" on the rejects are written later, by Claude,
 and stay apart from what the person said.
@@ -131,6 +131,8 @@ def _entry(entry: dict, item: dict) -> dict:
         kept["reasons"] = _texts(entry["reasons"])
     if entry.get("almost") is not None:
         kept["almost"] = _almost(entry["almost"], item)
+    if entry.get("note"):
+        kept["note"] = _text(entry["note"])
     if entry.get("frames"):
         kept["frames"] = [_frame(flag, item) for flag in _objects(entry["frames"])]
     return kept

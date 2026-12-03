@@ -1,9 +1,11 @@
 /* The "choose" round, in two steps: first what is liked and what is not, then the approved ones among the liked. */
 
 import { chipRow, h, icon, longPress } from './kit.js';
-import { Player, Screen, soundButton } from './motion.js';
+import { Player, Screen } from './motion.js';
 import { checksOf, noteField, redoneSection } from './page.js';
 import { PlaceScreen } from './place.js';
+import { sequencesOf } from './sequence.js';
+import { soundButton } from './sound.js';
 
 /** One tap likes, two reject, three nothing. A tap on an "almost" starts again from like. */
 const NEXT = { like: 'reject', reject: null };
@@ -59,7 +61,7 @@ export function buildChoose(page, main) {
     return tile;
   }
 
-  const first = h('section', {});
+  const first = h('section', {}, sequencesOf(page));
   const grids = new Map();
   for (const subject of subjects) {
     const grid = h('div', { class: 'grid' }, subject.items.map(buildTile));
@@ -193,6 +195,7 @@ export function buildChoose(page, main) {
     }
     if (openReasons && choices.get(openReasons.item.id) !== 'reject') hideReasons();
     for (const { paint } of pickers) if (paint) paint();
+    for (const sequence of page.sequences) sequence.paint();
     const liked = count('like');
     const button = (label, onclick, primary, disabled) => h('button', { class: 'btn' + (primary ? ' primary' : ''), type: 'button', disabled, onclick }, label);
     if (page.approving) {
