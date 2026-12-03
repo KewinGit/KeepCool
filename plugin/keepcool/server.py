@@ -115,9 +115,10 @@ class Settings:
     start_command: "list[str] | None" = None
     wait_above_gpu_percent: float = DEFAULT_LIMITS["wait_above_gpu_percent"]
     wait_below_free_vram_mb: float = DEFAULT_LIMITS["wait_below_free_vram_mb"]
+    models_folder: "str | None" = None
 
     def as_dict(self) -> dict:
-        return {"address": self.address, "start_command": self.start_command, "wait_above_gpu_percent": self.wait_above_gpu_percent, "wait_below_free_vram_mb": self.wait_below_free_vram_mb}
+        return {"address": self.address, "start_command": self.start_command, "models_folder": self.models_folder, "wait_above_gpu_percent": self.wait_above_gpu_percent, "wait_below_free_vram_mb": self.wait_below_free_vram_mb}
 
 
 def _home(home: "str | Path | None") -> Path:
@@ -131,6 +132,7 @@ def settings(home: "str | Path | None" = None) -> Settings:
     return Settings(
         address=comfyui.get("url") or DEFAULT_ADDRESS,
         start_command=list(comfyui["start_command"]) if comfyui.get("start_command") else None,
+        models_folder=document.get("models_folder") or None,
         **{name: load.get(name, default) for name, default in DEFAULT_LIMITS.items()},
     )
 
@@ -143,11 +145,13 @@ def configure(
     no_start_command: bool = False,
     wait_above_gpu_percent: "float | None" = None,
     wait_below_free_vram_mb: "float | None" = None,
+    models_folder: "str | Path | None" = None,
 ) -> Settings:
     """Writes what is given into the machine config, and leaves the rest of it as it is. Returns the settings read back.
 
     The address must be one on this machine: ComfyUI has no password, so it is reached through a tunnel and not across a network.
-    A limit of 0 switches that limit off. The file is written with its lock held, like the list of projects.
+    The models folder must be there, and is written as a whole path, so that it means the same from any folder. A limit of 0
+    switches that limit off. The file is written with its lock held, like the list of projects.
     """
     home = _home(home)
     limits = {"wait_above_gpu_percent": wait_above_gpu_percent, "wait_below_free_vram_mb": wait_below_free_vram_mb}
@@ -158,6 +162,11 @@ def configure(
     for name, value in limits.items():
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or (name == "wait_above_gpu_percent" and value > 100)):
             raise ServerError(f"{name} must be a number from 0 {'to 100' if name == 'wait_above_gpu_percent' else 'up'} (0 switches it off), found {formats._show(value)}.")
+    if models_folder is not None:
+        folder = Path(models_folder).expanduser()
+        if not folder.is_dir():
+            raise ServerError(f"there is no folder {folder}: the models folder is the one where ComfyUI keeps its models, with folders like checkpoints and loras in it.")
+        models_folder = str(folder.resolve())
     home.mkdir(parents=True, exist_ok=True)
     path = home / "config.json"
     try:
@@ -171,7 +180,10 @@ def configure(
             if no_start_command:
                 comfyui["start_command"] = None
             load.update({name: value for name, value in limits.items() if value is not None})
-            formats.write(path, "machine", {**document, "comfyui": comfyui, "load": load})
+            changed = {**document, "comfyui": comfyui, "load": load}
+            if models_folder is not None:
+                changed["models_folder"] = models_folder
+            formats.write(path, "machine", changed)
     except TimeoutError as error:
         raise ServerError(str(error)) from None
     return settings(home)
@@ -914,7 +926,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         ("stop", "stop the server that KeepCool started, if its queue is empty"),
         ("free", "unload the models and free the video memory, if the queue is empty"),
         ("wait", "wait while the card is busy"),
-        ("config", "write the address, the start command and the limits of load in the machine config"),
+        ("config", "write the address, the start command, the models folder and the limits of load in the machine config"),
     ):
         one = actions.add_parser(action, help=words)
         one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
@@ -927,6 +939,7 @@ def main(arguments: "list[str] | None" = None) -> int:
             one.add_argument("--address", help="where ComfyUI listens, like http://127.0.0.1:8188")
             one.add_argument("--start-command", type=_json_list, help='the command that starts ComfyUI, a JSON list of arguments: ["python", "main.py", "--port", "8188"]')
             one.add_argument("--no-start-command", action="store_true", help="forget the start command")
+            one.add_argument("--models-folder", help="the folder where ComfyUI keeps its models")
             one.add_argument("--wait-above-gpu-percent", type=float, help="wait while the card works above this percent (0: never)")
             one.add_argument("--wait-below-free-vram-mb", type=float, help="wait while less than this many MiB of video memory are free for ComfyUI (0: never)")
     options = parser.parse_args(arguments)
@@ -952,6 +965,7 @@ def main(arguments: "list[str] | None" = None) -> int:
                 no_start_command=options.no_start_command,
                 wait_above_gpu_percent=options.wait_above_gpu_percent,
                 wait_below_free_vram_mb=options.wait_below_free_vram_mb,
+                models_folder=options.models_folder,
             ).as_dict()
     except (OSError, formats.FormatError, ComfyError, ServerError) as error:
         print(f"keepcool: {error}", file=sys.stderr)

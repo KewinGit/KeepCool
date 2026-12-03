@@ -251,13 +251,30 @@ class Config(Case):
         formats.write(self.root / "other.json", "machine", {})
         self.home.mkdir()
         formats.write(self.home / "config.json", "machine", {"projects": [{"path": "/work/game", "models": ["a"]}], "comfyui": {"folder": "x"}})
-        done = server.configure(self.home, address="http://localhost:8001", start_command=["python", "main.py", "--port", "8001"], wait_above_gpu_percent=0, wait_below_free_vram_mb=4096)
+        models = self.root / "models"
+        models.mkdir()
+        done = server.configure(self.home, address="http://localhost:8001", start_command=["python", "main.py", "--port", "8001"], wait_above_gpu_percent=0, wait_below_free_vram_mb=4096, models_folder=models)
         self.assertEqual(done, server.settings(self.home))
-        self.assertEqual(done.as_dict(), {"address": "http://localhost:8001", "start_command": ["python", "main.py", "--port", "8001"], "wait_above_gpu_percent": 0, "wait_below_free_vram_mb": 4096})
+        self.assertEqual(done.as_dict(), {"address": "http://localhost:8001", "start_command": ["python", "main.py", "--port", "8001"], "models_folder": str(models.resolve()), "wait_above_gpu_percent": 0, "wait_below_free_vram_mb": 4096})
         document = formats.read(self.home / "config.json", "machine")
         self.assertEqual(document["projects"], [{"path": "/work/game", "models": ["a"]}])
         self.assertEqual(document["comfyui"]["folder"], "x")
         self.assertFalse((self.home / "config.json.lock").exists())
+
+    def test_a_models_folder_that_is_not_there_is_refused_and_one_from_here_is_written_whole(self) -> None:
+        with self.assertRaisesRegex(ServerError, "no folder"):
+            server.configure(self.home, models_folder=self.root / "nowhere")
+        self.assertFalse((self.home / "config.json").exists())
+        here = self.root / "here"
+        here.mkdir()
+        before = os.getcwd()
+        os.chdir(self.root)
+        try:
+            written = server.configure(self.home, models_folder="here").models_folder
+        finally:
+            os.chdir(before)
+        self.assertEqual(written, str(here.resolve()))
+        self.assertEqual(server.configure(self.home, address="http://127.0.0.1:9000").models_folder, written)
 
     def test_one_thing_at_a_time_leaves_the_others(self) -> None:
         server.configure(self.home, address="http://127.0.0.1:9000", start_command=["a"])
@@ -1084,7 +1101,7 @@ class Commands(Case):
     def test_config_writes_and_prints_what_it_read_back(self) -> None:
         code, out, _ = self.run_command("config", "--address", "http://127.0.0.1:8200", "--start-command", '["python", "main.py", "--port", "8200"]', "--wait-above-gpu-percent", "75")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out), {"address": "http://127.0.0.1:8200", "start_command": ["python", "main.py", "--port", "8200"], "wait_above_gpu_percent": 75, "wait_below_free_vram_mb": 2048})
+        self.assertEqual(json.loads(out), {"address": "http://127.0.0.1:8200", "start_command": ["python", "main.py", "--port", "8200"], "models_folder": None, "wait_above_gpu_percent": 75, "wait_below_free_vram_mb": 2048})
         code, out, _ = self.run_command("config")
         self.assertEqual(json.loads(out)["address"], "http://127.0.0.1:8200")
         code, out, _ = self.run_command("config", "--no-start-command")

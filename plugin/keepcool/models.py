@@ -115,8 +115,8 @@ def _models_folder(home: Path, given: "str | Path | None") -> Path:
             given = None
     if given is None or not str(given).strip():
         raise ModelsError(
-            'KeepCool does not know where ComfyUI keeps its models. Give the folder with --models-folder, or write it as "models_folder" '
-            f"in {home / 'config.json'}."
+            "KeepCool does not know where ComfyUI keeps its models. Give the folder with --models-folder, or write it once with: "
+            "python kc.py comfy config --models-folder FOLDER"
         )
     folder = Path(given)
     if not folder.is_absolute():

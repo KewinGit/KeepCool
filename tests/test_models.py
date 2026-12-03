@@ -314,7 +314,7 @@ class Listing(Case):
             with self.subTest(machine=setup):
                 if setup is not None:
                     formats.write(self.home / "config.json", "machine", setup)
-                with self.assertRaisesRegex(models.ModelsError, "--models-folder.*models_folder"):
+                with self.assertRaisesRegex(models.ModelsError, "--models-folder.*comfy config --models-folder"):
                     models.report(self.project, home=self.home)
         with self.assertRaisesRegex(models.ModelsError, "full path"):
             models.report(self.project, home=self.home, models_folder="models")
