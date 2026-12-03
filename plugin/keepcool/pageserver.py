@@ -845,7 +845,15 @@ def main(arguments: "list[str] | None" = None) -> int:
     parser.add_argument("--port", type=_port, default=0, help="the port to ask for; another one is taken if it is busy")
     parser.add_argument("--lifetime-s", type=_seconds, default=72 * 3600, help="seconds before an unanswered page expires")
     parser.add_argument("--linger-s", type=_seconds, default=600, help="seconds the server stays after the page closes")
+    parser.add_argument("--draft-from", help="a draft file (drafts/<page id>.json of an earlier page): its draft is where this page starts")
     options = parser.parse_args(arguments)
+    draft = None
+    if options.draft_from:
+        try:
+            draft = formats.read(options.draft_from, "draft")["draft"]
+        except (OSError, formats.FormatError) as error:
+            print(f"keepcool: the draft to start from cannot be read: {error}", file=sys.stderr)
+            return 1
     page = PageServer(
         page_dir=options.page_dir,
         title=options.title,
@@ -856,6 +864,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         port=options.port,
         lifetime_s=options.lifetime_s,
         linger_s=options.linger_s,
+        draft=draft,
     )
     return run(page)
 
