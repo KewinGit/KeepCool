@@ -1,0 +1,15 @@
+{
+  "name": "keepcool",
+  "description": "KeepCool, a Claude Code plugin that keeps a project's images consistent with its style.",
+  "owner": {
+    "name": "Kevin Corso"
+  },
+  "plugins": [
+    {
+      "name": "keepcool",
+      "source": "./plugin",
+      "description": "Keeps a project's images consistent with its style: review pages, rules learned from rejections, ComfyUI generation.",
+      "category": "design"
+    }
+  ]
+}

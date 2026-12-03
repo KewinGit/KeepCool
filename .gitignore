@@ -1,0 +1,17 @@
+# Local working notes and task tracking: never part of the public repository.
+privato/
+busybee/
+/CLAUDE.md
+/.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Editors and operating systems
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

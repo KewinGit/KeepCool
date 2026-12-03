@@ -1,0 +1,16 @@
+{
+  "name": "keepcool",
+  "description": "Keeps a project's images consistent with its style: review pages, rules learned from rejections, ComfyUI generation.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Kevin Corso"
+  },
+  "license": "MIT",
+  "keywords": [
+    "images",
+    "style",
+    "comfyui",
+    "pixel-art",
+    "review"
+  ]
+}
