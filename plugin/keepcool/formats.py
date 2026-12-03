@@ -1119,7 +1119,7 @@ _PIXEL_OPTIONS: "dict[str, dict[str, tuple]]" = {
         "soft": ("integer", 0, 8),
         "min_hole": ("integer", 1, 100000),
     },
-    "subject": {"alpha_min": ("integer", 1, 255), "share": ("number", 0, 1), "keep": ("choice", ("all", "largest"))},
+    "subject": {"alpha_min": ("integer", 1, 255), "share": ("number", 0, 1), "dust": ("number", 0, 0.05), "keep": ("choice", ("all", "largest"))},
     "reduce": {
         "method": ("method",),
         "alpha_threshold": ("alpha",),

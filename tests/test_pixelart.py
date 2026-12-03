@@ -377,9 +377,23 @@ class Pieces2(unittest.TestCase):
 
     def test_one_piece_is_no_warning_and_a_speck_is_not_a_piece(self) -> None:
         picture = ball()
-        picture[5, 5, :3] = (0, 0, 0)
-        (_,), numbers, warnings = run(picture, steps={"background": {}, "subject": {}})
-        self.assertEqual((numbers["subject"]["pieces"], numbers["subject"]["specks"], warnings), (1, 1, []))
+        picture[5:7, 5:7, :3] = (0, 0, 0)
+        (made,), numbers, warnings = run(picture, steps={"background": {}, "subject": {}})
+        self.assertEqual((numbers["subject"]["pieces"], numbers["subject"]["specks"], numbers["subject"]["dust"], warnings), (1, 1, 0, []))
+        self.assertEqual(int(made[5, 5, 3]), 255)
+
+    def test_a_grain_of_ground_in_a_corner_is_dust_and_does_not_make_the_subject_smaller(self) -> None:
+        picture = ball(size=200, radius=60)
+        clean = run(picture, steps={"background": {}, "subject": {}, "reduce": {"method": "dominant"}}, size={"height": 32})[0][0]
+        picture[199, 0:2, :3] = (0, 0, 0)  # two pixels, less than 0.0005 of the 11300 of the ball
+        made, numbers, warnings = run(picture, steps={"background": {}, "subject": {}})
+        self.assertEqual((numbers["subject"]["pieces"], numbers["subject"]["specks"], numbers["subject"]["dust"], warnings), (1, 0, 1, []))
+        self.assertEqual(int(made[0][199, 0, 3]), 0)
+        (small,), numbers, _ = run(picture, steps={"background": {}, "subject": {}, "reduce": {"method": "dominant"}}, size={"height": 32})
+        self.assertEqual(numbers["reduce"]["subject_box"], [40, 40, 160, 160])
+        np.testing.assert_array_equal(small, clean)
+        (kept,), numbers, _ = run(picture, steps={"background": {}, "subject": {"dust": 0}})
+        self.assertEqual((numbers["subject"]["specks"], numbers["subject"]["dust"], int(kept[199, 0, 3])), (1, 0, 255))
 
     def test_what_is_large_is_a_share_of_the_largest(self) -> None:
         (_,), numbers, _ = run(self.two_balls(), steps={"background": {}, "subject": {"share": 0.5}})
