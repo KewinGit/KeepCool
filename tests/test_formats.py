@@ -51,6 +51,17 @@ SAMPLES = {
         "updated": "2026-01-31T09:30:00Z",
         "expires": "2026-02-03T09:00:00Z",
     },
+    "draft": {
+        "page": "p-20260101-120000-abc123",
+        "revision": 3,
+        "saved": "2026-01-31T09:20:00Z",
+        "draft": {"red-potion-1": "like"},
+    },
+    "answers": {
+        "page": "p-20260101-120000-abc123",
+        "sent": "2026-01-31T09:30:00Z",
+        "answers": {"red-potion-1": "reject"},
+    },
     "sources": {
         "items": [
             {
@@ -303,9 +314,9 @@ class Writing(Case):
         self.assertEqual(formats.read(path, "votes")["round"], "potions-02")
 
     def test_letters_outside_ascii_are_written_as_they_are(self) -> None:
-        formats.write(self.path, "page", {**SAMPLES["page"], "title": "Pozioni, già viste"})
-        self.assertIn("Pozioni, già viste", self.path.read_bytes().decode("utf-8"))
-        self.assertEqual(formats.read(self.path, "page")["title"], "Pozioni, già viste")
+        formats.write(self.path, "page", {**SAMPLES["page"], "title": "Crème brûlée, déjà vu"})
+        self.assertIn("Crème brûlée, déjà vu", self.path.read_bytes().decode("utf-8"))
+        self.assertEqual(formats.read(self.path, "page")["title"], "Crème brûlée, déjà vu")
 
     def test_data_that_is_not_an_object_is_refused(self) -> None:
         with self.assertRaisesRegex(FormatError, "an array"):

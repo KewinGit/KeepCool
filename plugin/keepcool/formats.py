@@ -176,6 +176,10 @@ KINDS: dict[str, Kind] = {
         ),
         # The list a project command may write next to its images: subject, family, frames with their durations, scene.
         Kind("sources", 1, required={"items": "array"}, object_lists=("items",)),
+        # drafts/<page id>.json in the user's .keepcool folder: the choices not sent yet, as the page server last got them.
+        Kind("draft", 1, required={"page": "string", "revision": "integer", "saved": "timestamp", "draft": "object"}),
+        # The answers of a page, written once by its server where the page file says, when the person sends them.
+        Kind("answers", 1, required={"page": "string", "sent": "timestamp", "answers": "object"}),
     )
 }
 
@@ -234,6 +238,7 @@ def write(path: "str | os.PathLike[str]", kind: "str | Kind", data: dict) -> Non
 
 
 def _kind(kind: "str | Kind") -> Kind:
+    """The Kind for a name. A Kind passes through, so a caller may bring one of its own."""
     if isinstance(kind, Kind):
         return kind
     if kind not in KINDS:
@@ -259,6 +264,7 @@ def _key_that_is_not_text(value: Any, where: str = "") -> "str | None":
 
 
 def _no_constant(name: str) -> None:
+    """Refuses NaN and Infinity, which Python's json reads although JSON has no such values."""
     raise ValueError(f"{name} is not a JSON value")
 
 
@@ -271,6 +277,7 @@ def _spell(value: Any) -> str:
 
 
 def _refuse(path: Path, problems: list[str]) -> None:
+    """Raises one FormatError that names the file and lists every problem found in it."""
     if problems:
         raise FormatError(f"{path}: " + "; ".join(problems) + ".")
 
@@ -317,6 +324,10 @@ def _current(path: Path, document: dict, kind: Kind) -> dict:
 
 
 def _problems(document: dict, kind: Kind) -> list[str]:
+    """Everything wrong with the top-level fields of a document, in words; empty if it is fine.
+
+    All the problems are collected, not just the first, so a file is fixed in one pass.
+    """
     problems = [f'required field "{name}" is missing' for name in kind.required if name not in document]
     for name, expected in {**kind.required, **kind.optional}.items():
         if name not in document:
@@ -340,6 +351,7 @@ def _problems(document: dict, kind: Kind) -> list[str]:
 
 
 def _spell_type(name: str) -> str:
+    """A declared type as an error message names it: "an array", "a UTC time like ..."."""
     return _EXPECTED.get(name) or ("an " if name[0] in "aeio" else "a ") + name
 
 
