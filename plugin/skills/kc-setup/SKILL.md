@@ -35,7 +35,27 @@ Accept only what the person chose. Nothing chosen is fine.
 
 ## 3. Style guide
 
-If the project has a style guide, say it can be imported later. Do not import it now.
+If the project has a style guide with rules in it, its rules can be imported, once. Read the guide, and write what you understood in a JSON file outside the project:
+
+```
+{"guide": "docs/style.md", "section": "Rules", "rules": [{"text": "One flower per picture.", "scope": {"level": "project"}, "acts": {"as": "guidance"}, "defect": "two objects"}]}
+```
+
+- "section" is the heading of the chapter that holds only rules. That chapter becomes a line that points to the readable rules. Leave "section" out if the rules are mixed with other things: then the guide is not touched.
+- One entry for each rule, in the words of the guide. Invent nothing, and leave out what is description, palette or story.
+- "scope": `{"level": "project"}`, or `"style"`, `"family"`, `"subject"` with a `"name"`. "acts": `{"as": "guidance"}`, or `{"as": "prompt", "prompt": "...", "negative": "..."}` with English words for what a generator draws. "defect": the short name of what the rule prevents.
+
+```
+python "${CLAUDE_PLUGIN_ROOT}/kc.py" guide show --project . --document FILE
+```
+
+Show the person the whole list of rules, what is in `same_defect` (a rule like it is there already), and what would leave the guide (`leaves_the_guide`). If some text there is not in any rule, say so: it would only stay in the copy. Ask for one yes to the whole list. After a yes:
+
+```
+python "${CLAUDE_PLUGIN_ROOT}/kc.py" guide import --project . --document FILE
+```
+
+Say how many rules came in, where they can be read (`readable`) and where the copy of the guide is (`copy`). Old votes are not imported.
 
 ## 4. Old rounds
 
@@ -55,5 +75,5 @@ If `leftovers` is more than 0, say that some files could not be deleted yet and 
 
 - Never delete, move or edit anything in `keepcool/rounds` yourself: only `setup clean`, and only after a yes.
 - Never clean a round that `weight` does not show as cleanable, and never ask the person to override it; `why_not` says why it stays.
-- Never accept a starter rule the person did not choose.
+- Never accept a starter rule the person did not choose, and never import a guide without a yes to the list.
 - Never open a window or a browser.

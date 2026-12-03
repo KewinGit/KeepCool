@@ -8,6 +8,7 @@ import sys
 
 COMMANDS = {
     "setup": "prepare a project and this machine, see what the rounds weigh, clean them",
+    "guide": "take the rules out of a style guide the project already has, once",
     "round": "make a round of things to judge",
     "trust": "list the commands of a project, or open the page where they are approved",
     "review": "open the page of a round, collect what was answered",

@@ -232,6 +232,26 @@ def add(
     return made
 
 
+def add_all(project: "str | Path", entries: "list[dict]", *, origin: str, why: str, extra: dict) -> "tuple[list[dict], list[dict]]":
+    """Adds several active rules in one go: all of them or none. Returns the new ones, and those that were there already.
+
+    A rule is there already if one of the same origin, with the same extra fields, has the same text and scope,
+    so that doing it again after a crash adds nothing.
+    """
+    rules = load(project)
+    added: "list[dict]" = []
+    already: "list[dict]" = []
+    for entry in entries:
+        twin = next((rule for rule in rules if rule["origin"] == origin and rule["text"] == entry["text"] and rule["scope"] == entry["scope"] and all(rule.get(name) == value for name, value in extra.items())), None)
+        if twin:
+            already.append(twin)
+        else:
+            added.append(_make(rules + added, state="active", why=why, extra=extra, origin=origin, evidence=[], **entry))
+    if added:
+        save(project, rules + added)
+    return added, already
+
+
 def _make(rules: "list[dict]", *, state: str, why: "str | None" = None, extra: "dict | None" = None, **fields: Any) -> dict:
     """A new rule, with the next id after those of rules and the history of its birth, checked."""
     now = _now()
