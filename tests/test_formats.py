@@ -26,6 +26,7 @@ SAMPLES = {
         "pages": {"language": "en"},
         "thumbnails": True,
         "rounds_without_approval": 3,
+        "hook": "carry-to-game",
     },
     "machine": {
         "comfyui": {"url": "http://127.0.0.1:8188", "start_command": None},
@@ -105,7 +106,37 @@ SAMPLES = {
         "items": [{"id": "red-potion-1", "choice": "reject", "reasons": ["style"], "note": "too dark"}],
         "hypotheses": [{"text": "outline too thick", "confirmed": False}],
     },
-    "registry": {"approved": [{"id": "red-potion", "round": "potions-02", "product": None}]},
+    "registry": {
+        "approved": [
+            {
+                "id": "potions/red-potion",
+                "family": "potions",
+                "subject": "red potion",
+                "type": "image",
+                "round": "potions-02",
+                "item": "red-potion-1",
+                "files": {"file": "keepcool/approved/potions/red-potion/item.png", "large": "keepcool/approved/potions/red-potion/large.png"},
+                "origin": {"from": "folder", "path": "art/potions", "file": "red-potion-1.png"},
+                "approved": "2026-01-31T09:30:00Z",
+                "product": {
+                    "at": "2026-02-01T10:00:00Z",
+                    "paths": ["game/potions/red.png"],
+                    "earlier": [{"at": "2026-01-31T12:00:00Z", "paths": ["game/potions/old-red.png"]}],
+                },
+            },
+            {
+                "id": "potions/swing",
+                "family": "potions",
+                "subject": "swing",
+                "type": "animation",
+                "round": "potions-02",
+                "item": "swing",
+                "files": {"frames": [{"file": "keepcool/approved/potions/swing/frames/000.png", "ms": 80}]},
+                "approved": "2026-01-31T09:30:00Z",
+                "product": None,
+            },
+        ]
+    },
     "page": {
         "id": "p-20260101-120000-abc123",
         "title": "Potions, round 2",
@@ -389,6 +420,66 @@ class StarterKind(Case):
         for acts in ({"as": "guidance"}, {"as": "prompt", "negative": "shadow"}, {"as": "check", "command": "two-objects"}):
             with self.subTest(acts=acts):
                 formats.write(self.path, "starter", {"rules": [self.starter(acts=acts, scope={"level": "family", "name": "potions"})]})
+
+
+class RegistryKind(Case):
+    def entry(self, **changes: object) -> dict:
+        return {**SAMPLES["registry"]["approved"][0], **changes}
+
+    def read_with(self, *entries: dict) -> None:
+        self.put(self.stored("registry", approved=list(entries)))
+
+    def test_the_sample_is_read_back_as_it_was_written(self) -> None:
+        formats.write(self.path, "registry", SAMPLES["registry"])
+        self.assertEqual(formats.read(self.path, "registry")["approved"], SAMPLES["registry"]["approved"])
+
+    def test_an_entry_that_lacks_what_it_is_made_of_is_refused_and_named(self) -> None:
+        self.read_with({"id": "potions/red-potion", "round": "potions-02"})
+        self.refused("registry", '"potions/red-potion"', '"family"', '"subject"', '"item"', '"files"', '"approved"')
+
+    def test_what_is_the_wrong_kind_of_thing_is_refused(self) -> None:
+        for change, words in (
+            ({"files": []}, '"files"'),
+            ({"files": {}}, '"files"'),
+            ({"files": {"file": 3}}, '"file"'),
+            ({"files": {"frames": []}}, '"frames"'),
+            ({"files": {"frames": [{"ms": 80}]}}, '"frames"'),
+            ({"files": {"file": "a.png", "large": 1}}, '"large"'),
+            ({"approved": "yesterday"}, '"approved"'),
+            ({"origin": "somewhere"}, '"origin"'),
+            ({"product": "done"}, '"product"'),
+            ({"product": {"at": "2026-02-01T10:00:00Z", "paths": "a.png"}}, '"paths"'),
+            ({"product": {"at": "today", "paths": []}}, '"at"'),
+            ({"product": {"at": "2026-02-01T10:00:00Z", "paths": [1]}}, '"paths"'),
+            ({"product": {"at": "2026-02-01T10:00:00Z", "paths": [], "earlier": [{"paths": []}]}}, '"earlier"'),
+        ):
+            with self.subTest(change=change):
+                self.read_with(self.entry(**change))
+                self.refused("registry", '"potions/red-potion"', words)
+
+    def test_a_path_that_leaves_the_project_is_refused(self) -> None:
+        for path in ("/etc/passwd", "C:/Windows/x.png", "\\\\host\\share\\x.png", "a/../../b.png", "a\0b"):
+            with self.subTest(path=path):
+                self.read_with(self.entry(files={"file": path}))
+                self.refused("registry", '"files"')
+                self.read_with(self.entry(product={"at": "2026-02-01T10:00:00Z", "paths": [path]}))
+                self.refused("registry", '"paths"')
+
+    def test_an_id_or_an_item_cannot_be_there_twice(self) -> None:
+        self.read_with(self.entry(), self.entry(item="other"))
+        self.refused("registry", '"potions/red-potion"', "twice")
+        self.read_with(self.entry(), self.entry(id="potions/red-potion-2"))
+        self.refused("registry", "potions-02", "red-potion-1", "twice")
+
+    def test_a_field_of_a_later_release_is_kept(self) -> None:
+        formats.write(self.path, "registry", {"approved": [self.entry(licence="mit")]})
+        self.assertEqual(formats.read(self.path, "registry")["approved"][0]["licence"], "mit")
+
+
+class ConfigHook(Case):
+    def test_the_hook_is_the_name_of_a_command_as_text(self) -> None:
+        self.put(self.stored("config", hook=["carry"]))
+        self.refused("config", '"hook"', "a string")
 
 
 class RulesKind(Case):

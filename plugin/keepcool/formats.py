@@ -300,6 +300,89 @@ def rules_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+def is_project_path(value: Any) -> bool:
+    """A text that names a place inside a project: relative, no drive, no NUL, and no way up out of the folder."""
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and "\0" not in value
+        and ":" not in value
+        and not value.startswith(("/", "\\"))
+        and ".." not in value.replace("\\", "/").split("/")
+    )
+
+
+def _paths_problem(where: str, paths: Any) -> "str | None":
+    if not isinstance(paths, list) or not all(is_project_path(path) for path in paths):
+        return f'{where} "paths" must be a list of paths inside the project, found {_show(paths)}'
+    return None
+
+
+def _product_problems(product: Any) -> list[str]:
+    """What a hook made of an approved picture: when, where it went, and what was there before."""
+    if not isinstance(product, dict):
+        return [f'field "product" must be an object or null, found {_spell(product)}']
+    problems = []
+    for where, one in (('"product"', product), *((f'"product": "earlier"[{place}]', old) for place, old in enumerate(product.get("earlier", [])))):
+        if not isinstance(one, dict):
+            problems.append(f'field "product": "earlier" must be a list of objects, found {_show(one)}')
+            continue
+        if not _is_timestamp(one.get("at")):
+            problems.append(f'field {where} needs an "at", {_spell_type("timestamp")}, found {_show(one.get("at"))}')
+        problem = _paths_problem(f"field {where}:", one.get("paths"))
+        if problem:
+            problems.append(problem)
+        if "earlier" in one and not isinstance(one["earlier"], list):
+            problems.append(f'field "product": "earlier" must be an array, found {_spell(one["earlier"])}')
+    return problems
+
+
+def _files_problems(files: Any) -> list[str]:
+    """The files kept of an approved item: one file or the frames of an animation, and maybe a large one."""
+    if not isinstance(files, dict):
+        return [f'field "files" must be an object, found {_spell(files)}']
+    problems = []
+    frames = files.get("frames")
+    if ("file" in files) == ("frames" in files):
+        problems.append('field "files" needs a "file" or "frames", and only one')
+    elif "file" in files and not is_project_path(files["file"]):
+        problems.append(f'field "files": "file" must be a path inside the project, found {_show(files["file"])}')
+    elif "frames" in files and not (
+        isinstance(frames, list) and frames and all(isinstance(frame, dict) and is_project_path(frame.get("file")) for frame in frames)
+    ):
+        problems.append('field "files": "frames" must be a list of objects, with at least one, each with a "file" that is a path inside the project')
+    if "large" in files and not is_project_path(files["large"]):
+        problems.append(f'field "files": "large" must be a path inside the project, found {_show(files["large"])}')
+    return problems
+
+
+def _entry_problems(entry: dict) -> list[str]:
+    problems = [f'field "{name}" is missing or is not a text' for name in ("id", "family", "subject", "type", "round", "item") if not _has_text(entry.get(name))]
+    problems += _files_problems(entry["files"]) if "files" in entry else ['field "files" is missing']
+    if not _is_timestamp(entry.get("approved")):
+        problems.append(f'field "approved" must be {_spell_type("timestamp")}, found {_show(entry.get("approved"))}')
+    if "origin" in entry and not isinstance(entry["origin"], dict):
+        problems.append(f'field "origin" must be an object, found {_spell(entry["origin"])}')
+    if entry.get("product") is not None:
+        problems += _product_problems(entry["product"])
+    return problems
+
+
+def registry_problem(document: dict) -> "str | None":
+    """Each approved picture is whole, and no id, and no item of a round, is there twice."""
+    problems, ids, items = [], {}, {}
+    for position, entry in enumerate(document["approved"]):
+        found = _entry_problems(entry)
+        if found:
+            problems.append(f"entry {_label(position, entry.get('id'), _has_text(entry.get('id')))}: " + "; ".join(found))
+        if _has_text(entry.get("id")):
+            ids.setdefault(entry["id"], []).append(position)
+        if _has_text(entry.get("round")) and _has_text(entry.get("item")):
+            items.setdefault(f"{entry['round']}/{entry['item']}", []).append(position)
+    problems += _twice(ids, "registry id") + _twice(items, "the item of a round")
+    return "; ".join(problems) or None
+
+
 def _starter_problem(document: dict) -> "str | None":
     """Each starter rule has a key, its texts in every language and a way to act; no key twice."""
     problems, keys = [], {}
@@ -341,6 +424,7 @@ KINDS: dict[str, Kind] = {
                 "pages": "object",
                 "thumbnails": "boolean",
                 "rounds_without_approval": "integer",
+                "hook": "string",
             },
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
@@ -403,7 +487,7 @@ KINDS: dict[str, Kind] = {
             object_lists=("items", "hypotheses"),
         ),
         # keepcool/registry.json in the project: the approved images, where they come from, where they ended up.
-        Kind("registry", 1, required={"approved": "array"}, object_lists=("approved",)),
+        Kind("registry", 1, required={"approved": "array"}, object_lists=("approved",), check=registry_problem),
         # pages/<id>.json in the user's .keepcool folder: one file per open page, rewritten whole at every change of
         # state, so that another tool can list the pages and show them elsewhere.
         Kind(

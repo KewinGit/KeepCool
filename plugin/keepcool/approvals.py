@@ -1,0 +1,506 @@
+"""What happens to approved pictures: they are kept in the project, listed, and carried into the product.
+
+When a person approves an item in a round (keepcool/votes/<round>.json), store() copies what the item is made of
+out of the round, which is not in git and may be cleaned away, into keepcool/approved/<family>/<id>/ (or where
+"folders": {"approved": "..."} of keepcool.json says, inside the project), and writes it down in
+keepcool/registry.json, the list of the approved pictures that goes into git. An entry of it is:
+
+    {"id": "potions/red-potion", "family": "potions", "subject": "red potion", "type": "image",
+     "round": "potions-02", "item": "red-potion-1",
+     "files": {"file": "keepcool/approved/potions/red-potion/item.png", "large": ".../large.png"},
+     "origin": {...}, "approved": "2026-01-31T09:30:00Z", "product": null}
+
+An animation has "frames", a list of {"file", "ms"}, in place of "file". "large" is a second, larger picture of
+the item, the one it was before it was reduced, which a round may name in its round.json. The id is the name of
+the family and the name of the item, with -2, -3 added to the item when that id is taken: a subject may have more
+than one approved picture, and nothing is ever un-approved by itself.
+
+An entry is recognised by its round and its item, so that store() can be run again for the same round: it adds
+nothing and loses nothing. The files are copied into a folder of their own first and the folder is moved into
+place whole, then the registry is written in one move, so that a crash leaves nothing or the whole entry. What a
+crash did leave (a folder with the files and no entry) is taken over by the next run when it holds exactly the
+same files, and left alone, whatever it holds, when it does not: files that are there are never written over.
+Whoever writes the registry holds a lock on it, so that two at once lose nothing.
+
+The hook is a command of the project, named by "hook" in keepcool.json, that puts an approved picture where the
+product wants it. carry() runs it once for each entry that is named, and only if a person approved that very
+line (see trust.py). The command may use {file} (the approved file, or the folder of the frames), {large} (empty
+if there is none), {id}, {subject}, {family} and {out}, an empty folder where it may write product.json:
+
+    {"paths": ["where/it/went.png", ...]}
+
+The paths are from the project and must be inside it and exist. Without product.json the entry says only that it
+was carried. The entry then has "product": {"at": ..., "paths": [...]}; carried again, the new product replaces
+the old one, which goes to "earlier". A hook that fails, or says what cannot be believed, changes nothing of its
+entry, and the other entries go on.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import secrets
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from . import formats, rounds, trust
+
+#: A product.json larger than this is not read.
+_LONGEST_PRODUCT = 1_000_000
+
+#: The folder a picture is copied into before it is moved to its place: this prefix and this ending, in the folder of its family.
+_STAGE = ".kc-"
+_STAGE_END = ".tmp"
+
+
+class ApprovalError(ValueError):
+    """Something is not as it should be for what was asked. The message says what to change."""
+
+
+class NotApproved(ApprovalError):
+    """The hook of the project has not been approved by a person on this machine."""
+
+
+class _Problem(ValueError):
+    """What is wrong with one item or one entry, told in the answer while the others go on."""
+
+
+# Where things are
+
+
+def _project(project: "str | Path") -> Path:
+    try:
+        path = Path(project).resolve()
+        if path.is_dir():
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise ApprovalError(f"{project}: there is no such folder.")
+
+
+def _config(project: Path) -> dict:
+    path = project / "keepcool" / "keepcool.json"
+    return formats.read(path, "config") if path.is_file() else {}
+
+
+def _registry_path(project: Path) -> Path:
+    return project / "keepcool" / "registry.json"
+
+
+def _load(project: Path) -> dict:
+    """The registry, as the file has it; with no file, an empty one."""
+    path = _registry_path(project)
+    return formats.read(path, "registry") if path.is_file() else {"approved": []}
+
+
+def _approved_folder(project: Path, config: dict) -> Path:
+    """keepcool/approved, or where "folders" says: a folder inside the project, links followed, that is not for something else."""
+    where = config.get("folders", {}).get("approved", "keepcool/approved")
+
+    def refused(why: str) -> ApprovalError:
+        return ApprovalError(f'"folders" in keepcool.json says {where!r} for the approved pictures: {why}.')
+
+    if not isinstance(where, str) or not formats.is_project_path(where):
+        raise refused("it must be a relative path to a folder inside the project")
+    parts = [part for part in where.replace("\\", "/").split("/") if part not in ("", ".")]
+    if not parts:
+        raise refused("it must not be the whole project")
+    if ".git" in (part.lower() for part in parts):
+        raise refused("it must not be inside the folder of git")
+    folder = (project / Path(*parts)).resolve()
+    if not folder.is_relative_to(project) or folder == project:
+        raise refused("it leads out of the project, or is the project itself")
+    for kept_apart in ("rounds", "votes"):
+        if folder.is_relative_to((project / "keepcool" / kept_apart).resolve()):
+            raise refused(f"keepcool/{kept_apart} is not where pictures are kept")
+    return folder
+
+
+def _file_in(project: Path, name: Any) -> Path:
+    """A path written in the registry, as a file of the project; _Problem if it does not stay in it or is not there."""
+    if not formats.is_project_path(name):
+        raise _Problem(f"{name!r}: not a path inside the project")
+    path = (project / name.replace("\\", "/")).resolve()
+    if not path.is_relative_to(project):
+        raise _Problem(f"{name}: not inside the project")
+    if not path.exists():
+        raise _Problem(f"{name}: it is not there")
+    return path
+
+
+# Keeping what was approved
+
+
+def store(project: "str | Path", round_name: str) -> dict:
+    """Keeps the items approved in a voted round and says what was done.
+
+    The answer is {"round", "stored": [ids], "kept": [ids that were stored before], "problems": [{"item", "problem"}]}.
+    An item that cannot be kept (a file gone, a path that leaves the round) is told in "problems" and the others go
+    on. ApprovalError if the round cannot be kept at all: it was not voted, or it has been cleaned away.
+    """
+    project = _project(project)
+    if not isinstance(round_name, str) or not round_name or rounds.slug(round_name) != round_name:
+        raise ApprovalError(f"{round_name!r} is not the name of a round.")
+    config = _config(project)
+    root = _approved_folder(project, config)
+    voted = project / "keepcool" / "votes" / f"{round_name}.json"
+    if not voted.is_file():
+        raise ApprovalError(f'the round "{round_name}" has not been voted, so nothing in it is approved.')
+    asked = [item for item in formats.read(voted, "votes")["items"] if item.get("approved") is True]
+    answer: dict = {"round": round_name, "stored": [], "kept": [], "problems": []}
+    if not asked:
+        return answer
+    folder = project / "keepcool" / "rounds" / round_name
+    if not (folder / "round.json").is_file():
+        raise ApprovalError(f'the round "{round_name}" has been cleaned away, and the pictures approved in it with it: they cannot be kept any more.')
+    document = rounds.read(folder)
+    if document["round"] != round_name:
+        raise ApprovalError(f'{folder / "round.json"} is the round "{document["round"]}", not "{round_name}".')
+    registry = _registry_path(project)
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    with trust._alone(registry):
+        _clear_stages(root)
+        found = _load(project)
+        done = {(entry["round"], entry["item"]): entry["id"] for entry in found["approved"]}
+        taken = {entry["id"] for entry in found["approved"]}
+        planned: "list[tuple[dict, dict]]" = []
+        for vote in asked:
+            identifier = vote.get("id")
+            if (round_name, identifier) in done:
+                answer["kept"].append(done[(round_name, identifier)])
+                continue
+            try:
+                planned.append((vote, _plan(project, folder.resolve(), document, vote)))
+            except _Problem as problem:
+                answer["problems"].append({"item": str(identifier), "problem": str(problem)})
+        created: "list[Path]" = []
+        stage: "Path | None" = None
+        new: "list[dict]" = []
+        try:
+            for vote, plan in planned:
+                family = rounds.slug(document["family"]) or "family"
+                target, entry_id = _free_place(root, family, plan, taken)
+                if plan["adopt"] is None:  # otherwise the folder is there already, with exactly these files
+                    stage = root / family / f"{_STAGE}{secrets.token_hex(6)}{_STAGE_END}"
+                    for source, name in plan["copies"]:
+                        _copy_file(source, stage / name)
+                    _publish(stage, target)
+                    created.append(target)
+                    stage = None
+                new.append(_entry(project, target, entry_id, document, vote, plan))
+            if new:
+                formats.write(registry, "registry", {**found, "approved": [*found["approved"], *new]})
+        except BaseException:
+            for leftover in (*(path for path in [stage] if path), *created):
+                _forget(leftover)
+            raise
+    answer["stored"] = [entry["id"] for entry in new]
+    return answer
+
+
+def _plan(project: Path, folder: Path, document: dict, vote: dict) -> dict:
+    """What an approved item is made of: the files to copy, where each goes in the entry's folder, and what is told of the item."""
+    identifier = vote.get("id")
+    if not isinstance(identifier, str) or not identifier or rounds.slug(identifier) != identifier:
+        raise _Problem(f"{identifier!r} is not a name fit for a folder")
+    item = next((item for item in document["items"] if item.get("id") == identifier), None)
+    if item is None:
+        raise _Problem(f'the round has no item "{identifier}"')
+    for name in ("subject", "type"):
+        if not isinstance(item.get(name), str) or not item[name].strip():
+            raise _Problem(f'the item has no "{name}" as a text')
+    copies: "list[tuple[Path, str]]" = []
+    files: dict = {}
+    frames = item.get("frames")
+    if isinstance(frames, list) and frames:
+        files["frames"] = []
+        for position, frame in enumerate(frames):
+            source = _in_round(folder, frame.get("file") if isinstance(frame, dict) else None, image=True)
+            name = f"frames/{position:03d}{source.suffix.lower()}"
+            copies.append((source, name))
+            files["frames"].append({"file": name, "ms": frame.get("ms", rounds.DEFAULT_MS)})
+    elif item.get("file") is not None:
+        source = _in_round(folder, item["file"])
+        copies.append((source, f"item{source.suffix.lower()}"))
+        files["file"] = copies[-1][1]
+    else:
+        raise _Problem("the item has no file")
+    if item.get("large") is not None:
+        source = _in_round(folder, item["large"], image=True)
+        copies.append((source, f"large{source.suffix.lower()}"))
+        files["large"] = copies[-1][1]
+    origin = vote.get("origin") if isinstance(vote.get("origin"), dict) else item.get("origin")
+    return {"id": identifier, "item": item, "copies": copies, "files": files, "origin": origin, "adopt": None}
+
+
+def _in_round(folder: Path, name: Any, image: bool = False) -> Path:
+    """A file that round.json names: it must be in the folder of the round, links followed, and be there."""
+    if not isinstance(name, str) or not name.strip() or "\0" in name or ":" in name or name.startswith(("/", "\\")):
+        raise _Problem(f"{name!r}: not a relative path inside the folder of the round")
+    path = (folder / name.replace("\\", "/")).resolve()
+    if not path.is_relative_to(folder):
+        raise _Problem(f"{name}: outside the folder of the round")
+    kind = rounds.FILES.get(path.suffix.lower())
+    if kind is None or (image and kind[1] != "image"):
+        raise _Problem(f"{name}: not a kind of file kept here ({', '.join(sorted(rounds.FILES))})")
+    if not path.is_file():
+        raise _Problem(f"{name}: this file is gone from the round")
+    return path
+
+
+def _free_place(root: Path, family: str, plan: dict, taken: "set[str]") -> "tuple[Path, str]":
+    """The folder and the id for an item: the first name that no entry has and whose folder is free, or is the same files already."""
+    number = 1
+    while True:
+        name = plan["id"] if number == 1 else f"{plan['id']}-{number}"
+        number += 1
+        entry_id = f"{family}/{name}"
+        target = root / family / name
+        if entry_id in taken:
+            continue
+        if not target.exists() and not target.is_symlink():
+            taken.add(entry_id)
+            return target, entry_id
+        if _holds_exactly(target, plan["copies"]):
+            plan["adopt"] = target
+            taken.add(entry_id)
+            return target, entry_id
+
+
+def _holds_exactly(folder: Path, copies: "list[tuple[Path, str]]") -> bool:
+    """Whether a folder that is there already has these files, byte for byte, and nothing else."""
+    if folder.is_symlink() or not folder.is_dir():
+        return False
+    try:
+        there = {path.relative_to(folder).as_posix() for path in folder.rglob("*") if not path.is_dir() or path.is_symlink()}
+        if there != {name for _, name in copies}:
+            return False
+        return all(not (folder / name).is_symlink() and (folder / name).read_bytes() == source.read_bytes() for source, name in copies)
+    except OSError:
+        return False
+
+
+def _entry(project: Path, target: Path, entry_id: str, document: dict, vote: dict, plan: dict) -> dict:
+    """The entry of the registry for an item that has been put in its folder."""
+    where = target.relative_to(project).as_posix()
+    files: dict = {}
+    for name, value in plan["files"].items():
+        files[name] = [{**frame, "file": f"{where}/{frame['file']}"} for frame in value] if name == "frames" else f"{where}/{value}"
+    item = plan["item"]
+    entry = {"id": entry_id, "family": document["family"], "subject": item["subject"], "type": item["type"], "round": document["round"], "item": plan["id"], "files": files}
+    if plan["origin"]:
+        entry["origin"] = plan["origin"]
+    entry["approved"] = formats.timestamp()
+    entry["product"] = None
+    return entry
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    """A copy that is on the disk when this returns, and never over a file that is there."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(source, "rb") as reading, open(target, "xb") as writing:
+        while chunk := reading.read(1 << 20):
+            writing.write(chunk)
+        writing.flush()
+        os.fsync(writing.fileno())
+
+
+def _publish(stage: Path, target: Path) -> None:
+    """Moves a folder that is whole to its place. Another program may hold it for a moment (a virus scanner, an indexer)."""
+    formats._patiently(lambda: os.rename(stage, target))
+
+
+def _forget(folder: Path) -> None:
+    """Removes a folder this module made, and what is in it."""
+    rounds._remove_tree(folder)
+
+
+def _clear_stages(root: Path) -> None:
+    """Removes the folders that a run that was stopped left half copied. Only the ones this module names are touched."""
+    for old in root.glob(f"*/{_STAGE}*{_STAGE_END}"):
+        if old.is_dir() and not old.is_symlink():
+            _forget(old)
+
+
+# Listing
+
+
+def listing(project: "str | Path", family: "str | None" = None, subject: "str | None" = None) -> "list[dict]":
+    """The approved pictures in the order they were approved, of one family and one subject if asked.
+
+    A family is asked for by its name or by the name of its folder; a subject by its name, in any case.
+    """
+    entries = _load(_project(project))["approved"]
+    if family is not None:
+        entries = [entry for entry in entries if family in (entry["family"], rounds.slug(entry["family"]))]
+    if subject is not None:
+        entries = [entry for entry in entries if entry["subject"].strip().lower() == subject.strip().lower()]
+    return entries
+
+
+# Carrying into the product
+
+
+def carry(project: "str | Path", ids: "list[str]", allowed: "Callable[[dict], bool]") -> dict:
+    """Runs the hook of the project once for each entry named and writes down where each went.
+
+    allowed says whether a command may run (trust.allowed(project)). The answer is {"carried": [{"id", "product"}],
+    "problems": [{"id", "problem"}]}. NotApproved, before anything runs, if the hook has not been approved.
+    """
+    project = _project(project)
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        raise ApprovalError("say which entries to carry: the hook runs only for the ones that are named.")
+    config = _config(project)
+    name = config.get("hook")
+    if not isinstance(name, str) or not name:
+        raise ApprovalError('this project has no hook: "hook" in keepcool.json is the name of the command that carries what is approved into the product.')
+    command = config.get("commands", {}).get(name)
+    if command is None:
+        raise ApprovalError(f'"hook" says {name!r}, which keepcool.json does not declare under "commands".')
+    try:
+        rounds.check_command(command)
+    except rounds.RoundError as error:
+        raise ApprovalError(f"the hook {name!r}: {error}") from None
+    if not allowed(command):
+        raise NotApproved(f'the hook {name!r} has not been approved on this machine: ask the person first (python kc.py trust ask --name {name}), then carry again.')
+    by_id = {entry["id"]: entry for entry in _load(project)["approved"]}
+    answer: dict = {"carried": [], "problems": []}
+    products: "dict[str, list[str]]" = {}
+    _clear_work(project)
+    for identifier in ids:
+        try:
+            if identifier not in by_id:
+                raise _Problem("no entry has this id")
+            products[identifier] = _carry_one(project, command, allowed, by_id[identifier])
+        except (_Problem, rounds.RoundError, OSError) as error:
+            answer["problems"].append({"id": identifier, "problem": str(error)})
+    if products:
+        registry = _registry_path(project)
+        with trust._alone(registry):
+            found = _load(project)
+            for entry in found["approved"]:
+                if entry["id"] in products:
+                    entry["product"] = _newer(entry.get("product"), products[entry["id"]])
+                    answer["carried"].append({"id": entry["id"], "product": entry["product"]})
+            gone = set(products) - {item["id"] for item in answer["carried"]}
+            answer["problems"] += [{"id": identifier, "problem": "the entry went from the registry while the hook ran"} for identifier in sorted(gone)]
+            formats.write(registry, "registry", found)
+        answer["carried"].sort(key=lambda item: ids.index(item["id"]))
+    return answer
+
+
+def _newer(old: Any, paths: "list[str]") -> dict:
+    """A product made now, with the one it replaces, and the ones before it, in "earlier"."""
+    product: dict = {"at": formats.timestamp(), "paths": paths}
+    if isinstance(old, dict):
+        product["earlier"] = [*old.get("earlier", []), {"at": old["at"], "paths": old["paths"]}]
+    return product
+
+
+def _carry_one(project: Path, command: dict, allowed: "Callable[[dict], bool]", entry: dict) -> "list[str]":
+    """Runs the hook for one entry and returns the paths it says it wrote."""
+    files = entry["files"]
+    if "file" in files:
+        main = _file_in(project, files["file"])
+    else:
+        paths = [_file_in(project, frame["file"]) for frame in files["frames"]]
+        main = paths[0].parent
+    large = _file_in(project, files["large"]) if "large" in files else None
+    work = project / "keepcool" / f".carrying-{secrets.token_hex(8)}"
+    work.mkdir(parents=True)
+    try:
+        rounds.run_command(command, project, work, allowed, file=str(main), large=str(large or ""), id=entry["id"], subject=entry["subject"], family=entry["family"])
+        return _product(project, work / "product.json")
+    finally:
+        _forget(work)
+
+
+def _clear_work(project: Path) -> None:
+    """Removes the folders of a hook that was stopped more than a day ago."""
+    limit = time.time() - rounds.OLD_WORK_S
+    for old in (project / "keepcool").glob(".carrying-*"):
+        with contextlib.suppress(OSError):
+            if old.is_dir() and not old.is_symlink() and old.stat().st_mtime < limit:
+                _forget(old)
+
+
+def _product(project: Path, path: Path) -> "list[str]":
+    """What the hook said it made: the paths of its product.json, each inside the project and there. None given is none made."""
+    if not path.is_file():
+        return []
+    try:
+        if path.stat().st_size > _LONGEST_PRODUCT:
+            raise _Problem("product.json is too large")
+        said = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (ValueError, OSError):
+        raise _Problem('product.json is not JSON like {"paths": ["where/it/went.png"]}') from None
+    paths = said.get("paths", []) if isinstance(said, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(one, str) for one in paths):
+        raise _Problem('product.json must be an object with "paths", a list of texts')
+    kept = []
+    for one in paths:
+        _file_in(project, one)
+        kept.append("/".join(part for part in one.replace("\\", "/").split("/") if part not in ("", ".")))
+    return kept
+
+
+# From the command line
+
+
+def main(arguments: "list[str] | None" = None) -> int:
+    """Keeps what a round approved, lists it, or carries it into the product, and says in JSON what happened."""
+    parser = argparse.ArgumentParser(prog="python kc.py approve", description="The pictures a person approved: kept, listed, carried into the product.")
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, words in (("store", "keeps the items approved in a voted round"), ("list", "says, in JSON, which pictures are approved"), ("carry", "runs the hook of the project for the entries named")):
+        one = actions.add_parser(action, help=words)
+        one.add_argument("--project", default=".", help="the folder of the project")
+        if action == "store":
+            one.add_argument("--round", required=True, help="the name of a voted round")
+        elif action == "list":
+            one.add_argument("--family", help="only this family")
+            one.add_argument("--subject", help="only this subject")
+        else:
+            which = one.add_mutually_exclusive_group(required=True)
+            which.add_argument("--id", action="append", help="the id of an entry; may be repeated")
+            which.add_argument("--round", help="every entry that came from this round")
+            one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
+    try:
+        options = parser.parse_args(arguments)
+    except SystemExit as stop:
+        return stop.code if isinstance(stop.code, int) else 2
+    try:
+        if options.action == "list":
+            print(json.dumps(listing(options.project, options.family, options.subject)))
+            return 0
+        if options.action == "store":
+            answer, word = store(options.project, options.round), "could not be kept"
+        else:
+            ids = options.id or [entry["id"] for entry in listing(options.project) if entry["round"] == options.round]
+            if not ids:
+                raise ApprovalError(f'no approved picture came from the round "{options.round}".')
+            home = Path(options.home) if options.home else None
+            answer, word = carry(options.project, ids, trust.allowed(_project(options.project), home)), "could not be carried"
+    except (OSError, formats.FormatError, ApprovalError, rounds.RoundError) as error:
+        print(f"keepcool: {_one_line(str(error))}", file=sys.stderr)
+        return 1
+    print(json.dumps(answer))
+    if answer["problems"]:
+        told = "; ".join(f"{problem.get('item') or problem.get('id')}: {problem['problem']}" for problem in answer["problems"])
+        print(f"keepcool: {len(answer['problems'])} {word}: {_one_line(told)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+if __name__ == "__main__":
+    sys.exit(main())
