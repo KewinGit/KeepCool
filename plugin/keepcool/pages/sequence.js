@@ -70,10 +70,12 @@ function sequenceView(page, sequence, items) {
   }
   function layout() {
     if (!pictures || stage.clientWidth < 1) return;
-    const scale = scaleToFit(width, height, stage.clientWidth - 2 * Math.min(width, 120) - 40, stage.clientHeight - 36, 8);
+    // The real size stands beside, if it is small: then the same room is left free on both sides, and the large one is in the middle.
+    const beside = width <= 120 && stage.clientWidth - 2 * width - 60 >= width * 2;
+    const scale = scaleToFit(width, height, stage.clientWidth - (beside ? 2 * width + 60 : 24), stage.clientHeight - 36, 8);
     large.style.width = `${width * scale}px`;
     large.style.height = `${height * scale}px`;
-    real.parentNode.classList.toggle('hidden', width > 120 || scale <= 1);
+    real.parentNode.classList.toggle('hidden', !beside || scale <= 1);
     real.style.width = `${width}px`;
     real.style.height = `${height}px`;
   }

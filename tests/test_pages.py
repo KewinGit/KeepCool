@@ -438,6 +438,36 @@ class Sequence(Case):
                 self.assertEqual(self.said(answers), {"sway": {"choice": "like", "approved": True}, "bow": {"choice": "reject"}})
 
 
+class Wide(Case):
+    """Pictures wider than the column they are in."""
+
+    kind = "verdict"
+
+    def list(self, art: Path, items: "list[dict]") -> None:
+        for name, colour in (("w1.png", RED), ("w2.png", BLUE)):
+            (art / name).write_bytes(png(colour, 700, 180))
+        frames = [{"file": f"w{i}.png", "ms": 100} for i in (1, 2)]
+        items[:0] = [{"id": f"wide-{i}", "subject": f"wide-{i}", "frames": frames} for i in (1, 2)]
+        formats.write(art / "sources.json", "sources", {"items": items, "sequences": [{"items": ["wide-1", "wide-2"]}]})
+
+    def test_they_stay_in_their_column_and_are_not_made_tiny(self) -> None:
+        for name, size in SIZES:
+            with self.subTest(name):
+                page = self.open(size)
+                page.locator(".seqstage canvas:not([width='1'])").first.wait_for()
+                page.locator('.card[data-id="wide-2"] canvas:not([width="1"])').first.wait_for()
+                page.wait_for_timeout(200)
+                self.no_sideways_scroll(page)
+                right = page.evaluate("document.querySelector('main').getBoundingClientRect().right")
+                for element in page.locator(".card, .card canvas, .seqstage canvas").all():
+                    box = element.bounding_box()
+                    if box:
+                        self.assertLessEqual(box["x"] + box["width"], right + 1)
+                stage = page.locator(".seqstage").bounding_box()
+                self.assertGreater(page.locator(".seqstage canvas").first.bounding_box()["width"], min(stage["width"] * 0.7, 500))
+                self.assertGreater(page.locator('.card[data-id="wide-1"] .play canvas').first.bounding_box()["width"], 250)
+
+
 class InPlace(Case):
     """Three forms of scene: a point in a picture, a row, and something the project drew."""
 
@@ -531,6 +561,10 @@ class Corrected(Case):
         page = self.open(PHONE)
         self.assertEqual(page.locator(".card").count(), 1)
         self.assertIn("corrected", page.locator(".card .meta").text_content())
+        self.assertIn("Asked: stem too long", page.locator(".card .cmp").text_content())
+        page.locator(".card .cmp").click()
+        self.assertEqual(page.locator(".tabs [aria-selected=true]").text_content(), "Before and after")
+        page.keyboard.press("Escape")
         page.locator("[data-a=inspect]").click()
         page.locator(".tabs button", has_text="Before and after").click()
         page.locator(".duo canvas.px").nth(1).wait_for()

@@ -2,7 +2,7 @@
 
 import { ask, chipRow, h, icon } from './kit.js';
 import { durationsOf, Player, Screen } from './motion.js';
-import { checksOf, noteField, redoneSection } from './page.js';
+import { checksOf, correctedPart, noteField, redoneSection } from './page.js';
 import { sequencesOf } from './sequence.js';
 import { soundButton } from './sound.js';
 
@@ -29,9 +29,9 @@ export function buildVerdict(page, main) {
     const reasons = h('div', { class: 'reasonwrap hidden' });
     const checks = checksOf(page, item.id).map((check) => h('button', { class: 'chk', type: 'button', onclick: () => { if (frames) frames.open(check.frame); } }, icon('warn'), h('span', {}, check.text)));
     const frames = item.frames && item.frames.length > 1 ? framesPart(item) : null;
-    const meta = item.frames ? words.framesMs(item.frames.length, durationsOf(item).reduce((sum, ms) => sum + ms, 0)) : item.variant;
+    const meta = [item.frames ? words.framesMs(item.frames.length, durationsOf(item).reduce((sum, ms) => sum + ms, 0)) : '', item.frames && !item.before ? '' : item.variant].filter(Boolean).join(' · ');
     const card = h('article', { class: 'card', 'data-id': item.id, 'aria-label': item.full },
-      h('div', { class: 'card-h' }, h('strong', {}, item.name), badge), meta ? h('p', { class: 'meta' }, meta) : '', shown.element, checks, acts, reasons, frames ? frames.element : '');
+      h('div', { class: 'card-h' }, h('strong', {}, item.name), badge), meta ? h('p', { class: 'meta' }, meta) : '', shown.element, checks, correctedPart(page, item, items), acts, reasons, frames ? frames.element : '');
     cards.set(item.id, { card, badge, reasons, shown, frames, acts });
     return card;
   }

@@ -141,6 +141,14 @@ export function noteField(page) {
   return [h('label', { class: 'fl', for: 'note' }, words.note), field];
 }
 
+/** For what was corrected: what had been asked, and the way to see it before and after. */
+export function correctedPart(page, item, items) {
+  if (!item.before) return '';
+  const asked = (item.before.almost || {}).text;
+  return h('button', { class: 'cmp', type: 'button', onclick: () => page.big(item, { items, tab: 'compare' }) }, icon('pencil'),
+    h('span', {}, h('b', {}, page.words.compare), asked ? `${page.words.asked}: ${asked}` : ''));
+}
+
 /** The automatic checks that did not pass on an item. */
 export const checksOf = (page, id) => (page.data.checks || {})[id] || [];
 
@@ -240,7 +248,7 @@ async function start() {
   page.saved = () => page.sync.save(page.choices.asDraft());
   page.send = () => send(page);
   page.big = (item, options = {}) => openBig({
-    items: options.items || [item], index: options.items ? options.items.indexOf(item) : 0, frame: options.frame, draw: options.draw,
+    items: options.items || [item], index: options.items ? options.items.indexOf(item) : 0, frame: options.frame, draw: options.draw, tab: options.tab,
     page: {
       words, chips: page.chips, places: data.places, verdicts: page.verdicts,
       get: (id) => page.choices.get(id), set: (id, value) => page.choices.set(id, value),

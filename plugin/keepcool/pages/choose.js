@@ -2,7 +2,7 @@
 
 import { chipRow, h, icon, longPress } from './kit.js';
 import { Player, Screen } from './motion.js';
-import { checksOf, noteField, redoneSection } from './page.js';
+import { checksOf, correctedPart, noteField, redoneSection } from './page.js';
 import { PlaceScreen } from './place.js';
 import { sequencesOf } from './sequence.js';
 import { soundButton } from './sound.js';
@@ -56,6 +56,7 @@ export function buildChoose(page, main) {
     }
     children.push(h('div', { class: 'cap' }, h('span', {}, item.variant || item.name),
       item.type === 'audio' ? '' : h('button', { class: 'pen', type: 'button', 'aria-label': `${words.almostDraw}: ${item.full}`, onclick: () => enlarge(item, true) }, icon('pencil'))));
+    children.push(correctedPart(page, item, group(item)));
     const tile = h('div', { class: 'tile', 'data-id': item.id }, children);
     tiles.set(item.id, { tile, pic, badge, reasonMark, picture });
     return tile;

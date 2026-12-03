@@ -8,15 +8,15 @@ import { soundButton } from './sound.js';
 
 /**
  * Opens the large view.
- * items: what can be gone through; index: where to start; frame: on which frame; draw: straight to the drawing.
+ * items: what can be gone through; index: where to start; frame: on which frame; draw: straight to the drawing; tab: which tab first.
  * page: { words, chips, places, verdicts, get, set, reasons, setReasons, marks, setMarks, flags, setFlag, onClose }
  */
-export function openBig({ items, index, frame = 0, draw = false, page }) {
+export function openBig({ items, index, frame = 0, draw = false, tab = 'big', page }) {
   const { words } = page;
   const opener = document.activeElement;
   const openedAt = Date.now();
   const swallow = justLongPressed();
-  let at = index, tab = 'big', drawing = draw, view = null, marks = null, tool = 'rectangle', drag = null, swipe = null;
+  let at = index, drawing = draw, view = null, marks = null, tool = 'rectangle', drag = null, swipe = null;
 
   const title = h('strong', {});
   const under = h('small', {});
