@@ -52,13 +52,14 @@ import math
 import os
 import re
 import signal
+import secrets
 import socket
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import formats, locks, rounds, setup
 from .comfy import Comfy, ComfyError, Unreachable
@@ -92,6 +93,7 @@ _SMI_MAX_OUTPUT = 200_000
 LOG_TAIL = 2000
 
 RECORD = "server.json"
+DRAWING = "drawing"
 LOG = "comfyui.log"
 _MIB = 1024 * 1024
 _MAX_FOREIGN_FILE = 1024 * 1024
@@ -680,11 +682,52 @@ def ensure(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, po
 # Stopping and freeing
 
 
+@contextlib.contextmanager
+def drawing(home: "str | Path | None" = None) -> Iterator[None]:
+    """For as long as it lasts, this process is one that draws, and no other process stops the server under it.
+
+    A run sends its pictures one at a time, so between two of them the queue is empty and says nothing.
+    """
+    folder = _home(home) / DRAWING
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{os.getpid()}-{secrets.token_hex(4)}.json"
+    formats.create(path, "drawing", {"pid": os.getpid(), "began": process_began(os.getpid()) or "", "started": formats.timestamp()})
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def others_drawing(home: "str | Path | None" = None) -> "list[int]":
+    """The processes, other than this one, that are drawing now. What a process that is gone left behind is removed."""
+    found = []
+    folder = _home(home) / DRAWING
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else ():
+        try:
+            one = formats.read(path, "drawing")
+        except (OSError, formats.FormatError):
+            continue
+        if not one["began"] or process_began(one["pid"]) != one["began"]:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        elif one["pid"] != os.getpid():
+            found.append(one["pid"])
+    return sorted(set(found))
+
+
+def refuse_if_drawing(home: "str | Path | None" = None) -> None:
+    """ServerError if another process is drawing."""
+    others = others_drawing(home)
+    if others:
+        raise ServerError(f"Another run of KeepCool is drawing (process {', '.join(map(str, others))}), so the server is not stopped. Wait for it, or stop that run first.")
+
+
 def stop(home: "str | Path | None" = None) -> dict:
     """Stops the server that KeepCool started, and only that one: same pid and same beginning, with its children.
 
-    Not stopped when the queue has anything in it, whoever sent it, or when the queue cannot be read: a server that cannot be
-    asked may be busy. A record of a process that is gone, or of a number that another program has now, is only removed.
+    Not stopped when another run is drawing (see drawing()), when the queue has anything in it, whoever sent it, or when the queue
+    cannot be read: a server that cannot be asked may be busy. A record of a process that is gone, or of a number that another program has now, is only removed.
     """
     home = _home(home)
     record = read_record(home)
@@ -694,6 +737,7 @@ def stop(home: "str | Path | None" = None) -> dict:
         _forget(home, record["pid"])
         same = process_began(record["pid"]) is not None
         return {"stopped": False, "reason": "the process that KeepCool started is gone" + (f"; process {record['pid']} now is another program, and was left alone" if same else ""), "pid": record["pid"]}
+    refuse_if_drawing(home)
     comfy = _comfy(record["address"])
     try:
         counts = _queue_counts(comfy)

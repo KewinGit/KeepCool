@@ -59,7 +59,6 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import signal
 import statistics
 import sys
@@ -924,7 +923,7 @@ def _go(
             if not ended:
                 ended.append(_end_server(home, one, keep_when_auto if keep is None else keep, say, state["runner"]["token"]))
 
-        with _terminating():
+        with server.drawing(home), _terminating():
             painter = None
             try:
                 client, started = _server(home, say, document["recipe"], root)

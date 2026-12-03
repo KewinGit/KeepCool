@@ -1222,6 +1222,21 @@ class Malformed(Case):
         self.refused(lambda: generate._Painter.workflow_of(painter, job), "changed")
 
 
+class Drawing(Case):
+    def test_a_run_says_that_it_draws_for_as_long_as_it_does(self) -> None:
+        made = self.plan()
+        seen: "list[int]" = []
+        real = generate._Painter.draw
+
+        def draw(painter: generate._Painter) -> None:
+            seen.append(len(list((self.home / server.DRAWING).glob("*.json"))))
+            real(painter)
+
+        with mock.patch.object(generate._Painter, "draw", draw):
+            self.run_it(made)
+        self.assertEqual((seen, list((self.home / server.DRAWING).glob("*.json"))), ([1], []))
+
+
 class Hardening(Case):
     """What a project, a state file or a server that answers badly must not be able to make a run do."""
 

@@ -586,7 +586,8 @@ def retouch(
         raise FixError(f"ComfyUI cannot be reached or started: {error}") from None
     say("ComfyUI was not running: it was started for this correction" if started else "ComfyUI is running already: it is used as it is")
     try:
-        return _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say)
+        with server.drawing(home):
+            return _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say)
     finally:
         if started and keep_server is False:
             ended = generate._end_server(home, {"server": {"started": True}}, False, say)

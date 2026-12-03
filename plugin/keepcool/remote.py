@@ -381,6 +381,7 @@ def stop(home: "str | Path | None" = None) -> dict:
     """
     home = server._home(home)
     remote = _need(home)
+    server.refuse_if_drawing(home)  # the runs of this machine; the other one looks at its own
     try:
         there = _kc(remote, ["comfy", "stop"])
     except RemoteError as error:

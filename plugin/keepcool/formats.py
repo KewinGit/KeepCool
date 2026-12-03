@@ -1335,6 +1335,9 @@ KINDS: dict[str, Kind] = {
             required={"pid": "integer", "began": "string", "started": "timestamp", "host": "string", "port": "integer", "local_port": "integer", "log": "string", "command": "array"},
             check=_server_problem,
         ),
+        # drawing/<pid>-<random>.json in the user's .keepcool folder: a run that is drawing now, so that nobody stops the server under it. It is
+        # told from another process that came to have its number by the moment it began, as the server is.
+        Kind("drawing", 1, required={"pid": "integer", "began": "string", "started": "timestamp"}),
         # approved.json in the user's .keepcool folder: the commands of projects that a person has said yes or no to.
         Kind("approved", 1, required={"commands": "array"}, object_lists=("commands",)),
         # data.json next to the page where commands are approved: the commands, with what each is for.

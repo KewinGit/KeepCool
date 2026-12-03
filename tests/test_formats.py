@@ -38,6 +38,7 @@ SAMPLES = {
         "remote": {"host": "gpu-box", "python": "C:/Python/python.exe", "kc": "C:/KeepCool/kc.py", "port": 8188, "local_port": 8189, "system": "windows"},
     },
     "tunnel": {"pid": 4243, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "host": "gpu-box", "port": 8188, "local_port": 8189, "log": "/home/me/.keepcool/tunnel.log", "command": ["ssh", "-N"]},
+    "drawing": {"pid": 4244, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z"},
     "server": {"pid": 4242, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "address": "http://127.0.0.1:8188", "log": "/home/me/.keepcool/comfyui.log", "command": ["python", "main.py"]},
     "approved": {"commands": [{"project": "/work/game", "run": ["python", "draw.py"], "cwd": ".", "state": "approved", "at": "2026-01-31T09:30:00Z"}]},
     "trustview": {"title": "Commands to approve", "project": "game", "folder": "/work/game", "language": "en", "commands": [{"key": "c1", "run": ["python", "draw.py"]}]},

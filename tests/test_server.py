@@ -740,6 +740,26 @@ class Stop(Case):
         self.assertFalse((self.home / "server.json.lock").exists())
         self.assertNotListening(started["address"])
 
+    def test_it_does_not_stop_a_server_while_another_run_draws_with_an_empty_queue(self) -> None:
+        started = self.serve()
+        other = self.sleeper()
+        folder = self.home / server.DRAWING
+        folder.mkdir()
+        for name, pid, began in (("other", other.pid, server.process_began(other.pid)), ("gone", 999999, "1"), ("recycled", os.getppid(), "1")):
+            formats.write(folder / f"{name}.json", "drawing", {"pid": pid, "began": began, "started": formats.timestamp()})
+        (folder / "odd.json").write_text("not json", encoding="utf-8")
+        with server.drawing(self.home):  # this process is not in its own way
+            self.assertEqual(server.others_drawing(self.home), [other.pid])
+            with self.assertRaisesRegex(ServerError, f"process {other.pid}"):
+                server.stop(self.home)
+        self.assertTrue(server.is_alive(server.read_record(self.home)))
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), ["odd.json", "other.json"])  # what is gone left nothing
+        server._kill_tree(other.pid)
+        other.wait(10)
+        with server.drawing(self.home):
+            self.assertTrue(server.stop(self.home)["stopped"])
+        self.assertNotListening(started["address"])
+
     def test_it_never_stops_a_server_with_jobs_in_the_queue(self) -> None:
         started = self.serve()
         comfy = Comfy(started["address"])
