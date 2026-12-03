@@ -1212,7 +1212,7 @@ class Corrected(Case):
         for votes in (["nothing-of-the-kind"], [["cup"]], [{"a": 1}], [None], [7]):
             with self.subTest(votes=votes):
                 self.vote(*votes)
-                self.not_corrected("no such item")
+                self.not_corrected("cannot be corrected")
         self.vote(items=[{"id": "cup", "choice": "almost", "almost": "thicker"}])
         self.not_corrected("almost")
         self.vote("cup")

@@ -29,8 +29,16 @@ class Case(unittest.TestCase):
         environment = {**os.environ, "PYTHONPATH": str(PLUGIN)}
         start = f"import sys, os, pathlib; from keepcool import locks; path = pathlib.Path({str(self.path)!r}); "
         process = subprocess.Popen([sys.executable, "-c", start + code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=environment, creationflags=NO_WINDOW)
-        self.addCleanup(process.communicate)
-        self.addCleanup(process.kill)
+
+        def end() -> None:
+            process.kill()
+            process.wait(10)
+            for stream in (process.stdin, process.stdout):
+                if stream:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+
+        self.addCleanup(end)
         return process
 
     def refused(self) -> OSError:

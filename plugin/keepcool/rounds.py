@@ -807,7 +807,11 @@ def _almost_right(project: Path, name: str) -> "dict[str, dict]":
         raise RoundError(f'the round "{name}" cannot be corrected: it has not been voted, or it has been cleaned away')
     items = {item["id"]: item for item in read(folder)["items"] if isinstance(item.get("id"), str)}
     found = {}
-    for vote in formats.read(votes, "votes")["items"]:
+    try:
+        voted = formats.read(votes, "votes")["items"]
+    except formats.FormatError as error:
+        raise RoundError(f'the round "{name}" cannot be corrected: {error}') from None
+    for vote in voted:
         if vote.get("choice") != "almost":
             continue
         identifier, almost = vote.get("id"), vote.get("almost") or {}

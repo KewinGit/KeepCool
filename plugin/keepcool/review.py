@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import checks, formats, locks, pages, rounds, scenes, trust, votes
+from . import checks, formats, locks, pages, pageserver, rounds, scenes, trust, votes
 from .votes import VotesError
 
 #: How long open_page waits for the server to say where the page is, before it gives up and stops it.
@@ -333,7 +333,7 @@ def main(arguments: "list[str] | None" = None) -> int:
             one.add_argument("--round", required=True, help="the round, such as potions-02")
             one.add_argument("--title", required=True, help="the title of the page")
             one.add_argument("--lead", help="a line under the title that says what is asked")
-            one.add_argument("--linger-s", type=float, default=600, help="seconds the server stays after the page closes")
+            one.add_argument("--linger-s", type=pageserver._seconds, default=600, help="seconds the server stays after the page closes")
     options = parser.parse_args(arguments)
     home = Path(options.home) if options.home else None
     try:
