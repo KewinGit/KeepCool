@@ -600,7 +600,7 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
             "models": recipes.models_needed(filled),
             "retouch": {"round": round_name, "item": item["id"], "denoise": denoise, "grow": grow, "feather": feather, "marks": marks, "corrected": origin.get("seed")},
         }
-        entries.append({"id": identifier, "subject": item["subject"], "family": document["family"], "file": f"{identifier}.png", "title": f"seed {seed}", "candidate_of": item["id"], "origin": retouched})
+        entries.append({"id": identifier, "subject": item["subject"], "family": document["family"], "file": f"{identifier}.png", **({"title": item["title"]} if item.get("title") else {}), "candidate_of": item["id"], "origin": retouched})
         say(f"{len(made)} of {len(seeds)} made: {identifier}")
     if not made:
         raise FixError("no picture was made: " + "; ".join(f"seed {each['seed']}: {each['reason']}" for each in failed))

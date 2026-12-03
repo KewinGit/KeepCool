@@ -415,6 +415,7 @@ class Retouch(Voted):
         self.assertEqual((document["corrects"], document["kind"], [item["id"] for item in document["items"]]), ("potions-01", "verdict", ["potion", "potion-2", "potion-3"]))
         for item in document["items"]:
             self.assertEqual((item["subject"], item["before"]["round"], item["before"]["almost"]["marks"]), ("red potion", "potions-01", [self.MARK]))
+            self.assertNotIn("title", item)  # the page shows the subject, with the seed below it
             self.assertEqual((self.project / "keepcool" / "rounds" / "potions-02" / item["before"]["file"]).read_bytes(), pictures.write_png(self.original))
 
     def test_the_origin_says_how_it_was_made_and_from_what(self) -> None:
