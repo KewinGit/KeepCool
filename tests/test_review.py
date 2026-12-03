@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from keepcool import formats, review, rounds, votes
+from keepcool import checks, formats, review, rounds, rules, votes
 from keepcool.review import ReviewError
 
 from .pictures_for_tests import BLUE, GREEN, RED, png
@@ -459,6 +459,84 @@ class Status(Case):
         self.assertEqual(found["p-old"]["state"], "cancelled")
         self.assertNotIn("alive", found["p-old"])
         self.assertEqual(found[opened["id"]]["round"], self.round)
+
+
+class BeforeTheEyes(Case):
+    """What the page shows of the checks and of what was redone, which is all made before the person comes."""
+
+    def tools(self) -> None:
+        """A project that draws flowers with a command, and a check that finds the red ones."""
+        tools = self.project / "tools"
+        tools.mkdir()
+        for name, colour in (("red", RED), ("green", GREEN), ("stump", BLUE)):
+            (tools / f"{name}.png").write_bytes(png(colour, 16, 16))
+        (tools / "colour.txt").write_text("red", encoding="utf-8")
+        (tools / "draw.py").write_text(
+            "import shutil, sys\nfrom pathlib import Path\nhere = Path(__file__).parent\nout = Path(sys.argv[1])\n"
+            "shutil.copy(here / (here.joinpath('colour.txt').read_text().strip() + '.png'), out / 'flower.png')\n"
+            "shutil.copy(here / 'stump.png', out / 'stump.png')\n",
+            encoding="utf-8",
+        )
+        (tools / "look.py").write_text(
+            "import json, sys\nfrom pathlib import Path\nfolder, out = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "red = (Path(__file__).parent / 'red.png').read_bytes()\nfound = {}\n"
+            "for item in json.loads((folder / 'round.json').read_text())['items']:\n"
+            "    if item['id'] == 'stump':\n        found['stump'] = 'still too small'\n"
+            "    elif (folder / item['file']).read_bytes() == red:\n        found[item['id']] = 'red'\n"
+            "(out / 'checks.json').write_text(json.dumps({'items': found}))\n",
+            encoding="utf-8",
+        )
+        formats.write(
+            self.project / "keepcool" / "keepcool.json",
+            "config",
+            {
+                "commands": {"draw": {"run": [sys.executable, "tools/draw.py", "{out}"]}, "look": {"run": [sys.executable, "tools/look.py", "{round}", "{out}"]}},
+                "sources": {"garden": {"command": "draw", "family": "plants"}},
+                "pages": {"language": "en"},
+            },
+        )
+        rules.add(self.project, text="Flowers are not red.", scope={"level": "family", "name": "plants"}, acts={"as": "check", "command": "look"}, defect="red flower", origin="note", state="active")
+
+    def data(self, name: str) -> dict:
+        return formats.read(self.project / "keepcool" / "rounds" / name / "data.json", "view")
+
+    def test_the_checks_that_were_run_are_in_the_page_and_the_ones_that_were_not_run_are_not_made_up(self) -> None:
+        self.tools()
+        rules.add(self.project, text="Plants are green.", scope={"level": "project"}, acts={"as": "check", "command": "look"}, defect="not green", origin="note", state="active")
+        source = rounds.source_of(self.project, "garden")
+        name = rounds.read(rounds.create(self.project, kind="choose", source=source, allowed=lambda command: True))["round"]
+        self.open(round_name=name)
+        self.assertNotIn("checks", self.data(name))  # opening does not run them
+        self.assertFalse((self.project / "keepcool" / "rounds" / name / "checks.json").exists())
+
+    def test_a_rule_marks_an_item_the_drawing_is_corrected_and_the_new_round_has_it_redone(self) -> None:
+        self.tools()
+        yes = lambda command: True  # noqa: E731
+        source = rounds.source_of(self.project, "garden")
+        first = rounds.read(rounds.create(self.project, kind="choose", source=source, allowed=yes))["round"]
+        outcome = checks.run(self.project, first, yes)
+        self.assertEqual([(entry["state"], sorted(entry["items"])) for entry in outcome["checks"]], [("done", ["flower", "stump"])])
+        said = checks.for_page(self.project, first)["flower"][0]["text"]
+        self.assertEqual(said, "Flowers are not red.: red")
+        (self.project / "tools" / "colour.txt").write_text("green", encoding="utf-8")  # the project's drawing is corrected
+        folder = rounds.create(self.project, kind="choose", source=source, allowed=yes, replaces=first, redone={"flower": {"why": said, "how": "painted green"}}, home=self.home)
+        second = rounds.read(folder)["round"]
+        checks.run(self.project, second, yes)
+        self.open(round_name=second)
+        data = self.data(second)
+        self.assertEqual(data["checks"], {"stump": [{"text": "Flowers are not red.: still too small"}]})
+        self.assertEqual([(entry["id"], entry["why"], entry["how"], entry["pass"], entry["file"]) for entry in data["redone"]], [("flower", said, "painted green", 1, "redone/1/flower.png")])
+        self.assertEqual((folder / "redone" / "1" / "flower.png").read_bytes(), (self.project / "tools" / "red.png").read_bytes())  # the old version is kept
+        self.assertEqual((folder / "images" / "flower.png").read_bytes(), (self.project / "tools" / "green.png").read_bytes())  # and the new one is shown
+        self.assertEqual(rounds.read(folder)["replaces"], first)
+
+    def test_the_marks_of_a_round_are_in_the_page_when_it_is_opened(self) -> None:
+        self.tools()
+        name = rounds.read(rounds.create(self.project, kind="choose", source=rounds.source_of(self.project, "garden"), allowed=lambda command: True))["round"]
+        checks.run(self.project, name, lambda command: True)
+        self.open(round_name=name)
+        self.assertEqual(sorted(self.data(name)["checks"]), ["flower", "stump"])
+        self.assertNotIn("redone", self.data(name))
 
 
 class FromAnotherProcess(Case):

@@ -37,6 +37,12 @@ folder, and the commit of the project. For what a command draws, the round also 
 committed yet, as git saw them before the command ran; if git cannot say, the round says that it
 cannot ("uncommitted_unknown") instead of listing nothing. Git is only read.
 
+A round may replace one that no person has seen yet (create(replaces=...)): what was wrong with some
+of its pictures was found before they were shown, the project made them again, and the new round has the
+new ones. The old versions are kept in the folder redone/ of the new round, and round.json lists them
+with why each was redone and which pass it was (at most two for a subject: after that the picture is
+shown as it is, with its marks). A round that was shown, answered or voted is never replaced.
+
 Only files that really are in the source folder are taken: a link, or a Windows junction, that leads
 out of it or back up to a folder above is not followed, and neither are hidden folders, node_modules
 and the keepcool folder of the project. A command runs without a shell (a Windows script that needs one is given
@@ -84,6 +90,9 @@ FILES = {
 DEFAULT_MS = 100
 LONGEST_MS = 60_000
 COMMAND_TIMEOUT_S = 900
+
+#: How many times the same subject is redone before a person sees it. After that it is shown as it is.
+MOST_PASSES = 2
 THUMBNAIL_SIDE = 256
 
 #: A folder left by an attempt that was never finished is cleared away when it is older than this.
@@ -472,6 +481,9 @@ def create(
     label: "str | None" = None,
     corrects: "str | None" = None,
     allowed: "Callable[[dict], bool]" = lambda command: False,
+    replaces: "str | None" = None,
+    redone: "dict | None" = None,
+    home: "str | Path | None" = None,
 ) -> Path:
     """Makes a round and returns its folder.
 
@@ -480,15 +492,26 @@ def create(
 
     corrects is the name of a voted round: the new one has only the items that were almost right there,
     found by their id, each with what it was before and what was asked.
+
+    replaces is the name of a round that nobody has seen, that this one takes the place of. redone says,
+    for the ids of some of its items, {"why": what was wrong, "how": what was done about it (optional)}:
+    each of those is kept as it was in redone/ of the new round, which must have the same ids again. A
+    subject is redone twice at most, over all the rounds that replaced one another. home is the .keepcool
+    folder of the user, where the pages that were opened are found; the usual one if not given.
     """
     if kind not in formats.ROUND_KINDS:
         raise RoundError(f'"{kind}" is not a kind of round. The kinds are: {", ".join(formats.ROUND_KINDS)}.')
     if not isinstance(source, dict) or not (isinstance(source.get("folder"), str) or isinstance(source.get("command"), dict)):
         raise RoundError('a source is an object with a "folder" or a "command", written as text and as an object')
-    for name, value in (("family", family), ("label", label), ("corrected round", corrects), ("family of the source", source.get("family"))):
+    for name, value in (("family", family), ("label", label), ("corrected round", corrects), ("replaced round", replaces), ("family of the source", source.get("family"))):
         if value is not None and not isinstance(value, str):
             raise RoundError(f"the {name} must be a text")
+    wanted = _wanted(redone)
+    if wanted and replaces is None:
+        raise RoundError('what was redone is told for the round it replaces: say which with "replaces"')
     project = _project(project)
+    earlier = _replaceable(project, replaces, home) if replaces is not None else None
+    passes = _passes(earlier, wanted) if earlier else {}
     asked = _almost_right(project, corrects) if corrects else None
     rounds = project / "keepcool" / "rounds"
     rounds.mkdir(parents=True, exist_ok=True)
@@ -534,6 +557,11 @@ def create(
             document["sequences"] = sequences
         if corrects:
             document["corrects"] = corrects
+        if earlier:
+            document["replaces"] = replaces
+            kept = _keep(earlier, wanted, passes, ready, {item["id"] for item in document["items"]})
+            if kept:
+                document["redone"] = kept
         return _place(project, ready, document)
     finally:
         _remove_tree(work)
@@ -548,6 +576,120 @@ def _project(project: "str | Path") -> Path:
     except (OSError, RuntimeError, ValueError):
         pass
     raise RoundError(f"{project}: there is no such folder.")
+
+
+def _wanted(redone: Any) -> "dict[str, dict]":
+    """What was said about each redone item, as {"why": ..., "how": ...} with "how" only if there is some."""
+    if redone is None:
+        return {}
+    if not isinstance(redone, dict):
+        raise RoundError('redone must say, for the id of each item, {"why": what was wrong} and, if wanted, "how": what was done')
+    wanted = {}
+    for identifier, said in redone.items():
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise RoundError("redone names an item by its id, which is a text")
+        if not isinstance(said, dict) or set(said) - {"why", "how"}:
+            raise RoundError(f'redone: what is said about "{identifier}" must be {{"why": ..., "how": ...}}, and nothing else')
+        for name in ("why", "how"):
+            if name in said and not isinstance(said[name], str):
+                raise RoundError(f'redone: the "{name}" of "{identifier}" must be a text')
+        if not said.get("why", "").strip():
+            raise RoundError(f'redone: "{identifier}" needs a "why", the words that say what was wrong with it')
+        wanted[identifier] = {"why": said["why"].strip()}
+        if said.get("how", "").strip():
+            wanted[identifier]["how"] = said["how"].strip()
+    return wanted
+
+
+def _replaceable(project: Path, name: str, home: "str | Path | None") -> dict:
+    """The round that a new one may replace, as {"folder", "name", "document"}: one that nobody has seen.
+
+    A round is seen when it has a page in the pages folder of home, answers, or votes.
+    """
+    folder = project / "keepcool" / "rounds" / name
+    if not name or slug(name) != name or not (folder / "round.json").is_file():
+        raise RoundError(f'there is no round "{name}" in this project to replace')
+    if (project / "keepcool" / "votes" / f"{name}.json").exists():
+        raise RoundError(f'the round "{name}" has been voted already: only a round that nobody has seen is replaced')
+    if (folder / "answers.json").exists():
+        raise RoundError(f'the round "{name}" has been answered already: only a round that nobody has seen is replaced')
+    from . import trust  # here, because trust needs this module to be whole
+
+    pages = (Path(home) if home is not None else trust.default_home()) / "pages"
+    here = os.path.normcase(os.path.realpath(folder))
+    for path in sorted(pages.glob("*.json")):
+        try:
+            answers = formats.read(path, "page")["answers"]
+        except (OSError, formats.FormatError):
+            continue  # a page file that cannot be read is not a page of this round
+        if os.path.normcase(os.path.realpath(Path(answers).parent)) == here:
+            raise RoundError(f'the round "{name}" has been shown already (it has a page): only a round that nobody has seen is replaced')
+    return {"folder": folder, "name": name, "document": read(folder)}
+
+
+def _passes(earlier: dict, wanted: "dict[str, dict]") -> "dict[str, int]":
+    """The pass of each redone item: one more than the highest pass its subject had, and never more than two."""
+    items = {item.get("id"): item for item in earlier["document"]["items"]}
+    done: "dict[str, int]" = {}
+    for entry in earlier["document"].get("redone", []):
+        done[entry["subject"]] = max(done.get(entry["subject"], 0), entry["pass"])
+    passes = {}
+    for identifier in wanted:
+        if identifier not in items:
+            raise RoundError(f'the round "{earlier["name"]}" has no item "{identifier}" to redo. Its items are: {", ".join(sorted(str(name) for name in items)) or "none"}')
+        subject = items[identifier]["subject"]
+        passes[identifier] = done.get(subject, 0) + 1
+        if passes[identifier] > MOST_PASSES:
+            raise RoundError(f'"{subject}" was redone {MOST_PASSES} times already: show it as it is, with its marks')
+    return passes
+
+
+def _keep(earlier: dict, wanted: "dict[str, dict]", passes: "dict[str, int]", ready: Path, ids: "set[str]") -> "list[dict]":
+    """Copies into redone/ the files of what was redone before and of what is redone now, and lists them all.
+
+    The earlier ones come first, in their places. Every item that is redone now must be in the new round too.
+    """
+    missing = [identifier for identifier in wanted if identifier not in ids]
+    if missing:
+        raise RoundError(f'the new round does not have "{missing[0]}" again, so there is nothing to show instead of the redone one')
+    folder = earlier["folder"].resolve()
+
+    def copied(name: Any, to: str, who: str) -> str:
+        path = _resolved(folder / name) if isinstance(name, str) and "\0" not in name else None
+        if path is None or not path.is_relative_to(folder) or not path.is_file():
+            raise RoundError(f'{who}: its file in the round "{earlier["name"]}" is not there any more')
+        _put(ready / to, path)
+        return to
+
+    kept, used = [], 0
+    for entry in earlier["document"].get("redone", []):
+        one = dict(entry)
+        if "file" in one:
+            one["file"] = copied(one["file"], one["file"], entry["id"])
+        else:
+            one["frames"] = [{**frame, "file": copied(frame["file"], frame["file"], entry["id"])} for frame in one["frames"]]
+        for name in [one["file"]] if "file" in one else [frame["file"] for frame in one["frames"]]:
+            found = re.match(r"redone/(\d+)/", name)
+            used = max(used, int(found.group(1)) if found else 0)
+        kept.append(one)
+    items = {item["id"]: item for item in earlier["document"]["items"]}
+    for identifier, said in wanted.items():
+        used += 1
+        item = items[identifier]
+        one: dict = {"id": identifier, "subject": item["subject"]}
+        if isinstance(item.get("title"), str):
+            one["title"] = item["title"]
+        one["type"] = item["type"]
+        if item.get("frames"):
+            one["frames"] = [
+                {"file": copied(frame["file"], f"redone/{used}/{position:03d}{Path(frame['file']).suffix}", identifier), "ms": frame["ms"]} for position, frame in enumerate(item["frames"])
+            ]
+        else:
+            one["file"] = copied(item.get("file"), f"redone/{used}/{Path(str(item.get('file'))).name}", identifier)
+        one.update(said)
+        one["pass"] = passes[identifier]
+        kept.append(one)
+    return kept
 
 
 def _almost_right(project: Path, name: str) -> "dict[str, dict]":
@@ -916,6 +1058,27 @@ def _stays_in(project: Path, folder: str) -> bool:
     return real is not None and base is not None and real.is_relative_to(base)
 
 
+def _said(redone: "list[str]", how: "list[str]") -> "dict[str, dict]":
+    """The "id=why" and "id=how" of the command line as what create() takes for redone."""
+
+    def pairs(texts: "list[str]", option: str, words: str) -> "dict[str, str]":
+        found: "dict[str, str]" = {}
+        for text in texts:
+            identifier, equals, said = text.partition("=")
+            if not equals or not identifier.strip():
+                raise RoundError(f"--{option} wants id={words}: the id of an item, an equals sign and the words, found {text!r}")
+            if identifier in found:
+                raise RoundError(f'--{option} names "{identifier}" twice')
+            found[identifier] = said
+        return found
+
+    whys, hows = pairs(redone, "redone", "why"), pairs(how, "how", "how")
+    for identifier in hows:
+        if identifier not in whys:
+            raise RoundError(f'--how names "{identifier}", which --redone does not: say why it was redone first')
+    return {identifier: {"why": why, **({"how": hows[identifier]} if identifier in hows else {})} for identifier, why in whys.items()}
+
+
 def main(arguments: "list[str] | None" = None) -> int:
     """Makes a round from the command line and says, in JSON, where it is."""
     parser = argparse.ArgumentParser(prog="python -m keepcool.rounds", description="Makes a round of things to judge.")
@@ -927,15 +1090,31 @@ def main(arguments: "list[str] | None" = None) -> int:
     parser.add_argument("--corrects", help="the round this one corrects: only what was almost right there, next to what it was before")
     parser.add_argument("--family", help="the family of the round")
     parser.add_argument("--label", help="a few words about this round")
+    parser.add_argument("--replaces", help="the round that nobody has seen, that this one takes the place of")
+    parser.add_argument("--redone", action="append", default=[], metavar="ID=WHY", help="an item of the replaced round that was redone, and why; repeat for each")
+    parser.add_argument("--how", action="append", default=[], metavar="ID=HOW", help="what was done about a redone item; repeat for each")
+    parser.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
     options = parser.parse_args(arguments)
     try:
+        redone = _said(options.redone, options.how)
         if options.source:
             source = source_of(options.project, options.source)
         else:
             source = {"folder": str(Path(options.folder).resolve()), "family": options.family}
         from . import trust  # here, because trust needs this module to be whole
 
-        folder = create(options.project, kind=options.kind, source=source, family=options.family, label=options.label, corrects=options.corrects, allowed=trust.allowed(options.project))
+        folder = create(
+            options.project,
+            kind=options.kind,
+            source=source,
+            family=options.family,
+            label=options.label,
+            corrects=options.corrects,
+            allowed=trust.allowed(options.project),
+            replaces=options.replaces,
+            redone=redone,
+            home=options.home,
+        )
         document = read(folder)
     except (OSError, formats.FormatError, RoundError) as error:
         print(f"keepcool: no round was made: {error}", file=sys.stderr)

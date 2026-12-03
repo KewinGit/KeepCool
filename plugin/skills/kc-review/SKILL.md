@@ -12,9 +12,17 @@ The commands are run from the project folder, as `python "${CLAUDE_PLUGIN_ROOT}/
 ## Opening a page
 
 1. Make or pick the round. If the person named one, or one was just made, use it. Otherwise make it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" round --kind choose --folder <folder with the files>` (or `--source <name>` for a source declared in keepcool.json). Use `--kind verdict` to ask yes or no about one thing, `choose` to choose among several. The command says the name of the round.
-2. Open its page: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" review open --round <round> --title "<a short title>"`, with `--lead "<one line that says what is asked>"` if it helps. It answers with `{"url", "id", "page_file"}`.
-3. Give the person the address, and stop there. Say that the page stays alive for three days, also if this session ends, and that they can answer whenever they like. Ask them to tell you when they have sent it.
-4. If the round has been opened already and its page is alive, the same address comes back: give it again. If the command refuses (the round was voted, or answered and not collected), say why.
+2. See what holds for it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" check --round <round> --rules`. An empty list means the project has no active rule for this round: go to step 7. Otherwise steps 3 to 6 are done before the person sees anything.
+3. Approve the commands of the checks. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" trust list` says the state of each command. For a command used by a rule that acts as a check and that is "new", run `python "${CLAUDE_PLUGIN_ROOT}/kc.py" trust ask` in the background (it stays up until the person answers), give the person the address on its first line, and wait until they say they have answered; then run `trust list` again. Only a person approves a command: never run one that is not approved, and never work around a "no". What stays unapproved is simply not checked, and you say so.
+4. Run the checks: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" check --round <round>`. It prints what each check found. Exit code 1 means a check did not come out ("not approved", "failed" or "missing"): note which, and go on.
+5. Start the `kc-reviewer` agent on the round, telling it the folder of the project, the name of the round and the path of `kc.py`. It looks at every picture against the rules and answers with a list: item, rule, what is wrong, where (frame).
+6. Redo what does not pass, from the list of the agent and the marks of the checks, at most twice for each subject. `round.json` of the round says in "redone" which subjects were redone and how many passes each had: a subject with two passes is not redone again, it is shown as it is, with its mark.
+   1. Correct what makes the picture, by the rules of the project. If the project draws it with code, change that code the way the project's own instructions say it is changed. Do nothing with git: no commit, no branch, no stash.
+   2. Make the new round with the same kind and source, saying which round it takes the place of and, for each item redone, why (the rule and what was wrong, in a line) and, if useful, how: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" round --kind <kind> --source <name> --replaces <round> --redone "<item>=<why>" --how "<item>=<what was done>"` (`--redone` and `--how` can be repeated). Only a round that nobody has seen can be replaced; the command refuses the others.
+   3. With the new round, go back to steps 4 and 5 once more. After that, whatever still does not pass is shown as it is.
+7. Open its page: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" review open --round <round> --title "<a short title>"`, with `--lead "<one line that says what is asked>"` if it helps. It answers with `{"url", "id", "page_file"}`. The page shows the marks of the checks and, closed, the versions that were redone.
+8. Give the person the address, and stop there. Say how many pictures were redone before they came (the entries in "redone" of the round) and how many still carry a mark. Say that the page stays alive for three days, also if this session ends, and that they can answer whenever they like. Ask them to tell you when they have sent it.
+9. If the round has been opened already and its page is alive, the same address comes back: give it again. If the command refuses (the round was voted, or answered and not collected), say why.
 
 Never open a browser or a window yourself, and never wait for the answer: the page is served by a process of its own.
 
@@ -30,7 +38,7 @@ Each item in "corrections" is something the person marked as almost right: a cop
 
 1. Look at each marked picture, and read the text.
 2. Correct what makes the picture, by the rules of the project. If the project draws it with code, change that code the way the project's own instructions say it is changed. Do nothing with git: no commit, no branch, no stash.
-3. Make a new round of only these: the same `round` command, with `--corrects <the round that was voted>`. Then open its page as above, and give the address.
+3. Make a new round of only these: the same `round` command, with `--corrects <the round that was voted>`. Then open its page as above (steps 2 to 8), and give the address.
 
 Sorting what was approved into the product and the rules that come from repeated rejections are the work of other skills: do not do them here, and say that it is the next step if the person asks.
 
@@ -39,4 +47,6 @@ Sorting what was approved into the product and the rules that come from repeated
 - Never approve anything on your own: an approval is a person's answer in a page.
 - Never write in the `keepcool/votes/` folder: only `review collect` does.
 - Never answer a page for the person, with a request or by any other way.
+- Never approve a command of the project, never run one that is not approved, and never hide a mark: a check only marks, and the person judges.
+- Never replace a round that was shown, answered or voted.
 - Never open the page in a browser or a window.

@@ -20,6 +20,7 @@ class Door(unittest.TestCase):
                 done = self.run_door(*arguments)
                 self.assertEqual((done.returncode, done.stdout), (2, ""))
                 self.assertIn("review", done.stderr)
+                self.assertIn("check", done.stderr)
 
     def test_a_command_gets_its_arguments_and_gives_its_exit_code(self) -> None:
         done = self.run_door("trust", "list", "--project", ".")

@@ -1034,5 +1034,247 @@ class Command(Case):
                 self.assertIn(words, err)
 
 
+class ReplacingCase(Case):
+    """The means to replace a round with another, one nobody has seen."""
+
+    ITEMS = (
+        {"id": "red", "subject": "red-potion", "title": "Red potion", "file": "red.png"},
+        {"id": "blue", "subject": "blue-potion", "file": "blue.png"},
+        {"id": "walk", "subject": "walk", "frames": [{"file": "w1.png", "ms": 80}, {"file": "w2.png", "ms": 120}]},
+        {"id": "cry", "subject": "cry", "file": "cry.wav"},
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = self.project.parent / "home"
+        self.old = self.draw("art", RED)
+
+    def draw(self, folder: str, shade: bytes, *items: dict) -> str:
+        """A round made of the files of a folder. Its name."""
+        self.files(folder, shade, *items)
+        return rounds.read(rounds.create(self.project, kind="choose", source={"folder": folder}, family="potions"))["round"]
+
+    def files(self, folder: str, shade: bytes, *items: dict) -> None:
+        """Files for the items in a folder of the project, and the list that names them."""
+        place = self.project / folder
+        place.mkdir(parents=True, exist_ok=True)
+        for name in ("red.png", "blue.png", "w1.png", "w2.png"):
+            (place / name).write_bytes(png(shade if name != "blue.png" else BLUE))
+        (place / "cry.wav").write_bytes(wav())
+        self.listed(*(items or self.ITEMS), folder=place)
+
+    def replace(self, name: str, redone: "dict | None" = None, folder: str = "art2", shade: bytes = GREEN, **options: object) -> dict:
+        """A new round from a folder drawn again, replacing name. Its document."""
+        self.files(folder, shade)
+        self.folder = rounds.create(
+            self.project, kind="choose", source={"folder": folder}, family="potions", replaces=name, redone=redone, home=self.home, **options
+        )
+        return rounds.read(self.folder)
+
+    def rounds_there(self) -> "list[str]":
+        return sorted(path.name for path in (self.project / "keepcool" / "rounds").glob("*"))
+
+    def refuses(self, *words: str, name: "str | None" = None, **options: object) -> None:
+        before = self.rounds_there()
+        with self.assertRaises(RoundError) as caught:
+            self.replace(self.old if name is None else name, **options)
+        for word in words:
+            self.assertIn(word, str(caught.exception))
+        self.assertEqual([found for found in self.rounds_there() if found not in before or found.startswith(".")], [])
+
+    def page(self, round_name: str, project: "Path | None" = None, name: str = "p-1") -> None:
+        folder = (project or self.project) / "keepcool" / "rounds" / round_name
+        document = {"id": name, "title": "t", "kind": "choose", "url": "http://127.0.0.1:9/", "state": "open", "project": str(project or self.project), "answers": str(folder / "answers.json")}
+        formats.write(self.home / "pages" / f"{name}.json", "page", document)
+
+
+class Replacing(ReplacingCase):
+    def test_what_was_redone_is_kept_next_to_the_new_round_and_told_in_it(self) -> None:
+        document = self.replace(self.old, {"red": {"why": "two objects", "how": "one flask only"}})
+        self.assertEqual(document["replaces"], self.old)
+        self.assertEqual(
+            document["redone"],
+            [{"id": "red", "subject": "red-potion", "title": "Red potion", "type": "image", "file": "redone/1/red.png", "why": "two objects", "how": "one flask only", "pass": 1}],
+        )
+        self.assertEqual((self.folder / "redone" / "1" / "red.png").read_bytes(), png(RED))
+        self.assertEqual((self.folder / document["items"][0]["file"]).read_bytes(), png(GREEN))  # the new one is there too
+
+    def test_what_is_kept_is_the_old_picture_and_not_the_new(self) -> None:
+        self.replace(self.old, {"blue": {"why": "dull"}})
+        old = self.project / "keepcool" / "rounds" / self.old
+        self.assertEqual((self.folder / "redone" / "1" / "blue.png").read_bytes(), (old / "images" / "blue.png").read_bytes())
+
+    def test_how_is_optional_and_a_title_only_if_the_item_had_one(self) -> None:
+        entry = self.replace(self.old, {"blue": {"why": "dull"}})["redone"][0]
+        self.assertEqual(sorted(entry), ["file", "id", "pass", "subject", "type", "why"])
+
+    def test_an_animation_keeps_its_frames_with_their_times_and_a_sound_its_file(self) -> None:
+        document = self.replace(self.old, {"walk": {"why": "it jumps"}, "cry": {"why": "it clicks"}})
+        walk, cry = document["redone"]
+        self.assertEqual((walk["type"], walk["frames"]), ("animation", [{"file": "redone/1/000.png", "ms": 80}, {"file": "redone/1/001.png", "ms": 120}]))
+        self.assertEqual((cry["type"], cry["file"]), ("audio", "redone/2/cry.wav"))
+        for name in ("redone/1/000.png", "redone/1/001.png", "redone/2/cry.wav"):
+            self.assertTrue((self.folder / name).is_file(), name)
+
+    def test_the_replaced_round_is_left_as_it_was(self) -> None:
+        old = self.project / "keepcool" / "rounds" / self.old
+        before = {path.relative_to(old).as_posix(): path.read_bytes() for path in old.rglob("*") if path.is_file()}
+        self.replace(self.old, {"red": {"why": "x"}})
+        self.assertEqual({path.relative_to(old).as_posix(): path.read_bytes() for path in old.rglob("*") if path.is_file()}, before)
+
+    def test_without_redone_the_round_only_says_what_it_replaces(self) -> None:
+        document = self.replace(self.old)
+        self.assertEqual(document["replaces"], self.old)
+        self.assertNotIn("redone", document)
+
+    def test_a_first_pass_is_pass_one_and_a_second_for_the_same_subject_is_pass_two_after_the_first(self) -> None:
+        first = self.replace(self.old, {"red": {"why": "two objects"}})["round"]
+        self.assertTrue(first.startswith("potions-"))
+        second = self.replace(first, {"red": {"why": "still two", "how": "again"}, "walk": {"why": "jumps"}}, folder="art3", shade=BLUE)
+        self.assertEqual([(entry["id"], entry["pass"], entry.get("file") or entry["frames"][0]["file"]) for entry in second["redone"]], [("red", 1, "redone/1/red.png"), ("red", 2, "redone/2/red.png"), ("walk", 1, "redone/3/000.png")])
+        self.assertEqual((self.folder / "redone" / "1" / "red.png").read_bytes(), png(RED))  # the first version, carried along
+        self.assertEqual((self.folder / "redone" / "2" / "red.png").read_bytes(), png(GREEN))  # the second
+        self.assertEqual(second["redone"][1]["why"], "still two")
+
+    def test_what_the_replaced_round_redone_comes_along_even_when_nothing_more_is_redone(self) -> None:
+        first = self.replace(self.old, {"red": {"why": "two objects"}})["round"]
+        second = self.replace(first, folder="art3")
+        self.assertEqual([(entry["id"], entry["pass"]) for entry in second["redone"]], [("red", 1)])
+        self.assertTrue((self.folder / "redone" / "1" / "red.png").is_file())
+
+    def test_frames_and_sounds_redone_earlier_are_carried_along_too(self) -> None:
+        first = self.replace(self.old, {"walk": {"why": "it jumps"}, "cry": {"why": "it clicks"}})["round"]
+        second = self.replace(first, folder="art3")
+        walk, cry = second["redone"]
+        self.assertEqual([frame["file"] for frame in walk["frames"]], ["redone/1/000.png", "redone/1/001.png"])
+        self.assertEqual(cry["file"], "redone/2/cry.wav")
+        for name in ("redone/1/000.png", "redone/1/001.png", "redone/2/cry.wav"):
+            self.assertTrue((self.folder / name).is_file(), name)
+
+    def test_a_third_pass_for_the_same_subject_is_refused_and_says_what_to_do(self) -> None:
+        first = self.replace(self.old, {"red": {"why": "a"}})["round"]
+        second = self.replace(first, {"red": {"why": "b"}}, folder="art3")["round"]
+        self.refuses("show it as it is", "red-potion", name=second, redone={"red": {"why": "c"}}, folder="art4")
+
+    def test_another_subject_has_its_own_passes(self) -> None:
+        first = self.replace(self.old, {"red": {"why": "a"}})["round"]
+        second = self.replace(first, {"red": {"why": "b"}}, folder="art3")["round"]
+        third = self.replace(second, {"blue": {"why": "c"}}, folder="art4")
+        self.assertEqual([(entry["id"], entry["pass"]) for entry in third["redone"]], [("red", 1), ("red", 2), ("blue", 1)])
+
+    def test_two_pictures_of_one_subject_redone_together_are_one_pass(self) -> None:
+        both = (
+            {"id": "red-1", "subject": "red-potion", "file": "red.png"},
+            {"id": "red-2", "subject": "red-potion", "file": "blue.png"},
+        )
+        old = self.draw("pair", RED, *both)
+        self.files("pair2", GREEN, *both)
+        folder = rounds.create(self.project, kind="choose", source={"folder": "pair2"}, family="potions", replaces=old, redone={"red-1": {"why": "a"}, "red-2": {"why": "b"}}, home=self.home)
+        self.assertEqual([entry["pass"] for entry in rounds.read(folder)["redone"]], [1, 1])
+
+    def test_a_round_that_was_shown_is_not_replaced(self) -> None:
+        self.page(self.old)
+        self.refuses("shown", self.old, redone={"red": {"why": "x"}})
+
+    def test_a_round_that_was_voted_or_answered_is_not_replaced(self) -> None:
+        votes = self.project / "keepcool" / "votes"
+        votes.mkdir(parents=True)
+        (votes / f"{self.old}.json").write_text("{}", encoding="utf-8")
+        self.refuses("voted", redone={"red": {"why": "x"}})
+        (votes / f"{self.old}.json").unlink()
+        (self.project / "keepcool" / "rounds" / self.old / "answers.json").write_text("{}", encoding="utf-8")
+        self.refuses("answered", redone={"red": {"why": "x"}})
+
+    def test_pages_of_other_rounds_or_other_projects_do_not_count(self) -> None:
+        self.page("potions-99", name="p-1")
+        self.page(self.old, project=self.project.parent / "elsewhere", name="p-2")
+        (self.home / "pages" / "broken.json").write_text("{not json", encoding="utf-8")
+        document = self.replace(self.old, {"red": {"why": "x"}})
+        self.assertEqual(document["replaces"], self.old)
+
+    def test_the_default_home_is_the_one_of_the_user(self) -> None:
+        from keepcool import trust
+
+        self.page(self.old)
+        self.files("art2", GREEN)
+        with mock.patch.object(trust, "default_home", return_value=self.home):
+            with self.assertRaises(RoundError) as caught:
+                rounds.create(self.project, kind="choose", source={"folder": "art2"}, family="potions", replaces=self.old)
+        self.assertIn("shown", str(caught.exception))
+
+    def test_a_round_that_is_not_there_or_not_a_name_is_refused(self) -> None:
+        for name in ("potions-77", "../x", "", "a/b"):
+            with self.subTest(name=name):
+                self.refuses("no round", name=name, redone={"red": {"why": "x"}})
+
+    def test_an_item_that_the_replaced_round_does_not_have_is_refused(self) -> None:
+        self.refuses("ghost", "potions", redone={"ghost": {"why": "x"}})
+
+    def test_an_item_that_the_new_round_does_not_have_again_is_refused(self) -> None:
+        self.files("art2", GREEN, *self.ITEMS[1:])
+        before = self.rounds_there()
+        with self.assertRaises(RoundError) as caught:
+            rounds.create(self.project, kind="choose", source={"folder": "art2"}, family="potions", replaces=self.old, redone={"red": {"why": "x"}}, home=self.home)
+        self.assertIn("red", str(caught.exception))
+        self.assertIn("new round", str(caught.exception))
+        self.assertEqual(self.rounds_there(), before)
+
+    def test_redone_without_a_round_to_replace_is_refused(self) -> None:
+        with self.assertRaises(RoundError) as caught:
+            rounds.create(self.project, kind="choose", source={"folder": "art"}, family="potions", redone={"red": {"why": "x"}})
+        self.assertIn("replaces", str(caught.exception))
+
+    def test_what_is_said_about_a_redone_picture_must_be_usable(self) -> None:
+        for redone in ({"red": {}}, {"red": {"why": ""}}, {"red": {"why": "  "}}, {"red": {"why": 3}}, {"red": {"why": "x", "how": 3}}, {"red": "x"}, {"red": {"why": "x", "pass": 5}}, ["red"], {"": {"why": "x"}}):
+            with self.subTest(redone=redone):
+                self.refuses("redone", redone=redone)
+
+    def test_the_replaced_round_must_be_a_text(self) -> None:
+        with self.assertRaises(RoundError):
+            rounds.create(self.project, kind="choose", source={"folder": "art"}, family="potions", replaces=["x"])  # type: ignore[arg-type]
+
+
+class ReplacingFromTheCommandLine(ReplacingCase):
+    def run_main(self, *arguments: str) -> "tuple[int, str, str]":
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rounds.main(["--project", str(self.project), "--home", str(self.home), *arguments])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_options_say_what_is_replaced_and_why(self) -> None:
+        self.files("art2", GREEN)
+        code, out, _ = self.run_main("--kind", "choose", "--folder", str(self.project / "art2"), "--family", "potions", "--replaces", self.old, "--redone", "red=two = objects", "--redone", "blue=dull", "--how", "red=one flask")
+        self.assertEqual(code, 0)
+        document = rounds.read(json.loads(out)["folder"])
+        self.assertEqual(document["replaces"], self.old)
+        self.assertEqual([(entry["id"], entry["why"], entry.get("how")) for entry in document["redone"]], [("red", "two = objects", "one flask"), ("blue", "dull", None)])
+
+    def test_what_is_wrong_in_the_options_is_said_and_nothing_is_made(self) -> None:
+        self.files("art2", GREEN)
+        before = self.rounds_there()
+        for options, words in (
+            (("--redone", "red"), "id=why"),
+            (("--replaces", self.old, "--redone", "red=a", "--redone", "red=b"), "twice"),
+            (("--replaces", self.old, "--redone", "red=a", "--how", "blue=b"), "blue"),
+            (("--replaces", self.old, "--redone", "red=a", "--how", "red"), "id=how"),
+            (("--redone", "red=a"), "replaces"),
+            (("--replaces", self.old, "--how", "red=a"), "redone"),
+        ):
+            with self.subTest(options=options):
+                code, out, err = self.run_main("--kind", "choose", "--folder", str(self.project / "art2"), "--family", "potions", *options)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("keepcool:", err)
+                self.assertIn(words, err)
+        self.assertEqual(self.rounds_there(), before)
+
+    def test_a_refusal_of_the_round_is_one_line(self) -> None:
+        self.files("art2", GREEN)
+        self.page(self.old)
+        code, out, err = self.run_main("--kind", "choose", "--folder", str(self.project / "art2"), "--family", "potions", "--replaces", self.old, "--redone", "red=x")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("shown", err)
+        self.assertEqual(err.count("\n"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

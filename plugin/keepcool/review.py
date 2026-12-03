@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import formats, locks, pages, rounds, scenes, trust, votes
+from . import checks, formats, locks, pages, rounds, scenes, trust, votes
 from .votes import VotesError
 
 #: How long open_page waits for the server to say where the page is, before it gives up and stops it.
@@ -62,7 +62,8 @@ def open_page(project: "str | Path", round_name: str, *, title: str, lead: "str 
     The server lives on its own, so the page stays open after this call and after the session. A page of
     this round that is open and answers is returned as it is. One that is marked open and whose server
     is gone (the machine was restarted) is closed as cancelled, and the new page starts from its draft.
-    linger_s is how long the server stays after the page closes.
+    The page shows what the checks found, if they were run (they are not run here), and the pictures the
+    round says were redone before it was shown. linger_s is how long the server stays after the page closes.
     """
     project = Path(project).resolve()
     home = Path(home) if home is not None else trust.default_home()
@@ -81,7 +82,9 @@ def open_page(project: "str | Path", round_name: str, *, title: str, lead: "str 
                 return {"url": document["url"], "id": document["id"], "page_file": str(path)}
             gone.append((path, document))
     document = rounds.read(folder)
-    pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)))
+    # What the checks found (when they were run, they are not run here) and what was redone go into the page, so that it shows both.
+    marks = checks.for_page(project, round_name)
+    pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)), checks=marks, redone=document.get("redone"))
     draft = _draft_of(home, [page["id"] for _, page in gone])
     command = _server_command(folder, title, document["kind"], project, answers, home, linger_s, draft)
     opened = _launch(command, home / "logs" / f"{round_name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log")

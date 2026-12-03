@@ -12,10 +12,11 @@ COMMANDS = {
     "round": "make a round of things to judge",
     "trust": "list the commands of a project, or open the page where they are approved",
     "review": "open the page of a round, collect what was answered",
+    "check": "run the checks of the rules on a round, or say which rules hold for it",
     "approve": "keep what was approved, carry it into the product",
 }
 
-MODULES = {"round": "rounds", "approve": "approvals"}
+MODULES = {"round": "rounds", "approve": "approvals", "check": "checks"}
 
 
 def main(arguments: "list[str]") -> int:

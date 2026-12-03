@@ -84,7 +84,14 @@ SAMPLES = {
         "source": {"from": "folder", "path": "art/potions"},
         "uncommitted": [],
         "uncommitted_unknown": False,
+        "replaces": "potions-01",
+        "redone": [{"id": "red-potion-1", "subject": "red-potion", "type": "image", "file": "redone/1/red-potion-1.png", "why": "two objects", "pass": 1}],
         "items": [{"id": "red-potion-1", "type": "image", "subject": "red-potion", "file": "images/red-potion-1.png"}],
+    },
+    "checks": {
+        "round": "potions-02",
+        "at": "2026-01-31T09:30:00Z",
+        "checks": [{"rule": "r-001", "command": "look-for-two", "state": "done", "items": {"red-potion-1": [{"text": "two objects", "frame": 2}]}}],
     },
     "view": {
         "title": "Potions, round 2",
@@ -490,6 +497,90 @@ class RulesKind(Case):
     def test_the_sample_rule_is_read_back_as_it_was_written(self) -> None:
         formats.write(self.path, "rules", SAMPLES["rules"])
         self.assertEqual(formats.read(self.path, "rules")["rules"], SAMPLES["rules"]["rules"])
+
+
+class ChecksKind(Case):
+    def one(self, **changes: object) -> dict:
+        return {"rule": "r-001", "command": "look", "state": "done", "items": {}, **changes}
+
+    def read_with(self, *checks: dict) -> None:
+        self.put(self.stored("checks", checks=list(checks)))
+
+    def test_the_sample_is_read_back_as_it_was_written(self) -> None:
+        formats.write(self.path, "checks", SAMPLES["checks"])
+        self.assertEqual(formats.read(self.path, "checks")["checks"], SAMPLES["checks"]["checks"])
+
+    def test_every_state_is_accepted_and_a_problem_goes_with_the_ones_that_failed(self) -> None:
+        for state in formats.CHECK_STATES:
+            with self.subTest(state=state):
+                self.read_with(self.one(state=state, problem="it said so"))
+                self.assertEqual(formats.read(self.path, "checks")["checks"][0]["state"], state)
+
+    def test_a_state_that_is_not_known_is_refused_and_the_known_ones_are_listed(self) -> None:
+        self.read_with(self.one(state="passed"))
+        self.refused("checks", '"checks"[0]', '"state"', "not approved")
+
+    def test_a_check_without_its_rule_or_command_is_refused_and_named(self) -> None:
+        self.read_with({"state": "done", "items": {}})
+        self.refused("checks", '"checks"[0]', '"rule"', '"command"')
+
+    def test_the_items_of_a_check_are_lists_of_texts_with_an_optional_frame(self) -> None:
+        for items in ({"a": "two objects"}, {"a": [{"text": ""}]}, {"a": [{"text": "x", "frame": -1}]}, {"a": [{"text": "x", "frame": True}]}, {"a": [{"frame": 1}]}, {"": [{"text": "x"}]}, [], {"a": [3]}):
+            with self.subTest(items=items):
+                self.read_with(self.one(items=items))
+                self.refused("checks", '"checks"[0]')
+
+    def test_a_problem_must_be_a_text(self) -> None:
+        self.read_with(self.one(state="failed", problem=3))
+        self.refused("checks", '"problem"')
+
+
+class RoundRedone(Case):
+    def one(self, **changes: object) -> dict:
+        return {**SAMPLES["round"]["redone"][0], **changes}
+
+    def read_with(self, *redone: object) -> None:
+        self.put(self.stored("round", redone=list(redone)))
+
+    def test_the_sample_is_read_back_as_it_was_written(self) -> None:
+        formats.write(self.path, "round", SAMPLES["round"])
+        self.assertEqual(formats.read(self.path, "round")["redone"], SAMPLES["round"]["redone"])
+
+    def test_a_picture_with_frames_and_a_sound_and_a_title_and_how_are_accepted(self) -> None:
+        frames = {"id": "walk", "subject": "walk", "type": "animation", "frames": [{"file": "redone/2/000.png", "ms": 80}], "why": "jumps", "how": "smoothed", "title": "Walk", "pass": 2}
+        sound = {"id": "cry", "subject": "cry", "type": "audio", "file": "redone/3/cry.wav", "why": "clicks", "pass": 1}
+        self.read_with(self.one(), frames, sound)
+        self.assertEqual(len(formats.read(self.path, "round")["redone"]), 3)
+
+    def test_an_entry_that_lacks_what_it_is_made_of_is_refused_and_named(self) -> None:
+        for name in ("id", "subject", "type", "why", "pass"):
+            with self.subTest(name=name):
+                self.read_with({key: value for key, value in self.one().items() if key != name})
+                self.refused("round", '"redone"[0]', f'"{name}"')
+
+    def test_one_file_or_frames_and_only_one(self) -> None:
+        both = self.one(frames=[{"file": "redone/1/000.png", "ms": 80}])
+        neither = {key: value for key, value in self.one().items() if key != "file"}
+        for entry in (both, neither):
+            with self.subTest(entry=sorted(entry)):
+                self.read_with(entry)
+                self.refused("round", '"redone"[0]', '"file"', '"frames"')
+
+    def test_the_pass_is_one_or_two_and_nothing_else(self) -> None:
+        for number in (0, 3, True, "1", 1.0):
+            with self.subTest(number=number):
+                self.read_with(self.one(**{"pass": number}))
+                self.refused("round", '"redone"[0]', '"pass"')
+
+    def test_a_file_that_leaves_the_round_is_refused(self) -> None:
+        for name in ("../x.png", "/x.png", "c:/x.png"):
+            with self.subTest(name=name):
+                self.read_with(self.one(file=name))
+                self.refused("round", '"redone"[0]', "path")
+
+    def test_the_round_that_is_replaced_must_be_a_text(self) -> None:
+        self.put(self.stored("round", replaces=["potions-01"]))
+        self.refused("round", '"replaces"')
 
 
 class Writing(Case):

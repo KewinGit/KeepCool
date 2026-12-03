@@ -704,6 +704,50 @@ class Build(unittest.TestCase):
                 with self.assertRaisesRegex(rounds.RoundError, "reasons"):
                     pages.build(self.project, folder, title="Plants")
 
+    def replacing(self, **items: bytes) -> Path:
+        """A round that replaced another, with the first of the pictures redone, and what else the folder holds."""
+        art = self.project / "art"
+        for name, content in items.items():
+            (art / name).write_bytes(content)
+        old = rounds.read(rounds.create(self.project, kind="choose", source={"folder": "art"}, family="plants"))["round"]
+        (art / "a.png").write_bytes(png(GREEN))
+        return rounds.create(
+            self.project, kind="choose", source={"folder": "art"}, family="plants", replaces=old, redone={"a": {"why": "two objects", "how": "one"}, **({"cry": {"why": "clicks"}} if "cry.wav" in items else {})}, home=self.project.parent / "home"
+        )
+
+    def test_what_was_redone_is_taken_from_the_round(self) -> None:
+        folder = self.replacing()
+        pages.build(self.project, folder, title="Plants")
+        redone = formats.read(folder / "data.json", "view")["redone"]
+        self.assertEqual(redone, rounds.read(folder)["redone"])
+        self.assertEqual((redone[0]["file"], redone[0]["why"], redone[0]["how"], redone[0]["pass"]), ("redone/1/a.png", "two objects", "one", 1))
+
+    def test_what_is_given_takes_the_place_of_what_the_round_says(self) -> None:
+        folder = self.replacing()
+        given = [{"subject": "a", "file": "redone/1/a.png", "why": "mine"}]
+        pages.build(self.project, folder, title="Plants", redone=given)
+        self.assertEqual(formats.read(folder / "data.json", "view")["redone"], given)
+
+    def test_a_sound_that_was_redone_is_listed_without_a_picture(self) -> None:
+        folder = self.replacing(**{"cry.wav": wav()})
+        pages.build(self.project, folder, title="Plants")
+        redone = {entry["id"]: entry for entry in formats.read(folder / "data.json", "view")["redone"]}
+        self.assertEqual((redone["cry"]["type"], redone["cry"]["why"]), ("audio", "clicks"))
+        self.assertNotIn("file", redone["cry"])
+        self.assertNotIn("frames", redone["cry"])
+        self.assertIn("file", redone["a"])
+        self.assertEqual(rounds.read(folder)["redone"][1]["file"], "redone/2/cry.wav")  # the round keeps it
+
+    def test_a_round_that_redid_nothing_has_no_redone_in_its_page(self) -> None:
+        folder = rounds.create(self.project, kind="choose", source={"folder": "art"}, family="plants")
+        pages.build(self.project, folder, title="Plants")
+        self.assertNotIn("redone", formats.read(folder / "data.json", "view"))
+
+    def test_the_checks_given_are_in_the_page(self) -> None:
+        folder = rounds.create(self.project, kind="choose", source={"folder": "art"}, family="plants")
+        pages.build(self.project, folder, title="Plants", checks={"a": [{"text": "Rule: two", "frame": 1}]})
+        self.assertEqual(formats.read(folder / "data.json", "view")["checks"], {"a": [{"text": "Rule: two", "frame": 1}]})
+
     def test_every_language_has_every_word(self) -> None:
         text = (pages.ASSETS / "texts.js").read_text(encoding="utf-8")
         english, italian = text.split("const ITALIAN")

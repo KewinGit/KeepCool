@@ -30,6 +30,13 @@ def preferences(project: "str | Path") -> dict:
     return formats.read(path, "config").get("pages", {}) if path.is_file() else {}
 
 
+def _without_picture(entry: dict) -> dict:
+    """A redone sound is listed with its words and no file: there is nothing to look at."""
+    if entry.get("type") != "audio":
+        return entry
+    return {name: value for name, value in entry.items() if name not in ("file", "frames")}
+
+
 def build(
     project: "str | Path",
     folder: "str | Path",
@@ -41,7 +48,11 @@ def build(
     checks: "dict | None" = None,
     redone: "list | None" = None,
 ) -> Path:
-    """Writes the page of a round into its folder, which is returned ready to be served."""
+    """Writes the page of a round into its folder, which is returned ready to be served.
+
+    checks is {"<item id>": [{"text": ..., "frame": ...}]}: what the checks of the rules found. redone
+    lists what was redone before the person saw it; if it is not given, it is what the round says.
+    """
     project, folder = Path(project).resolve(), Path(folder).resolve()
     document = rounds.read(folder)
     if document["kind"] not in KINDS:
@@ -59,6 +70,7 @@ def build(
     }
     if lead:
         view["lead"] = lead
+    redone = [_without_picture(entry) for entry in (document.get("redone", []) if redone is None else redone)]
     for name, value in (("places", places), ("checks", checks), ("redone", redone)):
         if value:
             view[name] = value

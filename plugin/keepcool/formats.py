@@ -120,6 +120,11 @@ SCENE_ANCHORS = ("bottom", "center", "top-left")
 #: collected: the answers went into the project. expired and cancelled: closed with no answer.
 PAGE_STATES = ("open", "sent", "collected", "expired", "cancelled")
 
+#: How a check of a rule went. done: the command ran and said what it found. not approved: the command has not been
+#: approved on this machine, so it did not run. failed: it ran and failed, or what it wrote is not usable. missing: it
+#: ended without writing checks.json.
+CHECK_STATES = ("done", "not approved", "failed", "missing")
+
 
 def _local_address(document: dict) -> "str | None":
     """Pages are served on this machine only, so a page file never points anywhere else."""
@@ -300,6 +305,65 @@ def rules_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+def _marks_problems(where: str, items: Any) -> list[str]:
+    """The marks of a check: each item id has a list of objects with a text and, if wanted, the frame it is about."""
+    if not isinstance(items, dict):
+        return [f'{where} "items" must be an object, found {_spell(items)}']
+    problems = []
+    for name, marks in items.items():
+        if not _has_text(name):
+            problems.append(f'{where} has a mark whose item id is not a text')
+        elif not isinstance(marks, list):
+            problems.append(f'{where} "items": the marks of {_show(name)} must be an array, found {_spell(marks)}')
+        else:
+            for position, mark in enumerate(marks):
+                if not isinstance(mark, dict) or not _has_text(mark.get("text")):
+                    problems.append(f'{where} "items": mark {position} of {_show(name)} needs a "text", found {_show(mark)}')
+                elif "frame" in mark and (type(mark["frame"]) is not int or mark["frame"] < 0):
+                    problems.append(f'{where} "items": the "frame" of mark {position} of {_show(name)} must be a whole number from 0 up, found {_show(mark["frame"])}')
+    return problems
+
+
+def checks_problem(document: dict) -> "str | None":
+    """Each check says which rule and which command it is, how it went and what it marked."""
+    problems = []
+    for position, entry in enumerate(document["checks"]):
+        where = f'"checks"[{position}]'
+        found = [f'{where}: field "{name}" is missing or is not a text' for name in ("rule", "command") if not _has_text(entry.get(name))]
+        if entry.get("state") not in CHECK_STATES or not isinstance(entry.get("state"), str):
+            found.append(f'{where}: field "state" is {_show(entry.get("state"))}, expected one of: {", ".join(CHECK_STATES)}')
+        if "problem" in entry and not isinstance(entry["problem"], str):
+            found.append(f'{where}: field "problem" must be a text, found {_spell(entry["problem"])}')
+        found += _marks_problems(where + ":", entry.get("items"))
+        problems += found
+    return "; ".join(problems) or None
+
+
+def _redone_problems(position: int, entry: dict) -> list[str]:
+    """One picture that was redone before the person saw it: what it was, why it was redone, and which pass it was."""
+    where = f'"redone"[{position}]'
+    problems = [f'{where}: field "{name}" is missing or is not a text' for name in ("id", "subject", "type", "why") if not _has_text(entry.get(name))]
+    problems += [f'{where}: field "{name}" must be a text, found {_spell(entry[name])}' for name in ("how", "title") if name in entry and not isinstance(entry[name], str)]
+    if entry.get("pass") not in (1, 2) or type(entry.get("pass")) is not int:
+        problems.append(f'{where}: field "pass" must be 1 or 2, found {_show(entry.get("pass"))}')
+    frames = entry.get("frames")
+    if ("file" in entry) == ("frames" in entry):
+        problems.append(f'{where}: it needs a "file" or "frames", and only one')
+    elif "file" in entry and not is_project_path(entry["file"]):
+        problems.append(f'{where}: "file" must be a path inside the round, found {_show(entry["file"])}')
+    elif "frames" in entry and not (isinstance(frames, list) and frames and all(isinstance(frame, dict) and is_project_path(frame.get("file")) for frame in frames)):
+        problems.append(f'{where}: "frames" must be a list of objects, with at least one, each with a "file" that is a path inside the round')
+    return problems
+
+
+def round_problem(document: dict) -> "str | None":
+    """What a round says of the pictures it replaced and redone: each one whole."""
+    problems: list[str] = []
+    for position, entry in enumerate(document.get("redone", [])):
+        problems += _redone_problems(position, entry)
+    return "; ".join(problems) or None
+
+
 def is_project_path(value: Any) -> bool:
     """A text that names a place inside a project: relative, no drive, no NUL, and no way up out of the folder."""
     return (
@@ -460,15 +524,27 @@ KINDS: dict[str, Kind] = {
             },
             choices={"type": SCENE_TYPES, "anchor": SCENE_ANCHORS},
         ),
-        # keepcool/rounds/<round>/round.json in the project, outside git: what is shown and where each item comes from.
+        # keepcool/rounds/<round>/round.json in the project, outside git: what is shown and where each item comes from, and
+        # which round it replaced and what was redone before it was shown.
         Kind(
             "round",
             1,
             required={"round": "string", "kind": "string", "family": "string", "number": "integer", "created": "timestamp", "items": "array"},
-            optional={"label": "string", "corrects": "string", "source": "object", "uncommitted": "array", "uncommitted_unknown": "boolean"},
+            optional={
+                "label": "string",
+                "corrects": "string",
+                "source": "object",
+                "uncommitted": "array",
+                "uncommitted_unknown": "boolean",
+                "replaces": "string",
+                "redone": "array",
+            },
             choices={"kind": ROUND_KINDS},
-            object_lists=("items",),
+            object_lists=("items", "redone"),
+            check=round_problem,
         ),
+        # keepcool/rounds/<round>/checks.json in the project: what the checks of the rules found on the items of a round.
+        Kind("checks", 1, required={"round": "string", "at": "timestamp", "checks": "array"}, object_lists=("checks",), check=checks_problem),
         # data.json next to the page of a round: all the page needs to show it.
         Kind(
             "view",
