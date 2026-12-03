@@ -1,0 +1,374 @@
+"""Every KeepCool data file is read and written here.
+
+A data file is a JSON object that starts with two fields:
+
+    {"format": "keepcool/rules", "version": 1, ...}
+
+"format" says which kind of file it is, so a file handed to the wrong reader is refused
+instead of being half understood. "version" is the version of that kind's layout: a whole
+number that goes up only when an older reader would misread the file. Fields a reader does
+not know are kept as they are, so adding one needs no new version.
+
+This module checks the envelope and the top-level fields of each kind; the module that owns
+a kind checks what is inside its lists. A file that cannot be read or written as asked
+raises FormatError, with a message written for the person who has to fix it.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import shutil
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+PREFIX = "keepcool/"
+
+#: On Windows a file cannot be replaced while another program holds it open, as a tool
+#: polling the page files does for an instant: the move is tried again for about a second.
+_REPLACE_TRIES = 20
+_REPLACE_WAIT_S = 0.05
+
+#: The one way a time is written in a data file: UTC, to the second. Two of these compare as text.
+TIMESTAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def timestamp(moment: "datetime | None" = None) -> str:
+    """A time as data files carry it, like 2026-01-31T09:30:00Z. Now, if no time is given."""
+    if moment is None:
+        moment = datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        raise ValueError("a time without a zone cannot go into a data file: pass one that knows its offset from UTC")
+    return moment.astimezone(timezone.utc).strftime(TIMESTAMP)
+
+
+def _is_timestamp(value: Any) -> bool:
+    try:
+        # Formatting it back refuses what strptime lets through, such as a month without its zero.
+        return isinstance(value, str) and datetime.strptime(value, TIMESTAMP).strftime(TIMESTAMP) == value
+    except ValueError:
+        return False
+
+
+_TYPES: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: type(v) is int,  # not isinstance: in Python True is an int
+    "number": lambda v: type(v) in (int, float),
+    "boolean": lambda v: type(v) is bool,
+    "object": lambda v: isinstance(v, dict),
+    "array": lambda v: isinstance(v, list),
+    "null": lambda v: v is None,
+    "timestamp": _is_timestamp,  # after "string": a value is named by the first type that fits it
+}
+
+_EXPECTED = {"timestamp": "a UTC time like 2026-01-31T09:30:00Z"}
+
+
+class FormatError(ValueError):
+    """A data file cannot be read or written as asked."""
+
+
+@dataclass(frozen=True)
+class Kind:
+    """One kind of data file: its name, its current version and its top-level fields.
+
+    required and optional map a field to its JSON type. choices lists the values a string
+    field may take. object_lists names the array fields whose elements must be objects.
+    check looks at a whole document that passed the other checks and returns a problem, or
+    None. upgrades maps a version to the function that turns a document of that version into
+    the next one, so an old file is brought up one step at a time.
+    """
+
+    name: str
+    version: int
+    required: dict[str, str] = field(default_factory=dict)
+    optional: dict[str, str] = field(default_factory=dict)
+    choices: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    object_lists: tuple[str, ...] = ()
+    check: Callable[[dict], "str | None"] | None = None
+    upgrades: dict[int, Callable[[dict], dict]] = field(default_factory=dict)
+
+    @property
+    def format(self) -> str:
+        return PREFIX + self.name
+
+
+ROUND_KINDS = ("explore", "choose", "verdict")
+
+#: open: waiting for the person. sent: answered, the answers are waiting to be collected.
+#: collected: the answers went into the project. expired and cancelled: closed with no answer.
+PAGE_STATES = ("open", "sent", "collected", "expired", "cancelled")
+
+
+def _local_address(document: dict) -> "str | None":
+    """Pages are served on this machine only, so a page file never points anywhere else."""
+    url = document["url"]
+    try:
+        parts = urlsplit(url)
+        local = (
+            parts.scheme == "http"
+            and parts.hostname in ("127.0.0.1", "localhost")
+            and parts.username is None
+            and parts.password is None
+            and (parts.port is None or parts.port > 0)  # reading the port refuses one that is not a number
+            and not any(character <= " " for character in url)
+        )
+    except ValueError:
+        local = False
+    return None if local else f'field "url" must be a plain http address on 127.0.0.1 or localhost, found {json.dumps(url)}'
+
+
+KINDS: dict[str, Kind] = {
+    kind.name: kind
+    for kind in (
+        # keepcool/keepcool.json in the project: what is switched on, where things are, the commands it declares.
+        Kind(
+            "config",
+            1,
+            optional={
+                "parts": "object",
+                "folders": "object",
+                "models": "array",
+                "commands": "object",
+                "pages": "object",
+                "rounds_without_approval": "integer",
+            },
+        ),
+        # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
+        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array"}, object_lists=("projects",)),
+        # keepcool/rules.json in the project: the only source of the rules.
+        Kind("rules", 1, required={"rules": "array"}, object_lists=("rules",)),
+        # keepcool/votes/<round>.json in the project: what the person chose, and the unconfirmed hypotheses on the rejects.
+        Kind(
+            "votes",
+            1,
+            required={"round": "string", "kind": "string", "items": "array"},
+            optional={"family": "string", "note": "string", "sent": "timestamp", "hypotheses": "array"},
+            choices={"kind": ROUND_KINDS},
+            object_lists=("items", "hypotheses"),
+        ),
+        # keepcool/registry.json in the project: the approved images, where they come from, where they ended up.
+        Kind("registry", 1, required={"approved": "array"}, object_lists=("approved",)),
+        # pages/<id>.json in the user's .keepcool folder: one file per open page, rewritten whole at every change of
+        # state, so that another tool can list the pages and show them elsewhere.
+        Kind(
+            "page",
+            1,
+            required={
+                "id": "string",
+                "title": "string",
+                "kind": "string",
+                "url": "string",
+                "state": "string",
+                "project": "string",
+                "answers": "string",
+            },
+            optional={"created": "timestamp", "updated": "timestamp", "expires": "timestamp"},
+            choices={"state": PAGE_STATES},
+            check=_local_address,
+        ),
+        # The list a project command may write next to its images: subject, family, frames with their durations, scene.
+        Kind("sources", 1, required={"items": "array"}, object_lists=("items",)),
+    )
+}
+
+
+def read(path: "str | os.PathLike[str]", kind: "str | Kind") -> dict:
+    """The document in path, checked, and brought up to the current version if it is older.
+
+    The file itself is never rewritten. A missing file raises FileNotFoundError as usual.
+    """
+    kind, path = _kind(kind), Path(path)
+    try:
+        document = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_no_constant)
+    except json.JSONDecodeError as error:
+        raise FormatError(f"{path}: not valid JSON (line {error.lineno}, column {error.colno}: {error.msg}).") from None
+    except UnicodeDecodeError:
+        raise FormatError(f"{path}: not valid JSON (the file is not UTF-8 text).") from None
+    except ValueError as error:
+        raise FormatError(f"{path}: not valid JSON ({error}).") from None
+    except RecursionError:
+        raise FormatError(f"{path}: not valid JSON (lists or objects nested too deeply).") from None
+    if not isinstance(document, dict):
+        raise FormatError(f"{path}: expected a JSON object at the top level, found {_spell(document)}.")
+    document = _current(path, document, kind)
+    _refuse(path, _problems(document, kind))
+    return document
+
+
+def write(path: "str | os.PathLike[str]", kind: "str | Kind", data: dict) -> None:
+    """Writes data as a file of this kind: checked first, then the whole file in one move.
+
+    The envelope is added here. Data that already carries one, because it was read from a
+    file, must carry the envelope of this kind and of the current version.
+    """
+    kind, path = _kind(kind), Path(path)
+    if not isinstance(data, dict):
+        raise FormatError(f"{path}: the data to write must be an object, found {_spell(data)}.")
+    if data.get("format", kind.format) != kind.format:
+        raise FormatError(f'{path}: refusing to write a "{data["format"]}" document as "{kind.format}".')
+    if "version" in data and (type(data["version"]) is not int or data["version"] != kind.version):
+        raise FormatError(
+            f"{path}: refusing to write version {json.dumps(data['version'])} of the {kind.name} format: "
+            f"this KeepCool writes version {kind.version}."
+        )
+    strange_key = _key_that_is_not_text(data)
+    if strange_key:
+        raise FormatError(f"{path}: {strange_key}.")
+    document = {"format": kind.format, "version": kind.version}
+    document.update((name, value) for name, value in data.items() if name not in document)
+    _refuse(path, _problems(document, kind))
+    try:
+        # Encoded here, before any file is touched: half a surrogate pair reads fine and cannot be written.
+        content = (json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as error:
+        raise FormatError(f"{path}: the data cannot be written as JSON ({error}).") from None
+    _replace(path, content)
+
+
+def _kind(kind: "str | Kind") -> Kind:
+    if isinstance(kind, Kind):
+        return kind
+    if kind not in KINDS:
+        raise FormatError(f'"{kind}" is not a kind of KeepCool file. The kinds are: {", ".join(sorted(KINDS))}.')
+    return KINDS[kind]
+
+
+def _key_that_is_not_text(value: Any, where: str = "") -> "str | None":
+    """JSON keys are text. json.dumps would turn 1 into "1", and two keys could become one without a word."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if not isinstance(key, str):
+                return f"{where or 'the document'} has the key {key!r}, which is not a string"
+            problem = _key_that_is_not_text(inner, f'{where}["{key}"]' if where else f'"{key}"')
+            if problem:
+                return problem
+    elif isinstance(value, (list, tuple)):
+        for position, inner in enumerate(value):
+            problem = _key_that_is_not_text(inner, f"{where}[{position}]")
+            if problem:
+                return problem
+    return None
+
+
+def _no_constant(name: str) -> None:
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def _spell(value: Any) -> str:
+    """The JSON type of a value, with its article: "an array", "a string", "null"."""
+    name = next((name for name, fits in _TYPES.items() if fits(value)), type(value).__name__)
+    if name == "null":
+        return name
+    return ("an " if name[0] in "aeio" else "a ") + name
+
+
+def _refuse(path: Path, problems: list[str]) -> None:
+    if problems:
+        raise FormatError(f"{path}: " + "; ".join(problems) + ".")
+
+
+def _current(path: Path, document: dict, kind: Kind) -> dict:
+    """Checks the envelope and brings an older document up to the current version."""
+    found = document.get("format")
+    if found is None:
+        raise FormatError(f'{path}: no "format" field, so this is not a KeepCool {kind.name} file (expected "{kind.format}").')
+    if found != kind.format:
+        raise FormatError(f'{path}: this is a {json.dumps(found)} file, expected "{kind.format}".')
+    if "version" not in document:
+        raise FormatError(f'{path}: no "version" field: a {kind.name} file says which version of the format it uses.')
+    version = document["version"]
+    if type(version) is not int or version < 1:
+        raise FormatError(f'{path}: the "version" field must be a whole number from 1 up, found {json.dumps(version)}.')
+    if version > kind.version:
+        raise FormatError(
+            f"{path}: written in version {version} of the {kind.name} format, but this KeepCool reads up to "
+            f"version {kind.version}. Update the KeepCool plugin; the file was left as it is."
+        )
+    while version < kind.version:
+        step = kind.upgrades.get(version)
+        if step is None:
+            raise FormatError(
+                f"{path}: version {version} of the {kind.name} format is no longer readable by this KeepCool "
+                f"(current version: {kind.version})."
+            )
+        try:
+            upgraded = step(dict(document))
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+            raise FormatError(
+                f"{path}: this {kind.name} file cannot be brought from version {version} to version {version + 1} "
+                f"({type(error).__name__}: {error}). The file was left as it is."
+            ) from error
+        if not isinstance(upgraded, dict):
+            raise FormatError(
+                f"{path}: bringing this {kind.name} file from version {version} to version {version + 1} "
+                f"did not give a document."
+            )
+        version += 1
+        document = {**upgraded, "format": kind.format, "version": version}
+    return document
+
+
+def _problems(document: dict, kind: Kind) -> list[str]:
+    problems = [f'required field "{name}" is missing' for name in kind.required if name not in document]
+    for name, expected in {**kind.required, **kind.optional}.items():
+        if name not in document:
+            continue
+        value = document[name]
+        if not _TYPES[expected](value):
+            problems.append(f'field "{name}" must be {_spell_type(expected)}, found {_spell(value)}')
+        elif name in kind.choices and value not in kind.choices[name]:
+            problems.append(f'field "{name}" is "{value}", expected one of: {", ".join(kind.choices[name])}')
+        elif name in kind.object_lists:
+            problems += [
+                f'"{name}"[{position}] must be an object, found {_spell(element)}'
+                for position, element in enumerate(value)
+                if not isinstance(element, dict)
+            ]
+    if not problems and kind.check:
+        problem = kind.check(document)
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def _spell_type(name: str) -> str:
+    return _EXPECTED.get(name) or ("an " if name[0] in "aeio" else "a ") + name
+
+
+def _replace(path: Path, content: bytes) -> None:
+    """The whole file in one move: a reader finds the old file or the new one, never a piece of either."""
+    path = Path(os.path.realpath(path))  # a link goes on pointing at the file, which is the one replaced
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
+    # os.open and not tempfile: the new file gets the permissions any new file gets here, not the
+    # owner-only ones of a temporary file, which the move would then leave on the data file.
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        if os.name == "posix" and path.exists():
+            shutil.copymode(path, temporary)  # a file that is replaced keeps the permissions it had
+        for attempt in range(1, _REPLACE_TRIES + 1):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == _REPLACE_TRIES:
+                    raise
+                time.sleep(_REPLACE_WAIT_S)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise

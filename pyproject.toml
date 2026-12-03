@@ -1,0 +1,6 @@
+# Tooling only: KeepCool is not an installable package, the plugin runs its code in place.
+[tool.pyright]
+extraPaths = ["plugin"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -30,7 +30,7 @@ Python 3.10 or newer. The core uses the standard library only.
 ## Tests
 
 ```
-python -m unittest discover -s tests
+python -m unittest discover -s tests -t .
 ```
 
 ## License

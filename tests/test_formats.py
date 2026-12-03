@@ -1,0 +1,424 @@
+"""Every data file carries its format name and version, and goes through one module."""
+
+import json
+import os
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from keepcool import formats
+from keepcool.formats import FormatError, Kind
+
+SAMPLES = {
+    "config": {
+        "parts": {"generation": False, "pixel_art": False},
+        "folders": {"rounds": "keepcool/rounds"},
+        "models": [],
+        "commands": {},
+        "pages": {"language": "en"},
+        "rounds_without_approval": 3,
+    },
+    "machine": {
+        "comfyui": {"url": "http://127.0.0.1:8188", "start_command": None},
+        "load": {"wait_above_gpu_percent": 60},
+        "projects": [{"path": "/work/game", "models": []}],
+    },
+    "rules": {"rules": [{"id": "r-001", "text": "One subject per image.", "state": "active"}]},
+    "votes": {
+        "round": "potions-02",
+        "kind": "choose",
+        "family": "potions",
+        "note": "",
+        "sent": "2026-01-31T09:30:00Z",
+        "items": [{"id": "red-potion-1", "choice": "reject", "reasons": ["style"], "note": "too dark"}],
+        "hypotheses": [{"text": "outline too thick", "confirmed": False}],
+    },
+    "registry": {"approved": [{"id": "red-potion", "round": "potions-02", "product": None}]},
+    "page": {
+        "id": "p-20260101-120000-abc123",
+        "title": "Potions, round 2",
+        "kind": "choose",
+        "url": "http://127.0.0.1:8765/",
+        "state": "open",
+        "project": "/work/game",
+        "answers": "/work/game/keepcool/rounds/potions-02/answers.json",
+        "created": "2026-01-31T09:00:00Z",
+        "updated": "2026-01-31T09:30:00Z",
+        "expires": "2026-02-03T09:00:00Z",
+    },
+    "sources": {
+        "items": [
+            {
+                "subject": "knight-walk",
+                "family": "creatures",
+                "frames": [{"file": "walk-01.png", "ms": 80}, {"file": "walk-02.png", "ms": 120}],
+                "scene": "meadow",
+            }
+        ]
+    },
+}
+
+
+#: For each type a field may declare, a value that is not of that type.
+WRONG = {"string": 7, "integer": "7", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
+
+
+class Case(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.path = self.folder / "data.json"
+
+    def put(self, document: object) -> Path:
+        self.path.write_text(json.dumps(document), encoding="utf-8")
+        return self.path
+
+    def stored(self, kind: str, /, **changes: object) -> dict:
+        """A sample as it sits on disk, with its envelope."""
+        return {"format": f"keepcool/{kind}", "version": formats.KINDS[kind].version, **SAMPLES[kind], **changes}
+
+    def refused(self, kind: "str | Kind", *expected: str) -> str:
+        """Reading self.path must fail, and the message must name the file and say each expected thing."""
+        with self.assertRaises(FormatError) as caught:
+            formats.read(self.path, kind)
+        message = str(caught.exception)
+        for piece in (self.path.name, *expected):
+            self.assertIn(piece, message)
+        return message
+
+
+class EveryKind(Case):
+    def test_every_kind_has_a_sample(self) -> None:
+        self.assertEqual(set(SAMPLES), set(formats.KINDS))
+
+    def test_what_is_written_is_read_back_with_its_envelope(self) -> None:
+        for kind, sample in SAMPLES.items():
+            with self.subTest(kind=kind):
+                formats.write(self.path, kind, sample)
+                self.assertEqual(formats.read(self.path, kind), self.stored(kind))
+
+    def test_the_file_starts_with_format_and_version(self) -> None:
+        for kind in SAMPLES:
+            with self.subTest(kind=kind):
+                formats.write(self.path, kind, SAMPLES[kind])
+                text = self.path.read_bytes().decode("utf-8")
+                self.assertTrue(text.startswith('{\n  "format": "keepcool/%s",\n  "version": 1,' % kind), text[:80])
+                self.assertTrue(text.endswith("}\n"))
+                self.assertNotIn("\r", text)
+
+    def test_a_newer_version_is_refused_and_the_file_left_alone(self) -> None:
+        for kind in SAMPLES:
+            with self.subTest(kind=kind):
+                newer = formats.KINDS[kind].version + 1
+                self.put(self.stored(kind, version=newer))
+                before = self.path.read_bytes()
+                self.refused(kind, f"version {newer}", kind, "Update the KeepCool plugin")
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_version_that_is_not_a_whole_number_is_refused(self) -> None:
+        for kind in SAMPLES:
+            for version in ("1", 1.0, 0, -1, True, None, [1]):
+                with self.subTest(kind=kind, version=version):
+                    self.put(self.stored(kind, version=version))
+                    self.refused(kind, '"version"')
+
+    def test_a_file_without_version_is_refused(self) -> None:
+        for kind in SAMPLES:
+            with self.subTest(kind=kind):
+                document = self.stored(kind)
+                del document["version"]
+                self.put(document)
+                self.refused(kind, '"version"')
+
+    def test_a_missing_required_field_is_named(self) -> None:
+        for kind in SAMPLES:
+            for name in formats.KINDS[kind].required:
+                with self.subTest(kind=kind, field=name):
+                    document = self.stored(kind)
+                    del document[name]
+                    self.put(document)
+                    self.refused(kind, f'"{name}" is missing')
+                    with self.assertRaisesRegex(FormatError, f'"{name}" is missing'):
+                        formats.write(self.folder / "other.json", kind, {k: v for k, v in SAMPLES[kind].items() if k != name})
+                    self.assertFalse((self.folder / "other.json").exists())
+
+
+    def test_every_declared_field_is_in_its_sample(self) -> None:
+        for name, kind in formats.KINDS.items():
+            with self.subTest(kind=name):
+                self.assertEqual(set(SAMPLES[name]), set(kind.required) | set(kind.optional))
+
+    def test_every_declared_field_refuses_a_value_of_another_type(self) -> None:
+        for name, kind in formats.KINDS.items():
+            for field, expected in {**kind.required, **kind.optional}.items():
+                with self.subTest(kind=name, field=field):
+                    self.put(self.stored(name, **{field: WRONG[expected]}))
+                    self.refused(name, f'field "{field}" must be')
+
+    def test_every_list_of_objects_refuses_an_element_that_is_not_one(self) -> None:
+        for name, kind in formats.KINDS.items():
+            for field in kind.object_lists:
+                with self.subTest(kind=name, field=field):
+                    self.put(self.stored(name, **{field: [42]}))
+                    self.refused(name, f'"{field}"[0] must be an object')
+
+
+class Envelope(Case):
+    def test_a_file_of_another_kind_is_refused(self) -> None:
+        self.put(self.stored("rules"))
+        self.refused("votes", "keepcool/rules", "keepcool/votes")
+
+    def test_a_file_without_format_is_refused(self) -> None:
+        self.put({"version": 1, "rules": []})
+        self.refused("rules", '"format"', "keepcool/rules")
+
+    def test_text_that_is_not_json_is_refused_with_the_line(self) -> None:
+        self.path.write_text('{\n  "format": "keepcool/rules",\n  "version": 1,,\n}', encoding="utf-8")
+        self.refused("rules", "not valid JSON", "line 3")
+
+    def test_a_top_level_that_is_not_an_object_is_refused(self) -> None:
+        self.put([self.stored("rules")])
+        self.refused("rules", "JSON object", "an array")
+
+    def test_nan_is_refused_on_both_sides(self) -> None:
+        self.path.write_text('{"format": "keepcool/config", "version": 1, "rounds_without_approval": NaN}', encoding="utf-8")
+        self.refused("config", "not valid JSON")
+        with self.assertRaises(FormatError):
+            formats.write(self.folder / "other.json", "config", {"pages": {"zoom": float("nan")}})
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["data.json"])
+
+    def test_nesting_too_deep_to_read_is_refused(self) -> None:
+        self.path.write_text('{"format": "keepcool/rules", "version": 1, "rules": ' + "[" * 100000 + "]" * 100000 + "}", encoding="utf-8")
+        self.refused("rules", "not valid JSON", "nested")
+
+    def test_an_unknown_kind_is_refused_with_the_known_ones(self) -> None:
+        with self.assertRaisesRegex(FormatError, "rules"):
+            formats.read(self.put({}), "recipes-of-tomorrow")
+
+    def test_a_missing_file_is_the_usual_error(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            formats.read(self.folder / "absent.json", "rules")
+
+    def test_a_utf8_signature_is_accepted(self) -> None:
+        self.path.write_bytes(b"\xef\xbb\xbf" + json.dumps(self.stored("sources")).encode("utf-8"))
+        self.assertEqual(formats.read(self.path, "sources")["items"][0]["subject"], "knight-walk")
+
+    def test_writing_a_document_read_as_another_kind_is_refused(self) -> None:
+        with self.assertRaisesRegex(FormatError, "keepcool/rules"):
+            formats.write(self.path, "registry", {**self.stored("rules"), "approved": []})
+        self.assertFalse(self.path.exists())
+
+    def test_writing_a_document_of_another_version_is_refused(self) -> None:
+        with self.assertRaisesRegex(FormatError, "version 7"):
+            formats.write(self.path, "rules", {"version": 7, "rules": []})
+        self.assertFalse(self.path.exists())
+
+
+class Fields(Case):
+    def test_a_field_of_the_wrong_type_is_named_with_both_types(self) -> None:
+        self.put(self.stored("rules", rules={"r-001": "One subject per image."}))
+        self.refused("rules", '"rules"', "an array", "an object")
+
+    def test_true_is_not_a_whole_number(self) -> None:
+        self.put(self.stored("config", rounds_without_approval=True))
+        self.refused("config", '"rounds_without_approval"', "an integer", "a boolean")
+
+    def test_an_optional_field_may_be_missing_but_not_mistyped(self) -> None:
+        formats.write(self.path, "config", {})
+        self.assertEqual(formats.read(self.path, "config"), {"format": "keepcool/config", "version": 1})
+        with self.assertRaisesRegex(FormatError, '"models"'):
+            formats.write(self.path, "config", {"models": "sdxl-base"})
+
+    def test_a_round_kind_outside_the_three_is_refused(self) -> None:
+        self.put(self.stored("votes", kind="maybe"))
+        self.refused("votes", '"kind"', '"maybe"', "explore, choose, verdict")
+
+    def test_a_page_state_outside_the_known_ones_is_refused(self) -> None:
+        self.put(self.stored("page", state="draft"))
+        self.refused("page", '"state"', '"draft"', "open, sent, collected, expired, cancelled")
+
+    def test_an_element_that_is_not_an_object_is_refused_with_its_position(self) -> None:
+        self.put(self.stored("rules", rules=[{"id": "r-001"}, "no shadows"]))
+        self.refused("rules", '"rules"[1]', "an object", "a string")
+
+    def test_a_page_address_must_stay_on_this_machine(self) -> None:
+        for url in ("http://localhost:9000/review/", "http://127.0.0.1:8765/"):
+            with self.subTest(url=url):
+                formats.write(self.path, "page", {**SAMPLES["page"], "url": url})
+        elsewhere = ("http://example.com/", "http://127.0.0.1.example.com/", "https://127.0.0.1:8765/", "file:///work/page.html")
+        broken = ("127.0.0.1:8765", "http://[::1/", " http://127.0.0.1:8765/", "http://127.0.0.1:8765/a b", "http://127.0.0.1:99999/")
+        broken += ("http://127.0.0.1:abc/", "http://someone:secret@localhost/")
+        for url in elsewhere + broken:
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(FormatError, '"url"'):
+                    formats.write(self.path, "page", {**SAMPLES["page"], "url": url})
+
+    def test_a_time_is_utc_to_the_second_and_nothing_else(self) -> None:
+        for value in ("2026-01-31T09:30:00", "2026-01-31T09:30:00+01:00", "2026-1-31T09:30:00Z", "2026-01-31T09:30:00.5Z", "soon"):
+            with self.subTest(value=value):
+                self.put(self.stored("page", expires=value))
+                self.refused("page", '"expires"', "2026-01-31T09:30:00Z")
+
+    def test_the_time_helper_writes_what_the_files_accept(self) -> None:
+        formats.write(self.path, "page", {**SAMPLES["page"], "updated": formats.timestamp()})
+        one_hour_east = datetime(2026, 1, 31, 10, 30, tzinfo=timezone(timedelta(hours=1)))
+        self.assertEqual(formats.timestamp(one_hour_east), "2026-01-31T09:30:00Z")
+        with self.assertRaises(ValueError):
+            formats.timestamp(datetime(2026, 1, 31, 10, 30))
+
+    def test_fields_this_version_does_not_know_are_kept(self) -> None:
+        formats.write(self.path, "registry", {"approved": [], "added_by_a_later_release": {"x": 1}})
+        self.assertEqual(formats.read(self.path, "registry")["added_by_a_later_release"], {"x": 1})
+
+    def test_several_problems_are_reported_together(self) -> None:
+        document = self.stored("votes", kind="maybe", items={})
+        del document["round"]
+        self.put(document)
+        self.refused("votes", '"round" is missing', '"kind"', '"items"')
+
+
+class Writing(Case):
+    def test_invalid_data_leaves_the_old_file_as_it_was(self) -> None:
+        formats.write(self.path, "rules", SAMPLES["rules"])
+        before = self.path.read_bytes()
+        with self.assertRaises(FormatError):
+            formats.write(self.path, "rules", {"rules": "none"})
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_nothing_else_is_left_in_the_folder(self) -> None:
+        formats.write(self.path, "rules", SAMPLES["rules"])
+        formats.write(self.path, "rules", {"rules": []})
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["data.json"])
+        self.assertEqual(formats.read(self.path, "rules")["rules"], [])
+
+    def test_missing_folders_are_created(self) -> None:
+        path = self.folder / "keepcool" / "votes" / "potions-02.json"
+        formats.write(path, "votes", SAMPLES["votes"])
+        self.assertEqual(formats.read(path, "votes")["round"], "potions-02")
+
+    def test_letters_outside_ascii_are_written_as_they_are(self) -> None:
+        formats.write(self.path, "page", {**SAMPLES["page"], "title": "Pozioni, già viste"})
+        self.assertIn("Pozioni, già viste", self.path.read_bytes().decode("utf-8"))
+        self.assertEqual(formats.read(self.path, "page")["title"], "Pozioni, già viste")
+
+    def test_data_that_is_not_an_object_is_refused(self) -> None:
+        with self.assertRaisesRegex(FormatError, "an array"):
+            formats.write(self.path, "rules", [{"id": "r-001"}])  # type: ignore[arg-type]
+        self.assertFalse(self.path.exists())
+
+    def test_a_file_that_stays_locked_keeps_its_content_and_leaves_no_scraps(self) -> None:
+        formats.write(self.path, "rules", SAMPLES["rules"])
+        before = self.path.read_bytes()
+        with mock.patch.object(formats.os, "replace", side_effect=PermissionError("locked")) as replace:
+            with mock.patch.object(formats, "_REPLACE_WAIT_S", 0):
+                with self.assertRaises(PermissionError):
+                    formats.write(self.path, "rules", {"rules": []})
+        self.assertGreater(replace.call_count, 1, "a locked file is tried more than once")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["data.json"])
+
+    def test_text_that_cannot_be_encoded_is_refused_before_touching_the_folder(self) -> None:
+        with self.assertRaisesRegex(FormatError, "cannot be written"):
+            formats.write(self.path, "page", {**SAMPLES["page"], "title": "Potions " + chr(0xD83D)})
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_a_key_that_is_not_text_is_refused_with_its_place(self) -> None:
+        for data, place in (({"pages": {1: "a", "1": "b"}}, '"pages"'), ({"models": [{"sdxl": {None: 1}}]}, '"models"[0]["sdxl"]')):
+            with self.subTest(place=place):
+                with self.assertRaises(FormatError) as caught:
+                    formats.write(self.path, "config", data)
+                self.assertIn(place, str(caught.exception))
+                self.assertIn("not a string", str(caught.exception))
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "permission bits and links as POSIX has them")
+    def test_a_replaced_file_keeps_its_permissions_and_a_new_one_is_not_private(self) -> None:
+        formats.write(self.path, "rules", SAMPLES["rules"])
+        fresh = stat.S_IMODE(self.path.stat().st_mode)
+        plain = self.folder / "plain.txt"
+        plain.write_text("x", encoding="utf-8")
+        self.assertEqual(fresh, stat.S_IMODE(plain.stat().st_mode), "a new data file gets the permissions of any new file")
+        os.chmod(self.path, 0o640)
+        formats.write(self.path, "rules", {"rules": []})
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o640)
+
+    @unittest.skipUnless(os.name == "posix", "permission bits and links as POSIX has them")
+    def test_a_link_goes_on_pointing_at_the_file_that_is_replaced(self) -> None:
+        real = self.folder / "elsewhere" / "rules.json"
+        formats.write(real, "rules", SAMPLES["rules"])
+        os.symlink(real, self.path)
+        formats.write(self.path, "rules", {"rules": []})
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(formats.read(real, "rules")["rules"], [])
+
+    def test_the_caller_s_data_is_not_changed(self) -> None:
+        data = {"rules": []}
+        formats.write(self.path, "rules", data)
+        self.assertEqual(data, {"rules": []})
+
+    def test_a_file_held_open_for_a_moment_by_a_reader_is_still_replaced(self) -> None:
+        formats.write(self.path, "rules", SAMPLES["rules"])
+        opened = threading.Event()
+
+        def reader() -> None:
+            with open(self.path, encoding="utf-8"):
+                opened.set()
+                time.sleep(0.3)
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        self.assertTrue(opened.wait(5))
+        try:
+            formats.write(self.path, "rules", {"rules": []})
+        finally:
+            thread.join()
+        self.assertEqual(formats.read(self.path, "rules")["rules"], [])
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["data.json"])
+
+
+class OlderVersions(Case):
+    def kind(self, **more: object) -> Kind:
+        return Kind("notes", 3, required={"notes": "array"}, **more)
+
+    def test_an_older_version_is_brought_up_step_by_step(self) -> None:
+        def from_1(document: dict) -> dict:
+            note = document.pop("note")
+            return {**document, "notes": [note]}
+
+        def from_2(document: dict) -> dict:
+            return {**document, "notes": [{"text": n} for n in document["notes"]]}
+
+        self.put({"format": "keepcool/notes", "version": 1, "note": "first"})
+        before = self.path.read_bytes()
+        read = formats.read(self.path, self.kind(upgrades={1: from_1, 2: from_2}))
+        self.assertEqual(read, {"format": "keepcool/notes", "version": 3, "notes": [{"text": "first"}]})
+        self.assertEqual(self.path.read_bytes(), before, "reading never rewrites the file")
+
+    def test_an_older_version_with_no_way_up_is_refused(self) -> None:
+        self.put({"format": "keepcool/notes", "version": 1, "note": "first"})
+        self.refused(self.kind(upgrades={2: lambda d: d}), "version 1", "no longer")
+
+    def test_an_upgrade_that_trips_on_the_file_is_a_format_error(self) -> None:
+        def from_1(document: dict) -> dict:
+            return {**document, "notes": [document["note"]]}
+
+        self.put({"format": "keepcool/notes", "version": 1})
+        self.refused(Kind("notes", 2, upgrades={1: from_1}), "version 1", "version 2", "KeyError")
+
+    def test_an_upgrade_that_gives_nothing_back_is_a_format_error(self) -> None:
+        self.put({"format": "keepcool/notes", "version": 1})
+        self.refused(Kind("notes", 2, upgrades={1: lambda d: None}), "version 1", "version 2")
+
+    def test_what_an_upgrade_produces_is_checked_like_any_file(self) -> None:
+        self.put({"format": "keepcool/notes", "version": 2, "notes": "first"})
+        self.refused(self.kind(upgrades={2: lambda d: d}), '"notes"', "an array")
+
+
+if __name__ == "__main__":
+    unittest.main()
