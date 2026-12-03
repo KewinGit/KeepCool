@@ -11,7 +11,7 @@ The commands are run from the project folder, as `python "${CLAUDE_PLUGIN_ROOT}/
 
 ## Opening a page
 
-1. Make or pick the round. If the person named one, or one was just made, use it. Otherwise make it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" round --kind choose --folder <folder with the files>` (or `--source <name>` for a source declared in keepcool.json). Use `--kind verdict` to ask yes or no about one thing, `choose` to choose among several. The command says the name of the round.
+1. Make or pick the round. If the person named one, or one was just made, use it. Otherwise make it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" round --kind choose --folder <folder with the files>` (or `--source <name>` for a source declared in keepcool.json). Use `--kind choose` to choose among several tries, `verdict` to ask yes or no about finished things (most animations), and `explore` to find a direction, where nothing is approved (and for sounds). The command says the name of the round.
 2. See what holds for it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" check --round <round> --rules`. An empty list means the project has no active rule for this round: go to step 7. Otherwise steps 3 to 6 are done before the person sees anything.
 3. Approve the commands of the checks. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" trust list` says the state of each command. For a command used by a rule that acts as a check and that is "new", run `python "${CLAUDE_PLUGIN_ROOT}/kc.py" trust ask` in the background (it stays up until the person answers), give the person the address on its first line, and wait until they say they have answered; then run `trust list` again. Only a person approves a command: never run one that is not approved, and never work around a "no". What stays unapproved is simply not checked, and you say so.
 4. Run the checks: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" check --round <round>`. It prints what each check found. Exit code 1 means a check did not come out ("not approved", "failed" or "missing"): note which, and go on.
@@ -40,7 +40,16 @@ Each item in "corrections" is something the person marked as almost right: a cop
 2. Correct what makes the picture, by the rules of the project. If the project draws it with code, change that code the way the project's own instructions say it is changed. Do nothing with git: no commit, no branch, no stash.
 3. Make a new round of only these: the same `round` command, with `--corrects <the round that was voted>`. Then open its page as above (steps 2 to 8), and give the address.
 
-Sorting what was approved into the product and the rules that come from repeated rejections are the work of other skills: do not do them here, and say that it is the next step if the person asks.
+## What was approved
+
+Do this for every collected round that has something approved.
+
+1. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" approve store --round <round>` keeps the approved files, with where they come from. It needs no other yes. Say where they are.
+2. If `keepcool/keepcool.json` has a "hook" (the command that carries pictures into the product), ask once whether to carry them there now. After a yes: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" approve carry --round <round>`. If it says that the command is not approved, do step 3 of "Opening a page" for it. Say what was carried and what was not.
+
+## What was learned
+
+After every collected round, use the kc-learn skill: it sorts the note and looks at the rejects. Do it whatever was chosen.
 
 ## Never
 
