@@ -69,7 +69,7 @@ Tell the person how much the rounds take. If some have `cleanable` true, list th
 python "${CLAUDE_PLUGIN_ROOT}/kc.py" setup clean --project . --round NAME --round OTHER-NAME
 ```
 
-If `leftovers` is more than 0, say that some files could not be deleted yet and the next cleaning will retry.
+If `weight` says that an interrupted cleaning left rounds aside, run `setup clean --project .` with no `--round`: it only puts them back. If `leftovers` is more than 0, say that some files could not be deleted yet and the next cleaning will retry.
 
 ## 5. Image generation (only if the person wants it)
 

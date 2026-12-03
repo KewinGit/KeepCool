@@ -396,6 +396,18 @@ def _clean_alone(root: Path, folder: Path, asked: "list[str]", days: float, home
     return {"cleaned": [{key: found[name][key] for key in ("name", "bytes", "files")} for name in asked], "leftovers": leftovers, "bytes": sum(found[name]["bytes"] for name in asked)}
 
 
+def set_aside(project: "str | Path") -> "list[str]":
+    """The names of the rounds that an interrupted clean() left aside: weight() does not list them, and the next clean() puts them back."""
+    root = _project(project)
+    try:
+        folder = inside.place(root, root / "keepcool" / "rounds")
+    except inside.Outside:
+        return []
+    if not folder.is_dir():
+        return []
+    return sorted(one.name for entry in _scan(folder) if entry.name.startswith(".aside-") and _is_round_folder(entry) for one in _scan(Path(entry.path)) if _is_round_folder(one))
+
+
 def _put_aside(folder: Path, names: "list[str]") -> Path:
     """Moves the rounds into a hidden folder, all or none, and gives that folder the name of what is to be deleted."""
     mark = secrets.token_hex(4)
@@ -543,7 +555,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         if action in ("weight", "clean"):
             one.add_argument("--days", type=float, default=DAYS, help=f"a round is cleanable when it was voted more than this many days ago (default {DAYS})")
         if action == "clean":
-            one.add_argument("--round", action="append", required=True, dest="rounds", help="a round to delete; may be repeated")
+            one.add_argument("--round", action="append", default=[], dest="rounds", help="a round to delete; may be repeated. With none, what an interrupted cleaning left aside is put back, and nothing else is done")
         if action == "accept":
             one.add_argument("--rule", action="append", required=True, dest="keys", help="the key of a starter rule; may be repeated")
     options = parser.parse_args(arguments)
@@ -553,6 +565,9 @@ def main(arguments: "list[str] | None" = None) -> int:
             result: Any = create(options.project, language=options.language, home=home)
         elif options.action == "weight":
             result = weight(options.project, days=options.days, home=home)
+            left = set_aside(options.project)
+            if left:
+                print(f"keepcool: an interrupted cleaning left aside {len(left)} round{'s' if len(left) > 1 else ''} ({', '.join(left)}): run setup clean with no --round to put {'them' if len(left) > 1 else 'it'} back", file=sys.stderr)
         elif options.action == "clean":
             result = clean(options.project, options.rounds, days=options.days, home=home)
         elif options.action == "starter":

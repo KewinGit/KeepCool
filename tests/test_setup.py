@@ -958,6 +958,22 @@ class Main(Case):
         self.assertEqual((code, [entry["name"] for entry in json.loads(out)["cleaned"]]), (0, ["potions-01"]))
         self.assertFalse((self.rounds / "potions-01").exists())
 
+    def test_what_an_interrupted_clean_left_aside_is_told_and_a_clean_of_nothing_puts_it_back(self) -> None:
+        self.set_up()
+        self.make_round("potions-01")
+        self.make_round("potions-02")
+        (self.rounds / ".aside-abc").mkdir()
+        (self.rounds / "potions-01").rename(self.rounds / ".aside-abc" / "potions-01")
+        self.assertEqual(setup.set_aside(self.project), ["potions-01"])
+        code, out, err = self.run_main("weight", "--project", str(self.project), "--home", str(self.home))
+        self.assertEqual((code, [entry["name"] for entry in json.loads(out)]), (0, ["potions-02"]))
+        self.assertIn("potions-01", err)
+        code, out, _ = self.run_main("clean", "--project", str(self.project), "--home", str(self.home))
+        self.assertEqual((code, json.loads(out)["cleaned"]), (0, []))
+        self.assertTrue((self.rounds / "potions-01" / "round.json").is_file())
+        code, out, err = self.run_main("weight", "--project", str(self.project), "--home", str(self.home))
+        self.assertEqual(([entry["name"] for entry in json.loads(out)], err), (["potions-01", "potions-02"], ""))
+
     def test_clean_that_is_refused_says_why_on_stderr(self) -> None:
         self.set_up()
         self.make_round("potions-01")
@@ -966,9 +982,10 @@ class Main(Case):
         self.assertIn("potions-01", err)
         self.assertTrue((self.rounds / "potions-01").exists())
 
-    def test_clean_needs_a_round(self) -> None:
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            setup.main(["clean", "--project", str(self.project)])
+    def test_clean_of_no_round_deletes_nothing(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = setup.main(["clean", "--project", str(self.project), "--home", str(self.home)])
+        self.assertEqual((code, json.loads(out.getvalue())["cleaned"]), (0, []))
 
     def test_starter_and_accept(self) -> None:
         self.set_up()
