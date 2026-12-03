@@ -78,6 +78,7 @@ SAMPLES = {
         "family": "potions",
         "number": 2,
         "label": "after the new palette",
+        "corrects": "potions-01",
         "created": "2026-01-31T09:00:00Z",
         "source": {"from": "folder", "path": "art/potions"},
         "uncommitted": [],

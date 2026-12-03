@@ -11,7 +11,9 @@ the round itself is not in git and may be cleaned away. An item is:
 with only the fields that say something. The "hypotheses" on the rejects are written later, by Claude,
 and stay apart from what the person said.
 
-Of each reject a small picture is kept next to the votes, unless keepcool.json says "thumbnails": false.
+Of each reject a small picture is kept next to the votes, unless keepcool.json says "thumbnails": false. Of
+what is almost right, a copy with the marks drawn on it goes into the round, in marked/<id>.png, for who has
+to correct it: "marked" in the vote says where.
 
 Standard library only.
 """
@@ -21,7 +23,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from . import formats, rounds
+from . import formats, pictures, rounds
 
 CHOICES = ("like", "reject", "almost")
 LONGEST_TEXT = 4000
@@ -55,12 +57,33 @@ def write(project: "str | Path", folder: "str | Path", answers_file: "str | Path
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(small)
                 entry["thumbnail"] = path.relative_to(target.parent).as_posix()
+        if entry.get("choice") == "almost":
+            marked = _marked(folder, item, entry.get("almost", {}))
+            if marked:
+                entry["marked"] = marked
         if item.get("origin"):
             entry["origin"] = item["origin"]
         votes["items"].append(entry)
     votes["hypotheses"] = []
     formats.create(target, "votes", votes)
     return target
+
+
+def _marked(folder: Path, item: dict, almost: dict) -> "str | None":
+    """Draws the marks on a copy of the picture, large enough to see them. None for what cannot be drawn here."""
+    frames = item.get("frames", [])
+    name = frames[almost.get("frame", 0)]["file"] if frames else item.get("file")
+    if not name or not almost.get("marks"):
+        return None
+    try:
+        picture = pictures.read((folder / name).read_bytes())
+    except (OSError, pictures.PictureError):
+        return None
+    times = max(1, 512 // max(picture.width, picture.height))
+    target = folder / "marked" / f"{item['id']}.png"
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(pictures.write_png(pictures.draw_marks(pictures.enlarge(picture, times), almost["marks"])))
+    return f"rounds/{folder.name}/marked/{target.name}"
 
 
 def _wants_thumbnails(project: Path) -> bool:

@@ -381,7 +381,7 @@ KINDS: dict[str, Kind] = {
             "round",
             1,
             required={"round": "string", "kind": "string", "family": "string", "number": "integer", "created": "timestamp", "items": "array"},
-            optional={"label": "string", "source": "object", "uncommitted": "array", "uncommitted_unknown": "boolean"},
+            optional={"label": "string", "corrects": "string", "source": "object", "uncommitted": "array", "uncommitted_unknown": "boolean"},
             choices={"kind": ROUND_KINDS},
             object_lists=("items",),
         ),

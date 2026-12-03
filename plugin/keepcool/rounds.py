@@ -106,6 +106,7 @@ _GIT_REPOSITORY_VARIABLES = (
 
 _TRY = re.compile(r"(?:[-_ .](?:v|s|seed)?\d+|\(\d+\)|\d+)$", re.IGNORECASE)
 _RESERVED = re.compile(r"con|prn|aux|nul|(?:com|lpt)\d")  # Windows keeps these names for its devices
+_PLACEHOLDER = re.compile(r"\{([a-z]+)\}")  # all replaced in one go: what one becomes is never searched for another
 _FRAME = re.compile(r"^(?:frame|f)?[-_ ]?(\d+)$", re.IGNORECASE)
 
 
@@ -361,13 +362,13 @@ def _program_at(path: Path, extensions: "list[str]", needs_to_run: bool) -> "str
     return None
 
 
-def run_command(command: dict, project: "str | Path", out: Path, allowed: "Callable[[dict], bool]") -> None:
+def run_command(command: dict, project: "str | Path", out: Path, allowed: "Callable[[dict], bool]", **more: str) -> None:
     """Runs a command of the project, which writes its files into out. allowed says whether it may run.
 
     A command is {"run": ["python", "tools/draw.py", "{out}"], "cwd": "tools"}: the program and its
     arguments one by one, with no shell in between, and the folder to run in if it is not the root of
-    the project. "{out}" becomes the folder to write into, which is also in KEEPCOOL_OUT. The program is
-    found by find_program(). On Windows a .cmd or .bat file is run by the command shell whatever is
+    the project. "{out}" becomes the folder to write into, which is also in KEEPCOOL_OUT; what is given in
+    more becomes "{name}" and KEEPCOOL_NAME in the same way. The program is found by find_program(). On Windows a .cmd or .bat file is run by the command shell whatever is
     done, so it is given no argument that the shell would read as something of its own.
 
     The command has no input, and it is stopped, with everything it started, if it is still running after
@@ -381,7 +382,8 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
     where = _resolved(project / command.get("cwd", "."))
     if where is None or not where.is_relative_to(project) or not where.is_dir():
         raise RoundError(f'"cwd" must be a folder of the project, found {json.dumps(command.get("cwd"))}')
-    arguments = [part.replace("{out}", str(out)) for part in command["run"]]
+    given = {"out": str(out), **more}
+    arguments = [_PLACEHOLDER.sub(lambda match: given.get(match.group(1), match.group(0)), part) for part in command["run"]]
     program = find_program(arguments[0], where)
     if program is None:
         raise RoundError(f"the command could not start: there is no program {json.dumps(arguments[0])} (a name without a folder is looked for in the PATH only)")
@@ -398,7 +400,7 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
             process = subprocess.Popen(
                 [program, *arguments[1:]],
                 cwd=where,
-                env={**os.environ, "KEEPCOOL_OUT": str(out)},
+                env={**os.environ, **{f"KEEPCOOL_{name.upper()}": value for name, value in given.items()}},
                 stdin=subprocess.DEVNULL,
                 stdout=said,
                 stderr=subprocess.STDOUT,
@@ -463,27 +465,26 @@ def create(
     source: dict,
     family: "str | None" = None,
     label: "str | None" = None,
+    corrects: "str | None" = None,
     allowed: "Callable[[dict], bool]" = lambda command: False,
 ) -> Path:
     """Makes a round and returns its folder.
 
     source is {"folder": path, "family": ...} or {"command": {...}, "name": ..., "family": ...}. If
     the items are of several families, family says which one the round is about.
+
+    corrects is the name of a voted round: the new one has only the items that were almost right there,
+    found by their id, each with what it was before and what was asked.
     """
     if kind not in formats.ROUND_KINDS:
         raise RoundError(f'"{kind}" is not a kind of round. The kinds are: {", ".join(formats.ROUND_KINDS)}.')
     if not isinstance(source, dict) or not (isinstance(source.get("folder"), str) or isinstance(source.get("command"), dict)):
         raise RoundError('a source is an object with a "folder" or a "command", written as text and as an object')
-    for name, value in (("family", family), ("label", label), ("family of the source", source.get("family"))):
+    for name, value in (("family", family), ("label", label), ("corrected round", corrects), ("family of the source", source.get("family"))):
         if value is not None and not isinstance(value, str):
             raise RoundError(f"the {name} must be a text")
-    try:
-        project = Path(project).resolve()
-        is_folder = project.is_dir()
-    except (OSError, RuntimeError, ValueError):
-        is_folder = False
-    if not is_folder:
-        raise RoundError(f"{project}: there is no such folder.")
+    project = _project(project)
+    asked = _almost_right(project, corrects) if corrects else None
     rounds = project / "keepcool" / "rounds"
     rounds.mkdir(parents=True, exist_ok=True)
     _clear_old(rounds)
@@ -522,10 +523,61 @@ def create(
                 origin["uncommitted_unknown"] = True
             if changed:
                 origin["uncommitted"] = True
-        document["items"] = _copy(items, root, ready, origin)
+        document["items"] = _copy(items, root, ready, origin, asked)
+        if corrects:
+            document["corrects"] = corrects
         return _place(project, ready, document)
     finally:
         _remove_tree(work)
+
+
+def _project(project: "str | Path") -> Path:
+    """The folder of the project, which must be there: a name mistyped would otherwise become a folder."""
+    try:
+        path = Path(project).resolve()
+        if path.is_dir():
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise RoundError(f"{project}: there is no such folder.")
+
+
+def _almost_right(project: Path, name: str) -> "dict[str, dict]":
+    """The items that were almost right in a voted round, by id: each with its folder, its item and its vote."""
+    if slug(name) != name:
+        raise RoundError(f"{name!r} is not the name of a round")
+    folder = project / "keepcool" / "rounds" / name
+    votes = project / "keepcool" / "votes" / f"{name}.json"
+    if not votes.is_file() or not (folder / "round.json").is_file():
+        raise RoundError(f'the round "{name}" cannot be corrected: it has not been voted, or it has been cleaned away')
+    items = {item.get("id"): item for item in read(folder)["items"]}
+    found = {}
+    for vote in formats.read(votes, "votes")["items"]:
+        if vote.get("choice") == "almost" and vote.get("id") in items:
+            found[vote["id"]] = {"folder": folder, "round": name, "item": items[vote["id"]], "almost": vote.get("almost") or {}}
+    if not found:
+        raise RoundError(f'in the round "{name}" nothing was almost right')
+    return found
+
+
+def _before(asked: dict, ready: Path, identifier: str) -> dict:
+    """What a corrected item was, copied next to it, with the marks and the words of who asked for the correction."""
+    old, folder = asked["item"], asked["folder"]
+    before: dict = {"round": asked["round"], "almost": asked["almost"]}
+
+    def copied(name: Any, to: str) -> str:
+        path = _resolved(folder / name) if isinstance(name, str) and "\0" not in name else None
+        if path is None or not path.is_relative_to(folder.resolve()) or not path.is_file():
+            raise RoundError(f'{identifier}: its file in the round "{asked["round"]}" is not there any more')
+        _put(ready / to, path)
+        return to
+
+    frames = old.get("frames") or []
+    if frames:
+        before["frames"] = [{"file": copied(frame["file"], f"before/{identifier}/{position:03d}{Path(frame['file']).suffix}"), "ms": frame["ms"]} for position, frame in enumerate(frames)]
+    elif old.get("file"):
+        before["file"] = copied(old["file"], f"before/{identifier}{Path(old['file']).suffix}")
+    return before
 
 
 def _make_work(rounds: Path) -> Path:
@@ -585,8 +637,11 @@ def _of_one_family(items: "list[Item]", family: "str | None") -> "tuple[list[Ite
     return chosen, family
 
 
-def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict) -> "list[dict]":
-    """Copies the files of the items into the round and returns the items as round.json has them."""
+def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "dict[str, dict] | None" = None) -> "list[dict]":
+    """Copies the files of the items into the round and returns the items as round.json has them.
+
+    asked, if given, says which items were to be corrected: only those go in, with what they were before.
+    """
     taken: "set[str]" = set()
     written = []
     for item in items:
@@ -594,7 +649,11 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict) -> "list[d
         own = first.relative_to(root)
         name = item.id or (item.subject if item.type == "animation" else str(own.with_suffix("")))
         identifier = _free(slug(name) or "item", taken)
+        if asked is not None and identifier not in asked:
+            continue
         entry: dict = {"id": identifier, "type": item.type, "subject": item.subject, **item.extra}
+        if asked is not None:
+            entry["before"] = _before(asked[identifier], ready, identifier)
         try:
             frames = _frames(item)
         except pictures.PictureError as error:
@@ -612,6 +671,8 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict) -> "list[d
         given = item.extra.get("origin")
         entry["origin"] = {**(given if isinstance(given, dict) else {}), **origin, "file": own.as_posix()}
         written.append(entry)
+    if asked is not None and not written:
+        raise RoundError(f"none of the items to correct is here: {', '.join(sorted(asked))}")
     return written
 
 
@@ -823,6 +884,7 @@ def main(arguments: "list[str] | None" = None) -> int:
     origin = parser.add_mutually_exclusive_group(required=True)
     origin.add_argument("--source", help="a source declared in keepcool.json")
     origin.add_argument("--folder", help="a folder of files, which may be anywhere")
+    parser.add_argument("--corrects", help="the round this one corrects: only what was almost right there, next to what it was before")
     parser.add_argument("--family", help="the family of the round")
     parser.add_argument("--label", help="a few words about this round")
     options = parser.parse_args(arguments)
@@ -831,7 +893,9 @@ def main(arguments: "list[str] | None" = None) -> int:
             source = source_of(options.project, options.source)
         else:
             source = {"folder": str(Path(options.folder).resolve()), "family": options.family}
-        folder = create(options.project, kind=options.kind, source=source, family=options.family, label=options.label)
+        from . import trust  # here, because trust needs this module to be whole
+
+        folder = create(options.project, kind=options.kind, source=source, family=options.family, label=options.label, corrects=options.corrects, allowed=trust.allowed(options.project))
         document = read(folder)
     except (OSError, formats.FormatError, RoundError) as error:
         print(f"keepcool: no round was made: {error}", file=sys.stderr)

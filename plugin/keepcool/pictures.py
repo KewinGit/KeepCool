@@ -435,6 +435,42 @@ def crop(picture: Picture, left: int, top: int, width: int, height: int) -> Pict
     return Picture(width, height, b"".join(rows))
 
 
+def enlarge(picture: Picture, times: int) -> Picture:
+    """The picture with every pixel made into a square of that many."""
+    rows = []
+    for row in range(picture.height):
+        line = picture.pixels[row * picture.width * 4 : (row + 1) * picture.width * 4]
+        rows.append(b"".join(line[i : i + 4] * times for i in range(0, len(line), 4)) * times)
+    return Picture(picture.width * times, picture.height * times, b"".join(rows))
+
+
+def draw_marks(picture: Picture, marks: "list[dict]", colour: bytes = b"\xff\xb2\x1f\xff", thickness: int = 3) -> Picture:
+    """The picture with rectangles and lines over it. Their places go from 0 to 1 across the picture."""
+    pixels = bytearray(picture.pixels)
+
+    def dot(x: float, y: float) -> None:
+        for row in range(round(y) - thickness // 2, round(y) - thickness // 2 + thickness):
+            for column in range(round(x) - thickness // 2, round(x) - thickness // 2 + thickness):
+                if 0 <= row < picture.height and 0 <= column < picture.width:
+                    place = (row * picture.width + column) * 4
+                    pixels[place : place + 4] = colour
+
+    def line(x0: float, y0: float, x1: float, y1: float) -> None:
+        steps = max(1, round(max(abs(x1 - x0), abs(y1 - y0))))
+        for step in range(steps + 1):
+            dot(x0 + (x1 - x0) * step / steps, y0 + (y1 - y0) * step / steps)
+
+    for mark in marks:
+        x0, x1 = mark["x0"] * (picture.width - 1), mark["x1"] * (picture.width - 1)
+        y0, y1 = mark["y0"] * (picture.height - 1), mark["y1"] * (picture.height - 1)
+        if mark["type"] == "rectangle":
+            for side in ((x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)):
+                line(*side)
+        else:
+            line(x0, y0, x1, y1)
+    return Picture(picture.width, picture.height, bytes(pixels))
+
+
 def shrink(picture: Picture, side: int) -> Picture:
     """The picture made to fit a square of that side, never enlarged. Clear pixels do not tint their neighbours."""
     longest = max(picture.width, picture.height)

@@ -147,6 +147,7 @@ export function bySubject(items, words) {
       item.name = item.title || readable(subject);
       const seed = item.origin && item.origin.seed;
       item.variant = item.variant || (seed != null ? words.seed(seed) : list.length > 1 && !item.title ? words.try(position + 1) : '');
+      if (item.before) item.variant = [item.variant, words.corrected].filter(Boolean).join(' · ');
       item.full = item.variant ? `${item.name} · ${item.variant}` : item.name;
     });
   }

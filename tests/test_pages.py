@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from keepcool import formats, pages, rounds, scenes, votes
+from keepcool import formats, pages, rounds, scenes, trust, votes
 from keepcool.pageserver import PageServer
 
 from .pictures_for_tests import BLUE, GREEN, RED, png, wav
@@ -337,10 +337,10 @@ class InPlace(Case):
                 page = self.open(size)
                 page.locator('.tile[data-id="red-flower-1"] .exp').click()
                 page.locator(".tabs button", has_text="In its place").click()
+                page.locator(".ctrls", has_text="as large as it really is").wait_for()
                 width, height, shown = page.locator(".stage .screen").evaluate("e => [e.width, e.height, e.offsetWidth]")
                 self.assertLess(max(width - size["viewport"]["width"], height - size["viewport"]["height"]), 0)
                 self.assertEqual(width, shown, "as large as it really is: a part of the scene, not the whole made small")
-                self.assertIn("as large as it really is", page.locator(".ctrls").text_content())
                 middle = page.locator(".stage .screen").evaluate("e => { const d = e.getContext('2d').getImageData(0, 0, e.width, e.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] === 255) n++; return n; }")
                 self.assertEqual(middle, 32 * 32, "sixteen pixels drawn twice as large, all inside what is seen")
                 page.keyboard.press("ArrowRight")
@@ -365,6 +365,42 @@ class InPlace(Case):
         page.locator(".bar-actions .primary").click()
         self.assertEqual(page.locator(".strip canvas.px").count(), 1)
         self.no_sideways_scroll(page)
+
+
+class Corrected(Case):
+    """The whole turn of an "almost": asked in a page, corrected, judged again before and after."""
+
+    def test_from_the_mark_to_the_new_candidate(self) -> None:
+        page = self.open()
+        page.locator('.tile[data-id="red-flower-1"] .pen').click()
+        self.draw(page)
+        page.locator(".drawbar input").fill("stem too long")
+        page.locator(".drawbar .primary").click()
+        self.send(page, "Send as it is")
+        votes.write(self.project, self.folder)
+        (self.project / "art" / "red-flower-1.png").write_bytes(png(GREEN, 16, 16))
+        folder = rounds.create(self.project, kind="verdict", source={"folder": "art"}, family="plants", corrects="plants-01")
+        pages.build(self.project, folder, title="Corrected plants")
+        self.server = PageServer(page_dir=folder, title="Corrected plants", kind="verdict", project=self.project, answers=folder / "answers.json", home=self.root / "home")
+        self.server.start()
+        thread = threading.Thread(target=self.server.serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(self.server.stop)
+        self.answers = folder / "answers.json"
+        page = self.open(PHONE)
+        self.assertEqual(page.locator(".card").count(), 1)
+        self.assertIn("corrected", page.locator(".card .meta").text_content())
+        page.locator("[data-a=inspect]").click()
+        page.locator(".tabs button", has_text="Before and after").click()
+        page.locator(".duo canvas.px").nth(1).wait_for()
+        colours = page.locator(".duo .screen").evaluate_all("list => list.map(e => [...e.getContext('2d').getImageData(8, 8, 1, 1).data].join())")
+        self.assertEqual(colours, ["255,0,0,255", "0,255,0,255"])
+        self.assertIn("Asked: stem too long", page.locator(".ctrls").text_content())
+        self.no_sideways_scroll(page)
+        page.locator(".verd [data-v=approve]").click()
+        page.keyboard.press("Escape")
+        self.assertEqual(self.said(self.send(page, "Send")), {"red-flower-1": {"choice": "like", "approved": True}})
 
 
 class Italian(Case):
@@ -473,6 +509,45 @@ class Verdict(Case):
         self.assertEqual([button.get_attribute("aria-pressed") for button in buttons.all()[3:]], ["false", "false", "true"])
 
 
+class Trust(Case):
+    """The page where the commands of a project are approved."""
+
+    def open_trust(self, commands: dict) -> Any:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": commands})
+        self.server = trust.TrustServer(project=self.project, home=self.root / "home")
+        self.server.start()
+        thread = threading.Thread(target=self.server.serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(self.server.stop)
+        return self.open(PHONE)
+
+    def test_each_command_is_read_whole_and_approved_or_rejected(self) -> None:
+        commands = {"draw": {"run": ["python", "tools/draw.py", "two words", "{out}"], "cwd": "tools"}, "check": {"run": ["node", "check.js"]}, "later": {"run": ["node", "later.js"]}}
+        page = self.open_trust(commands)
+        self.no_sideways_scroll(page)
+        card = page.locator(".card", has_text="two words")
+        self.assertEqual(card.locator(".argv code").all_text_contents(), ['"python"', '"tools/draw.py"', '"two words"', '"{out}"'])
+        self.assertIn('"tools"', card.locator(".meta").first.text_content())
+        self.assertTrue(page.locator(".bar-actions .btn").is_disabled())
+        card.locator("[data-a=approve]").click()
+        page.locator(".card", has_text="check.js").locator("[data-a=reject]").click()
+        self.assertEqual(page.locator(".bar-count").text_content(), "1 approved · 1 rejected · 1 to decide")
+        self.assertFalse(trust.is_approved(self.project, commands["draw"], self.root / "home"), "nothing is approved before the sending")
+        page.locator(".bar-actions .btn").click()
+        page.locator(".sheet .primary").click()
+        page.locator(".sentbanner").wait_for()
+        self.assertEqual([trust.is_approved(self.project, commands[name], self.root / "home") for name in ("draw", "check", "later")], [True, False, False])
+        self.assertEqual(page.locator(".card[data-v=approve]").count(), 1)
+        self.no_sideways_scroll(page)
+
+    def test_what_would_deceive_the_eye_is_spelt_out(self) -> None:
+        hidden, reversing, cyrillic_a = chr(0x200B), chr(0x202E), chr(0x430)
+        page = self.open_trust({"draw": {"run": ["python", f"d{cyrillic_a}ta{hidden}.py", f"{reversing}gnp.exe", "più\nriga"]}})
+        shown = page.locator(".argv code").all_text_contents()
+        self.assertEqual(shown, ['"python"', '"d\\u{430}ta\\u{200b}.py"', '"\\u{202e}gnp.exe"', '"più\\nriga"'])
+
+
 class Build(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -486,7 +561,7 @@ class Build(unittest.TestCase):
         self.assertEqual(pages.build(self.project, folder, title="Plants", lead="Two lines", language="it"), folder)
         view = formats.read(folder / "data.json", "view")
         self.assertEqual((view["title"], view["lead"], view["language"], view["project"], view["round"]["round"]), ("Plants", "Two lines", "it", "garden", "plants-01"))
-        for asset in pages.ASSETS.iterdir():
+        for asset in filter(Path.is_file, pages.ASSETS.iterdir()):
             self.assertEqual((folder / asset.name).read_bytes(), asset.read_bytes())
         self.assertNotIn(str(self.project), (folder / "data.json").read_text(encoding="utf-8"))
 

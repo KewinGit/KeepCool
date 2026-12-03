@@ -117,14 +117,27 @@ export function openBig({ items, index, frame = 0, draw = false, page }) {
     };
   }
 
+  /** What a corrected item was, with what was asked of it, and what it is now. Both move, if they do. */
   function compareView() {
-    const old = new Screen({ ...item(), file: item().before, frames: null });
-    const fresh = new Screen(item().frames ? { ...item(), file: null } : item());
+    const { before } = item();
+    const asked = before.almost || {};
+    const old = new Screen({ ...item(), file: before.file, frames: before.frames || null });
+    const fresh = new Screen(item());
+    const players = [[old, before.frames], [fresh, item().frames]].filter(([, frames]) => (frames || []).length > 1)
+      .map(([screen, frames]) => new Player(frames.map(({ ms }) => ms), (i) => screen.show(i)));
+    const over = h('canvas', { class: 'ink' });
+    const said = [asked.text, ...(asked.reasons || []).map((code) => (page.chips.find((chip) => chip.code === code) || { name: code }).name)].filter(Boolean).join(' · ');
     return {
-      element: h('div', { class: 'duo' }, h('figure', {}, old.element, h('figcaption', {}, words.before)), h('figure', {}, fresh.element, h('figcaption', {}, words.after))),
-      controls: [], ready: Promise.all([old.ready, fresh.ready]),
-      fit(x, y) { for (const screen of [old, fresh]) screen.fit(x > y ? x / 2 - 12 : x, x > y ? y - 30 : y / 2 - 30); },
-      pause() {}, end() {}, frame: () => null,
+      element: h('div', { class: 'duo' },
+        h('figure', {}, h('div', { class: 'media' }, old.element, over), h('figcaption', {}, words.before)),
+        h('figure', {}, fresh.element, h('figcaption', {}, words.after))),
+      controls: said ? [h('p', { class: 'mut small' }, `${words.asked}: ${said}`)] : [],
+      ready: Promise.all([old.ready, fresh.ready]).then(() => { for (const player of players) player.play(); }),
+      fit(x, y) {
+        for (const screen of [old, fresh]) screen.fit(x > y ? x / 2 - 12 : x, x > y ? y - 30 : y / 2 - 40);
+        drawMarks(over, old.element, asked.marks || []);
+      },
+      pause() {}, end() { for (const player of players) player.pause(); }, frame: () => null,
     };
   }
 
@@ -246,18 +259,23 @@ export function openBig({ items, index, frame = 0, draw = false, page }) {
 
   /** The marks over the picture: the ones being drawn, or the ones already made on the frame that is shown. */
   function paint() {
-    const ratio = window.devicePixelRatio || 1;
-    const box = media.getBoundingClientRect();
-    ink.width = Math.max(1, Math.round(box.width * ratio));
-    ink.height = Math.max(1, Math.round(box.height * ratio));
     const known = drawing ? marks : tab === 'big' ? page.marks(item().id) : null;
     const shown = view.frame();
-    if (!known || (known.frame != null && shown != null && known.frame !== shown)) return;
-    const context = ink.getContext('2d');
+    const there = known && (known.frame == null || shown == null || known.frame === shown);
+    drawMarks(ink, media, there ? [...known.marks, ...(drag ? [drag] : [])] : []);
+  }
+
+  /** Draws marks on a canvas as large as the element it lies on. */
+  function drawMarks(canvas, under, list) {
+    const ratio = window.devicePixelRatio || 1;
+    const box = under.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.round(box.width * ratio));
+    canvas.height = Math.max(1, Math.round(box.height * ratio));
+    const context = canvas.getContext('2d');
     context.lineCap = context.lineJoin = 'round';
-    for (const mark of drag ? [...known.marks, drag] : known.marks) {
+    for (const mark of list) {
       for (const [colour, width] of [['rgba(0,0,0,.75)', 5], ['#ffb21f', 2.5]]) {
-        path(context, mark, ink.width, ink.height);
+        path(context, mark, canvas.width, canvas.height);
         context.strokeStyle = colour;
         context.lineWidth = width * ratio;
         context.stroke();

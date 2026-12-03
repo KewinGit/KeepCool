@@ -7,7 +7,7 @@ from pathlib import Path
 from keepcool import formats, pictures, rounds, votes
 from keepcool.votes import VotesError
 
-from .pictures_for_tests import GREEN, RED, gif, png, solid, wav
+from .pictures_for_tests import BLUE, GREEN, RED, gif, png, solid, wav
 
 
 class Case(unittest.TestCase):
@@ -87,6 +87,59 @@ class Thumbnails(Case):
         items = self.by_id(self.write({"id": "a-2", "choice": "reject"}))
         self.assertNotIn("thumbnail", items["a-2"])
         self.assertFalse((self.target.parent / "potions-01").exists())
+
+
+class Corrections(Case):
+    """From "almost right" to a new round with only what was corrected, before and after."""
+
+    MARKS = [{"type": "rectangle", "x0": 0, "y0": 0, "x1": 1, "y1": 1}]
+
+    def test_what_is_almost_right_leaves_a_copy_with_its_marks(self) -> None:
+        items = self.by_id(self.write({"id": "a-1", "choice": "almost", "almost": {"marks": self.MARKS, "text": "thicker"}}, {"id": "a-2", "choice": "almost", "almost": {"marks": []}}, {"id": "cry", "choice": "almost", "almost": {"marks": self.MARKS}}))
+        marked = pictures.read_png((self.project / "keepcool" / items["a-1"]["marked"]).read_bytes())
+        self.assertEqual((marked.width, marked.height), (512, 512))
+        self.assertEqual(marked.pixels[:4], b"\xff\xb2\x1f\xff", "the mark")
+        self.assertEqual(marked.pixels[(256 * 512 + 256) * 4 :][:4], RED, "the picture under it")
+        self.assertNotIn("marked", items["a-2"])
+        self.assertNotIn("marked", items["cry"])
+
+    def correct(self, **options: object) -> Path:
+        return rounds.create(self.project, kind="verdict", source={"folder": "art"}, family="potions", corrects="potions-01", **options)  # type: ignore[arg-type]
+
+    def test_the_corrected_round_has_only_what_was_almost_right_with_what_it_was(self) -> None:
+        self.write({"id": "a-1", "choice": "almost", "almost": {"marks": self.MARKS, "text": "thicker"}}, {"id": "swing", "choice": "almost", "almost": {"marks": self.MARKS, "frame": 1}}, {"id": "a-2", "choice": "like"})
+        (self.project / "art" / "a-1.png").write_bytes(png(BLUE))
+        folder = self.correct()
+        document = rounds.read(folder)
+        self.assertEqual((document["round"], document["corrects"], [item["id"] for item in document["items"]]), ("potions-02", "potions-01", ["a-1", "swing"]))
+        first, swing = document["items"]
+        self.assertEqual((folder / first["file"]).read_bytes(), png(BLUE))
+        self.assertEqual((folder / first["before"]["file"]).read_bytes(), png(RED))
+        self.assertEqual((first["before"]["round"], first["before"]["almost"]["text"]), ("potions-01", "thicker"))
+        self.assertEqual([pictures.read_png((folder / frame["file"]).read_bytes()) for frame in swing["before"]["frames"]], [solid(RED, 2, 2), solid(GREEN, 2, 2)])
+        self.assertEqual((swing["before"]["frames"][1]["ms"], swing["before"]["almost"]["frame"]), (80, 1))
+
+    def test_a_round_that_cannot_be_corrected_is_refused(self) -> None:
+        with self.assertRaisesRegex(rounds.RoundError, "has not been voted"):
+            self.correct()
+        self.write({"id": "a-1", "choice": "like"})
+        with self.assertRaisesRegex(rounds.RoundError, "nothing was almost right"):
+            self.correct()
+        with self.assertRaisesRegex(rounds.RoundError, "not the name of a round"):
+            rounds.create(self.project, kind="verdict", source={"folder": "art"}, family="potions", corrects="../potions-01")
+
+    def test_if_nothing_to_correct_is_there_it_is_told(self) -> None:
+        self.write({"id": "a-1", "choice": "almost", "almost": {"marks": self.MARKS}})
+        (self.project / "art" / "a-1.png").unlink()
+        with self.assertRaisesRegex(rounds.RoundError, "none of the items to correct is here: a-1"):
+            self.correct()
+        self.assertEqual([path.name for path in (self.project / "keepcool" / "rounds").iterdir()], ["potions-01"])
+
+    def test_a_file_cleaned_away_is_told(self) -> None:
+        self.write({"id": "a-1", "choice": "almost", "almost": {"marks": self.MARKS}})
+        (self.folder / "images" / "a-1.png").unlink()
+        with self.assertRaisesRegex(rounds.RoundError, "not there any more"):
+            self.correct()
 
 
 class Refused(Case):
