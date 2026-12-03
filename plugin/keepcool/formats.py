@@ -780,6 +780,19 @@ def _machine_problem(document: dict) -> "str | None":
             problems += _command_problems('"comfyui" field "start_command"', comfyui["start_command"])
     if isinstance(document.get("load"), dict):
         problems += _limit_problems(document["load"])
+    pixel = document.get("pixel")
+    if isinstance(pixel, dict) and pixel.get("python") is not None and (not _has_text(pixel["python"]) or "\0" in pixel["python"]):
+        problems.append(f'"pixel" field "python" must be the path of a Python, found {_show(pixel["python"])}')
+    return "; ".join(problems) or None
+
+
+def _pixelmade_problem(document: dict) -> "str | None":
+    """The files made: each a relative path inside the folder, and the SHA-256 of what was written."""
+    problems = [
+        f"{_show(name)} is not a path inside the folder, or its hash is not a SHA-256 in hex"
+        for name, digest in document["files"].items()
+        if not (isinstance(name, str) and is_project_path(name) and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
+    ]
     return "; ".join(problems) or None
 
 
@@ -952,6 +965,8 @@ def style_problem(document: dict) -> "str | None":
     problems = parameters_problems(document["parameters"], 'field "parameters"') if "parameters" in document else []
     if "palette" in document and not all(_has_text(colour) for colour in document["palette"]):
         problems.append(f'field "palette" must be a list of colours written as texts, found {_show(document["palette"])}')
+    if "pixel" in document:
+        problems += pixel_problems(document["pixel"])
     return "; ".join(problems) or None
 
 
@@ -966,6 +981,8 @@ def _subject_problems(position: int, subject: dict, nodes: dict) -> list[str]:
         problems += seeds_problems(subject["seeds"], f'{where}: field "seeds"')
     if "parameters" in subject:
         problems += parameters_problems(subject["parameters"], f'{where}: field "parameters"', nodes)
+    if "pixel" in subject:
+        problems += pixel_problems(subject["pixel"], f'{where}: field "pixel"')
     return problems
 
 
@@ -982,6 +999,8 @@ def recipe_problem(document: dict) -> "str | None":
         problems += parameters_problems(document["parameters"], 'field "parameters"', nodes)
     if "seeds" in document:
         problems += seeds_problems(document["seeds"], 'field "seeds"')
+    if "pixel" in document:
+        problems += pixel_problems(document["pixel"])
     if "models" in document and not all(_has_text(name) for name in document["models"]):
         problems.append(f'field "models" must be a list of file names, found {_show(document["models"])}')
     if not document["subjects"]:
@@ -1087,6 +1106,152 @@ def run_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+#: What a style or a recipe may say about the pixel art chain, under "pixel". Each step has its options, each with the rule its value follows.
+PIXEL_STEPS = ("background", "subject", "reduce", "palette", "clean")
+PIXEL_ANCHORS = ("bottom", "center", "top")
+_PIXEL_OPTIONS: "dict[str, dict[str, tuple]]" = {
+    "background": {
+        "tolerance": ("number", 0.001, 1),
+        "uniform": ("number", 0.1, 1),
+        "colours": ("hexes",),
+        "max_colours": ("integer", 1, 8),
+        "holes": ("boolean",),
+        "soft": ("integer", 0, 8),
+        "min_hole": ("integer", 1, 100000),
+    },
+    "subject": {"alpha_min": ("integer", 1, 255), "share": ("number", 0, 1), "keep": ("choice", ("all", "largest"))},
+    "reduce": {
+        "method": ("method",),
+        "alpha_threshold": ("alpha",),
+        "colours": ("integer", 1, 16),
+        "min_coverage": ("number", 0.01, 1),
+        "min_cell": ("number", 2, 64),
+        "max_cell": ("number", 3, 256),
+        "min_confidence": ("number", 0, 1),
+    },
+    "palette": {"colours": ("hexes_or_style",), "materials": ("materials",), "count": ("integer", 1, 256), "dither": ("boolean",), "zone": ("integer", 1, 64)},
+    "clean": {"isolated": ("boolean",), "edges": ("boolean",), "outline": ("outline",), "darker_by": ("number", 0.05, 1), "same_within": ("number", 0, 0.5)},
+}
+_HEX_COLOUR = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\Z")
+MOST_PIXEL_SIDE = 2048
+
+
+def _is_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HEX_COLOUR.match(value))
+
+
+def _pixel_value_problem(where: str, rule: tuple, value: Any) -> "str | None":
+    kind = rule[0]
+    if kind in ("number", "integer"):
+        ok = (type(value) is int or (kind == "number" and type(value) is float and math.isfinite(value))) and rule[1] <= value <= rule[2]
+        return None if ok else f'{where} must be {"a whole number" if kind == "integer" else "a number"} from {rule[1]} to {rule[2]}, found {_show(value)}'
+    if kind == "boolean":
+        return None if type(value) is bool else f"{where} must be true or false, found {_show(value)}"
+    if kind == "choice":
+        return None if value in rule[1] else f'{where} must be one of {", ".join(rule[1])}, found {_show(value)}'
+    if kind == "alpha":
+        ok = value is None or (type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 255)
+        return None if ok else f"{where} must be a number from 0 to 255, or null to keep the alpha as it comes, found {_show(value)}"
+    if kind in ("hexes", "hexes_or_style"):
+        if kind == "hexes_or_style" and value == "style":
+            return None
+        ok = isinstance(value, list) and bool(value) and all(_is_hex(item) for item in value)
+        or_style = ', or "style" for the palette of the style' if kind == "hexes_or_style" else ""
+        return None if ok else f"{where} must be a list of colours written like #c0392b{or_style}, found {_show(value)}"
+    if kind == "materials":
+        ok = isinstance(value, dict) and bool(value) and all(_has_text(name) and isinstance(group, list) and bool(group) and all(_is_hex(item) for item in group) for name, group in value.items())
+        return None if ok else f"{where} must say each material with a list of colours, like {{\"cloth\": [\"#c0392b\"]}}, found {_show(value)}"
+    if kind == "outline":
+        return None if value is False or value == "darker" or _is_hex(value) else f'{where} must be false, "darker" or a colour like #202020, found {_show(value)}'
+    if kind == "method":
+        if isinstance(value, dict):
+            return None if set(value) == {"command"} and _has_text(value["command"]) else f'{where} may also be {{"command": the name of a command of the project}}, found {_show(value)}'
+        return None if _has_text(value) else f"{where} must be the name of a method, found {_show(value)}"
+    return None
+
+
+def _pixel_step_problems(where: str, name: str, step: Any) -> list[str]:
+    """One step: false (off), true (on, as it is), {"command": the name of a command of the project} (a command takes its place), or its options."""
+    if step is True or step is False or step is None:
+        return []
+    if not isinstance(step, dict):
+        return [f"{where} must be true, false or an object, found {_show(step)}"]
+    if "command" in step:
+        return [] if set(step) == {"command"} and _has_text(step["command"]) else [f'{where}: a command is written alone, {{"command": the name of a command of the project}}']
+    problems = []
+    options = _PIXEL_OPTIONS[name]
+    for key, value in step.items():
+        if key not in options:
+            problems.append(f'{where} has no option "{key}"; the options of {name} are {", ".join(options)}')
+            continue
+        problem = _pixel_value_problem(f'{where} option "{key}"', options[key], value)
+        if problem:
+            problems.append(problem)
+    if name == "palette" and len([key for key in ("colours", "materials", "count") if key in step]) != 1:
+        problems.append(f'{where} needs one of "colours", "materials" and "count", and only one')
+    return problems
+
+
+def pixel_problems(pixel: Any, where: str = 'field "pixel"', nested: bool = True) -> list[str]:
+    """What is wrong with the settings of the pixel art chain of a style, a recipe or a subject.
+
+    size (width and height, one or both, each up to MOST_PIXEL_SIDE), margin (a number of pixels, or left, top, right and bottom), anchor, steps
+    (each of PIXEL_STEPS), methods ({"default": name, "families": {family: name}}: the method the person chose), and families, which says
+    all of this again for a family (not inside a family).
+    """
+    if not isinstance(pixel, dict):
+        return [f"{where} must be an object, found {_show(pixel)}"]
+    problems = []
+    for key in pixel:
+        if key not in ("size", "margin", "anchor", "steps", "methods") + (("families",) if nested else ()):
+            problems.append(f'{where} has no setting "{key}"')
+    size = pixel.get("size")
+    if "size" in pixel:
+        if not isinstance(size, dict) or not size or set(size) - {"width", "height"}:
+            problems.append(f'{where} "size" must be {{"height": 32}} or {{"width": 32, "height": 32}}, found {_show(size)}')
+        else:
+            problems += [f'{where} "size" {name} must be a whole number from 1 to {MOST_PIXEL_SIDE}, found {_show(value)}' for name, value in size.items() if type(value) is not int or not 1 <= value <= MOST_PIXEL_SIDE]
+    margin = pixel.get("margin")
+    if "margin" in pixel:
+        sides = ("left", "top", "right", "bottom")
+        if type(margin) is int:
+            ok = 0 <= margin <= 256
+        else:
+            ok = isinstance(margin, dict) and not set(margin) - set(sides) and all(type(value) is int and 0 <= value <= 256 for value in margin.values())
+        if not ok:
+            problems.append(f'{where} "margin" must be a number of pixels, or an object with {", ".join(sides)}, found {_show(margin)}')
+    if "anchor" in pixel and pixel["anchor"] not in PIXEL_ANCHORS:
+        problems.append(f'{where} "anchor" must be one of {", ".join(PIXEL_ANCHORS)}, found {_show(pixel["anchor"])}')
+    if "steps" in pixel:
+        steps = pixel["steps"]
+        if not isinstance(steps, dict):
+            problems.append(f'{where} "steps" must be an object, found {_show(steps)}')
+        else:
+            for name, step in steps.items():
+                if name not in PIXEL_STEPS:
+                    problems.append(f'{where} "steps" has no step "{name}"; the steps are {", ".join(PIXEL_STEPS)}')
+                else:
+                    problems += _pixel_step_problems(f'{where} step "{name}"', name, step)
+    if "methods" in pixel:
+        methods = pixel["methods"]
+        if not isinstance(methods, dict) or set(methods) - {"default", "families"}:
+            problems.append(f'{where} "methods" must be {{"default": a method, "families": {{a family: a method}}}}, found {_show(methods)}')
+        else:
+            if "default" in methods and not _has_text(methods["default"]):
+                problems.append(f'{where} "methods" "default" must be the name of a method, found {_show(methods["default"])}')
+            families = methods.get("families", {})
+            if not isinstance(families, dict) or not all(_has_text(name) and _has_text(method) for name, method in families.items()):
+                problems.append(f'{where} "methods" "families" must say a method for each family, found {_show(families)}')
+    if "families" in pixel:
+        families = pixel["families"]
+        if not isinstance(families, dict):
+            problems.append(f'{where} "families" must be an object, found {_show(families)}')
+        else:
+            for name, inside in families.items():
+                problems += pixel_problems(inside, f'{where} family "{name}"', nested=False)
+    return problems
+
+
 KINDS: dict[str, Kind] = {
     kind.name: kind
     for kind in (
@@ -1110,7 +1275,7 @@ KINDS: dict[str, Kind] = {
             check=_config_problem,
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
-        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string"}, object_lists=("projects",), check=_machine_problem),
+        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string", "pixel": "object"}, object_lists=("projects",), check=_machine_problem),
         # server.json in the user's .keepcool folder: the ComfyUI that KeepCool started. "began" is what the system says of the
         # moment the process began, kept as a text that is only compared (it is empty if the system would not say).
         Kind(
@@ -1231,14 +1396,15 @@ KINDS: dict[str, Kind] = {
             check=_local_address,
         ),
         # keepcool/styles/<name>.json in the project: the words, the negative words, the parameters and the palette of a style.
-        Kind("style", 1, required={"prompt": "string"}, optional={"negative": "string", "parameters": "object", "palette": "array"}, check=style_problem),
+        # "pixel" is what the style says of the pixel art chain (off unless it is there).
+        Kind("style", 1, required={"prompt": "string"}, optional={"negative": "string", "parameters": "object", "palette": "array", "pixel": "object"}, check=style_problem),
         # keepcool/recipes/<name>.json in the project: what to draw. The family, the style and the workflow it uses, the subjects
         # (each may differ from the recipe), the seeds, the parameters, the nodes of the workflow it links by title, the models.
         Kind(
             "recipe",
             1,
             required={"family": "string", "workflow": "string", "subjects": "array"},
-            optional={"style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array"},
+            optional={"style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array", "pixel": "object"},
             object_lists=("subjects",),
             check=recipe_problem,
         ),
@@ -1270,6 +1436,15 @@ KINDS: dict[str, Kind] = {
         # keepcool/generated/<plan id>/state.json in the project, outside git: how far the drawing of a plan got, pass by pass, so that a run
         # that was stopped goes on from there. "runner" is the process that is drawing now, if one is.
         Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object"}, object_lists=("passes",), check=run_problem),
+        # keepcool-env.json inside the separate environment of the pixel art chain (<.keepcool>/env): what was installed there and when.
+        Kind(
+            "pixelenv",
+            1,
+            required={"python": "string", "pillow": "string", "numpy": "string", "made": "timestamp", "requirements": "string"},
+        ),
+        # .keepcool-pixel.json in a folder that the pixel art chain wrote into: the pictures it made there, by the SHA-256 of what it wrote, so
+        # that a later run knows its own files from a file of somebody else and from one that somebody changed.
+        Kind("pixelmade", 1, required={"files": "object"}, check=_pixelmade_problem),
         # starter_models.json in the plugin: models to offer to a project, each complete: where to get it, what it must be.
         Kind("starter_models", 1, required={"models": "array"}, object_lists=("models",), check=_starter_models_problem),
         # models.json in the user's .keepcool folder: the models known on this machine, with the fingerprint computed once, the

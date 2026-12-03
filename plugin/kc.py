@@ -20,6 +20,7 @@ COMMANDS = {
     "recipe": "check a recipe, plan what it would draw, list recipes, styles and workflows",
     "comfy": "start and stop ComfyUI, free its memory, wait while the graphics card is busy",
     "generate": "plan what to draw with ComfyUI, draw it after a yes, draw again what did not pass",
+    "pixel": "pixel art: make large pictures small, compare the methods, set up what it needs",
 }
 
 MODULES = {"round": "rounds", "approve": "approvals", "check": "checks", "learn": "learning", "proposal": "proposals", "recipe": "recipes", "comfy": "server"}

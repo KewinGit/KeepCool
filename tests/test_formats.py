@@ -34,6 +34,7 @@ SAMPLES = {
         "load": {"wait_above_gpu_percent": 60, "wait_below_free_vram_mb": 2048},
         "projects": [{"path": "/work/game", "models": []}],
         "models_folder": "/work/comfyui/models",
+        "pixel": {"python": "/work/venv/bin/python"},
     },
     "server": {"pid": 4242, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "address": "http://127.0.0.1:8188", "log": "/home/me/.keepcool/comfyui.log", "command": ["python", "main.py"]},
     "approved": {"commands": [{"project": "/work/game", "run": ["python", "draw.py"], "cwd": ".", "state": "approved", "at": "2026-01-31T09:30:00Z"}]},
@@ -236,6 +237,7 @@ SAMPLES = {
         "negative": "photo, blurry",
         "parameters": {"cfg": 6.5, "steps": 25},
         "palette": ["#c0392b", "#f5e6c8"],
+        "pixel": {"size": {"height": 32}, "steps": {"reduce": {"method": "dominant"}, "palette": {"colours": "style"}}, "methods": {"families": {"icons": "dominant"}}},
     },
     "recipe": {
         "family": "potions",
@@ -246,6 +248,7 @@ SAMPLES = {
         "parameters": {"width": 1024, "height": 1024, "sampler": "dpmpp_2m", "scheduler": "karras", "denoise": 1, "checkpoint": "base.safetensors", "lora_strength": 0.8},
         "nodes": {"lora_strength": {"title": "style lora", "input": "strength_model"}},
         "models": ["flat-lora.safetensors"],
+        "pixel": {"size": {"width": 32, "height": 32}, "steps": {"background": False}, "families": {"icons": {"margin": 1}}},
     },
     "plan": {
         "id": "plan-20260131093000-0a1b",
@@ -275,6 +278,8 @@ SAMPLES = {
         ],
         "runner": {"pid": 4242, "began": "133800000000000000", "token": "abc"},
     },
+    "pixelenv": {"python": "3.12.4", "pillow": "12.3.0", "numpy": "2.2.6", "made": "2026-01-31T09:30:00Z", "requirements": "0" * 64},
+    "pixelmade": {"files": {"red-potion-1.png": "a" * 64, "walk/001.png": "b" * 64}},
     "sources": {
         "items": [
             {
