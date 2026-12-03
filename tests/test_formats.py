@@ -1,5 +1,6 @@
 """Every data file carries its format name and version, and goes through one module."""
 
+import errno
 import json
 import os
 import stat
@@ -391,6 +392,78 @@ class Writing(Case):
             thread.join()
         self.assertEqual(formats.read(self.path, "rules")["rules"], [])
         self.assertEqual([p.name for p in self.folder.iterdir()], ["data.json"])
+
+
+    def test_a_file_being_replaced_just_then_is_read_a_moment_later(self) -> None:
+        formats.write(self.path, "rules", SAMPLES["rules"])
+        real_read, refusals = Path.read_text, []
+
+        def refused_twice(path: Path, *args: object, **options: object) -> str:
+            if len(refusals) < 2:
+                refusals.append(path)
+                raise PermissionError("being replaced")
+            return real_read(path, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Path, "read_text", refused_twice):
+            self.assertEqual(formats.read(self.path, "rules")["rules"], SAMPLES["rules"]["rules"])
+        self.assertEqual(len(refusals), 2)
+
+
+class Creating(Case):
+    """create() is write() for a file that must not be there yet."""
+
+    def test_a_new_file_is_written_like_any_other(self) -> None:
+        path = self.folder / "new" / "answers.json"
+        formats.create(path, "answers", SAMPLES["answers"])
+        self.assertEqual(formats.read(path, "answers")["answers"], SAMPLES["answers"]["answers"])
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["answers.json"])
+
+    def test_a_file_that_is_there_stays_as_it_was(self) -> None:
+        path = self.folder / "answers.json"
+        path.write_text("anything at all", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            formats.create(path, "answers", SAMPLES["answers"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "anything at all")
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["answers.json"])
+
+    def test_invalid_data_creates_nothing(self) -> None:
+        with self.assertRaises(FormatError):
+            formats.create(self.folder / "sub" / "answers.json", "answers", {"page": 1})
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_of_many_at_once_exactly_one_creates_the_file(self) -> None:
+        path = self.folder / "answers.json"
+        together = threading.Barrier(8)
+        created: list = []
+        refused: list = []
+
+        def create(who: int) -> None:
+            together.wait(5)
+            try:
+                formats.create(path, "answers", {**SAMPLES["answers"], "answers": {"who": who}})
+                created.append(who)
+            except FileExistsError:
+                refused.append(who)
+
+        threads = [threading.Thread(target=create, args=(who,)) for who in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual((len(created), len(refused)), (1, 7))
+        self.assertEqual(formats.read(path, "answers")["answers"], {"who": created[0]})
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["answers.json"])
+
+    @unittest.skipIf(os.name == "nt", "on Windows the file is made by a rename, which needs no links")
+    def test_a_disk_without_links_still_never_writes_over(self) -> None:
+        path = self.folder / "answers.json"
+        with mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links here")):
+            formats.create(path, "answers", SAMPLES["answers"])
+            before = path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                formats.create(path, "answers", {**SAMPLES["answers"], "answers": {"who": "second"}})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["answers.json"])
 
 
 class OlderVersions(Case):

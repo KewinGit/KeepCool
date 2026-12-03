@@ -8,17 +8,22 @@ What it guarantees:
 
 - It listens on 127.0.0.1 and answers only requests addressed to 127.0.0.1 or localhost, on any
   port: through a tunnel the port is another one, and a page of another site that points a name
-  of its own at this machine gets nothing, not even to read.
+  of its own at this machine gets nothing, not even to read. Where there is IPv6 it holds the same
+  port on ::1 as well, so that no other program can answer in its place when a browser takes
+  "localhost" to mean ::1.
+- A connection that says nothing, a request that never ends or too many of them at once do not
+  stop it: they are cut or turned away.
 - Every address is fixed and the page uses relative ones, so the page works under any prefix.
   It serves the files of the page folder and nothing else, whole, and sends a policy that keeps
   the page from loading anything from elsewhere.
 - Changing something takes the page code, which travels in the JSON body and never in a header.
 - The draft kept is the last one that arrived, in memory and on disk.
 - One final submission: the first wins and is written once; whoever comes later is told what
-  was sent.
+  was sent. Answers that are already on disk, whoever wrote them, are never written over.
 - The page has a file in the pages folder of the user's .keepcool folder. While the page is open
   only this server writes it, once more when the page closes, and never again after that: from
-  there on it belongs to whoever collects the answers.
+  there on it belongs to whoever collects the answers. The server does not end before that last
+  write, unless the disk refuses it for a long time; then the command says so and fails.
 
 The addresses, all relative to wherever the page is mounted:
 
@@ -30,7 +35,8 @@ The addresses, all relative to wherever the page is mounted:
 
 A POST carries JSON, sent as application/json. The answers are 200; 400 (not what was asked);
 403 (wrong code, or a request that comes from elsewhere); 409 (the page is closed: the answer
-says how and, if it was sent, what was sent); 413 (too large) and 415 (not JSON).
+says how and, if it was sent, what was sent; or, with state "open", the file for the answers
+is already there); 413 (too large) and 415 (not JSON).
 
 Standard library only.
 """
@@ -39,10 +45,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import secrets
+import selectors
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -64,6 +73,21 @@ DISCARD_UP_TO = 16 * 1024 * 1024
 #: How long serve() waits, at the end, for the answers still being written. Without the wait the
 #: process could end under the very request that closed the page, and "Send" would look failed.
 LAST_ANSWERS_S = 5
+
+#: A connection that says nothing for this long is closed.
+SILENT_S = 30
+
+#: A connection is closed this long after it was made, whatever it is doing.
+REQUEST_S = 120
+
+#: Connections open at the same time. Two browsers on a page full of images stay far below.
+MAX_CONNECTIONS = 64
+
+#: How long a closed page goes on trying to write its page file before the server gives up.
+RECORD_WITHIN_S = 600
+
+#: How many ports to try before concluding that none is free on both 127.0.0.1 and ::1.
+PORT_TRIES = 20
 
 #: Only these kinds of file are served. A name that ends otherwise is not found.
 TYPES = {
@@ -108,10 +132,62 @@ def _this_machine(host: "str | None") -> bool:
         return False
 
 
+class _Connections:
+    """The connections being served, and since when: what lets the server refuse the ones in excess and cut the endless."""
+
+    def __init__(self) -> None:
+        self._since: "dict[socket.socket, float]" = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._since)
+
+    def enter(self, connection: socket.socket) -> bool:
+        """Takes the connection in, unless there are too many already."""
+        with self._lock:
+            if len(self._since) >= MAX_CONNECTIONS:
+                return False
+            self._since[connection] = time.monotonic()
+            return True
+
+    def leave(self, connection: socket.socket) -> None:
+        with self._lock:
+            self._since.pop(connection, None)
+
+    def cut_overdue(self) -> None:
+        """Ends the connections that have lasted too long: the thread reading or writing there gets an error and stops."""
+        with self._lock:
+            overdue = [connection for connection, since in self._since.items() if time.monotonic() - since >= REQUEST_S]
+        for connection in overdue:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:  # it ended by itself in the meantime
+                pass
+
+
 class _Server(ThreadingHTTPServer):
+    """The server on 127.0.0.1."""
+
     daemon_threads = True
-    #: Reusing the address would let two servers share a port on Windows, each getting some of the requests.
+    #: Reusing the address or the port would let two servers share it, each getting some of the requests.
     allow_reuse_address = False
+    allow_reuse_port = False
+    timeout = 0  # handle_request() is called when there is a connection to take, so it never waits
+
+    def __init__(self, address: "tuple[str, int]", handler: type, connections: _Connections) -> None:
+        self.connections = connections
+        super().__init__(address, handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if self.connections.enter(request):
+            super().process_request(request, client_address)
+        else:
+            super().shutdown_request(request)
+
+    def shutdown_request(self, request: Any) -> None:
+        self.connections.leave(request)
+        super().shutdown_request(request)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         """Says nothing. The default prints a traceback for every connection a client drops; a server
@@ -122,7 +198,24 @@ class _Server(ThreadingHTTPServer):
         exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
         if exclusive is not None:
             self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        # HTTPServer would also look up a name for the address, which can take seconds and serves nothing here.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
+
+
+class _Server6(_Server):
+    """The same on ::1, which "localhost" can also mean."""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         super().server_bind()
+
+
+def _no_ipv6(error: OSError) -> bool:
+    """True if ::1 could not be taken because this machine does not have it, so nobody else can take it either."""
+    return error.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT)
 
 
 class PageServer:
@@ -163,10 +256,12 @@ class PageServer:
         self._sent: "dict | None" = None
         self._created = self._expires = self._updated = 0.0
         self._closed_at: "float | None" = None
-        self._unrecorded = False
-        self._httpd: "_Server | None" = None
+        self._refused: "OSError | None" = None
+        self._connections = _Connections()
+        self._servers: "list[_Server]" = []
         self._serving = False
         self._stop = threading.Event()
+        self._bell: "tuple[socket.socket, ...]" = ()  # stop() writes to the first, and serve(), listening to the second, stops waiting
         self._answering = 0
         self._idle = threading.Condition()
 
@@ -176,38 +271,87 @@ class PageServer:
             raise FileNotFoundError(f"{self.page_dir}: no index.html, so there is no page to serve.")
         if self.answers_file.exists():
             raise FileExistsError(f"{self.answers_file}: the answers are already there, and a page never writes over them.")
-        handler = _handler_for(self)
-        try:
-            self._httpd = _Server(("127.0.0.1", self.port), handler)
-        except OSError:
-            if not self.port:
-                raise
-            self._httpd = _Server(("127.0.0.1", 0), handler)  # the port asked for is taken: any other will do
-        self._httpd.timeout = 0.25
-        self.port = self._httpd.server_address[1]
+        self._servers = self._listen()
+        self._bell = socket.socketpair()
+        self.port = self._servers[0].server_port
         self.url = f"http://127.0.0.1:{self.port}/"
         self._created = self._updated = self._clock()
         self._expires = self._created + self.lifetime_s
         try:
             formats.write(self.page_file, "page", self._page_document())
         except BaseException:
-            self._httpd.server_close()
+            self._close_servers()
             raise
 
+    def _listen(self) -> "list[_Server]":
+        """The servers on 127.0.0.1 and, where it exists, ::1, on one port: the one asked for if it is free."""
+        handler = _handler_for(self)
+        wanted = self.port
+        for _ in range(PORT_TRIES):
+            try:
+                first = _Server(("127.0.0.1", wanted), handler, self._connections)
+            except OSError:
+                if not wanted:
+                    raise
+                wanted = 0  # the port asked for is taken: any other will do
+                continue
+            try:
+                return [first, _Server6(("::1", first.server_port), handler, self._connections)]
+            except OSError as error:
+                if _no_ipv6(error):
+                    return [first]
+                first.server_close()
+                wanted = 0
+        raise OSError("no port is free on both 127.0.0.1 and ::1")
+
     def serve(self) -> None:
-        """Serves until stop(), or until the page has been closed for linger_s seconds."""
-        assert self._httpd is not None, "start() comes first"
+        """Serves until stop(), or until the page has been closed for linger_s seconds and its file says so."""
+        assert self._servers, "start() comes first"
         self._serving = True
         try:
-            while not self._stop.is_set():
-                self._httpd.handle_request()  # comes back after a quarter of a second at most
-                self.tick()
-                if self._closed_at is not None and self._clock() >= self._closed_at + self.linger_s:
-                    break
+            with selectors.DefaultSelector() as arrivals:
+                arrivals.register(self._bell[1], selectors.EVENT_READ)
+                for server in self._servers:
+                    arrivals.register(server, selectors.EVENT_READ, server)
+                while not self._stop.is_set():
+                    for key, _ in arrivals.select(0.25):
+                        if key.data is not None:
+                            key.data.handle_request()
+                    self.tick()
+                    if self._over():
+                        break
         finally:
-            self._httpd.server_close()  # no new connections; the answers under way are given time to finish
+            self._close_servers()  # no new connections; the answers under way are given time to finish
             with self._idle:
                 self._idle.wait_for(lambda: self._answering == 0, timeout=LAST_ANSWERS_S)
+
+    def _over(self) -> bool:
+        """True once the page has been closed for long enough, with its file written or not to be hoped for any more."""
+        with self._lock:
+            if self._closed_at is None:
+                return False
+            late = self._clock() - (self._closed_at + self.linger_s)
+            return late >= 0 and (self._refused is None or late >= RECORD_WITHIN_S)
+
+    def _close_servers(self) -> None:
+        for server in self._servers:
+            server.server_close()
+        for end in self._bell:
+            end.close()
+
+    @property
+    def recorded(self) -> bool:
+        """True if the page file says what the server knows."""
+        return self._refused is None
+
+    @property
+    def refused(self) -> "OSError | None":
+        """Why the page file could not be written, if it could not."""
+        return self._refused
+
+    def connections(self) -> int:
+        """How many connections are open now."""
+        return len(self._connections)
 
     @contextlib.contextmanager
     def answering(self) -> Any:
@@ -226,15 +370,22 @@ class PageServer:
                 self._idle.notify_all()
 
     def stop(self) -> None:
+        """Ends the server at once, whatever the state of the page."""
         self._stop.set()
-        if self._httpd is not None and not self._serving:
-            self._httpd.server_close()
+        if not self._serving:
+            self._close_servers()
+            return
+        try:
+            self._bell[0].send(b"x")
+        except OSError:  # serve() has already ended
+            pass
 
     def tick(self) -> None:
         """What time does by itself: the page expires, and a page file that could not be written is tried again."""
+        self._connections.cut_overdue()
         with self._lock:
             self._expire_if_due()
-            if self._unrecorded:
+            if self._refused is not None:
                 self._record()
 
     def view(self) -> dict:
@@ -271,7 +422,9 @@ class PageServer:
                     self._draft, self._revision, self._saved = content, revision, now
                     return 200, {"revision": revision, "saved": now}
                 # The answers first, then the state: if the machine stops in between, nothing says "sent" without answers.
-                formats.write(self.answers_file, "answers", {"page": self.id, "sent": now, "answers": content})
+                formats.create(self.answers_file, "answers", {"page": self.id, "sent": now, "answers": content})
+            except FileExistsError:
+                return 409, {"error": "The answers of this round are already there, and they are never written over. Nothing was sent.", "state": "open"}
             except formats.FormatError as error:
                 return 400, {"error": f"This cannot be saved: {error}"}
             self._sent = {"sent": now, "answers": content}
@@ -292,9 +445,9 @@ class PageServer:
         """Writes the page file. If the disk refuses, tick() tries again: what was decided stays decided."""
         try:
             formats.write(self.page_file, "page", self._page_document())
-            self._unrecorded = False
-        except OSError:
-            self._unrecorded = True
+            self._refused = None
+        except OSError as error:
+            self._refused = error
 
     def _page_document(self) -> dict:
         return {
@@ -330,7 +483,10 @@ def _handler_for(page: PageServer) -> type:
     class Handler(BaseHTTPRequestHandler):
         server_version = "KeepCool"
         sys_version = ""
-        timeout = 30  # a connection that says nothing does not hold a thread for ever
+
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(SILENT_S)  # read here, and not at the class, so that a test can shorten it
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
@@ -503,6 +659,9 @@ def main(arguments: "list[str] | None" = None) -> int:
         page.serve()
     except KeyboardInterrupt:
         pass
+    if not page.recorded:
+        print(f"keepcool: the page ended as {page.state}, but {page.page_file} could not be written and may say otherwise: {page.refused}", file=sys.stderr)
+        return 1
     return 0
 
 

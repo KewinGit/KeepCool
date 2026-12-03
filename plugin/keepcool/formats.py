@@ -18,6 +18,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -26,13 +27,16 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 from urllib.parse import urlsplit
 
 PREFIX = "keepcool/"
 
-#: On Windows a file cannot be replaced while another program holds it open, as a tool
-#: polling the page files does for an instant: the move is tried again for about a second.
+T = TypeVar("T")
+
+#: On Windows a file cannot be replaced while another program holds it open, as a tool polling the
+#: page files does for an instant, nor read while it is being replaced: both are tried again for
+#: about a second.
 _REPLACE_TRIES = 20
 _REPLACE_WAIT_S = 0.05
 
@@ -191,7 +195,8 @@ def read(path: "str | os.PathLike[str]", kind: "str | Kind") -> dict:
     """
     kind, path = _kind(kind), Path(path)
     try:
-        document = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_no_constant)
+        text = _patiently(lambda: path.read_text(encoding="utf-8-sig"))
+        document = json.loads(text, parse_constant=_no_constant)
     except json.JSONDecodeError as error:
         raise FormatError(f"{path}: not valid JSON (line {error.lineno}, column {error.colno}: {error.msg}).") from None
     except UnicodeDecodeError:
@@ -213,7 +218,22 @@ def write(path: "str | os.PathLike[str]", kind: "str | Kind", data: dict) -> Non
     The envelope is added here. Data that already carries one, because it was read from a
     file, must carry the envelope of this kind and of the current version.
     """
-    kind, path = _kind(kind), Path(path)
+    path = Path(path)
+    _replace(path, _content(path, kind, data))
+
+
+def create(path: "str | os.PathLike[str]", kind: "str | Kind", data: dict) -> None:
+    """Like write(), for a file that must not be there yet: if it is, FileExistsError, and it stays as it was.
+
+    Of many programs that create the same file at the same moment, exactly one succeeds.
+    """
+    path = Path(path)
+    _create(path, _content(path, kind, data))
+
+
+def _content(path: Path, kind: "str | Kind", data: dict) -> bytes:
+    """The bytes of a data file, with its envelope. Everything is checked here, before any file is touched."""
+    kind = _kind(kind)
     if not isinstance(data, dict):
         raise FormatError(f"{path}: the data to write must be an object, found {_spell(data)}.")
     if data.get("format", kind.format) != kind.format:
@@ -230,11 +250,10 @@ def write(path: "str | os.PathLike[str]", kind: "str | Kind", data: dict) -> Non
     document.update((name, value) for name, value in data.items() if name not in document)
     _refuse(path, _problems(document, kind))
     try:
-        # Encoded here, before any file is touched: half a surrogate pair reads fine and cannot be written.
-        content = (json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        # Encoded here too: half a surrogate pair reads fine and cannot be written.
+        return (json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError, RecursionError) as error:
         raise FormatError(f"{path}: the data cannot be written as JSON ({error}).") from None
-    _replace(path, content)
 
 
 def _kind(kind: "str | Kind") -> Kind:
@@ -358,6 +377,46 @@ def _spell_type(name: str) -> str:
 def _replace(path: Path, content: bytes) -> None:
     """The whole file in one move: a reader finds the old file or the new one, never a piece of either."""
     path = Path(os.path.realpath(path))  # a link goes on pointing at the file, which is the one replaced
+    temporary = _temporary(path, content)
+    try:
+        if os.name == "posix" and path.exists():
+            shutil.copymode(path, temporary)  # a file that is replaced keeps the permissions it had
+        _patiently(lambda: os.replace(temporary, path))
+    except BaseException:
+        _discard(temporary)
+        raise
+
+
+#: What a disk says when it has no hard links at all, as some memory cards and network folders do.
+_NO_LINKS = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EMLINK}
+
+
+def _create(path: Path, content: bytes) -> None:
+    """The whole file in one move, which fails with FileExistsError if something has that name already."""
+    path = Path(os.path.realpath(path))
+    temporary = _temporary(path, content)
+    try:
+        if os.name == "nt":
+            _patiently(lambda: os.rename(temporary, path))  # on Windows, unlike elsewhere, a rename never replaces
+            return
+        try:
+            os.link(temporary, path)
+        except OSError as error:
+            if error.errno not in _NO_LINKS:
+                raise
+            # Still one winner, but for an instant a reader may find a file that is not whole yet.
+            with open(path, "xb") as out:
+                out.write(content)
+                out.flush()
+                os.fsync(out.fileno())
+        _discard(temporary)
+    except BaseException:
+        _discard(temporary)
+        raise
+
+
+def _temporary(path: Path, content: bytes) -> Path:
+    """The content, safely on disk under another name next to where it has to go."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
     # os.open and not tempfile: the new file gets the permissions any new file gets here, not the
@@ -368,19 +427,24 @@ def _replace(path: Path, content: bytes) -> None:
             out.write(content)
             out.flush()
             os.fsync(out.fileno())
-        if os.name == "posix" and path.exists():
-            shutil.copymode(path, temporary)  # a file that is replaced keeps the permissions it had
-        for attempt in range(1, _REPLACE_TRIES + 1):
-            try:
-                os.replace(temporary, path)
-                return
-            except PermissionError:
-                if attempt == _REPLACE_TRIES:
-                    raise
-                time.sleep(_REPLACE_WAIT_S)
     except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
+        _discard(temporary)
         raise
+    return temporary
+
+
+def _patiently(attempt: Callable[[], T]) -> T:
+    """What attempt() gives, tried again for about a second while another program holds the file."""
+    for _ in range(_REPLACE_TRIES - 1):
+        try:
+            return attempt()
+        except PermissionError:
+            time.sleep(_REPLACE_WAIT_S)
+    return attempt()
+
+
+def _discard(temporary: Path) -> None:
+    try:
+        os.unlink(temporary)
+    except OSError:
+        pass

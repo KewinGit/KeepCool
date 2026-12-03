@@ -1,9 +1,11 @@
 """The local server behind a page: its files, the host check, the draft, one final submission, the page file."""
 
 import contextlib
+import errno
 import http.client
 import io
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,8 +15,18 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from keepcool import formats
+from keepcool import formats, pageserver
 from keepcool.pageserver import PageServer
+
+
+def has_ipv6() -> bool:
+    """True if this machine has ::1, the IPv6 address "localhost" can also mean."""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
 
 
 class Clock:
@@ -98,6 +110,85 @@ class Case(unittest.TestCase):
         status, body, _ = self.call("GET", "/api/state")
         self.assertEqual(status, 200)
         return body
+
+
+class Address(Case):
+    """Nobody else can stand at the address of the page, and nobody can fill it up."""
+
+    @unittest.skipUnless(has_ipv6(), "no IPv6 on this machine")
+    def test_localhost_is_this_page_on_ipv6_too(self) -> None:
+        connection = http.client.HTTPConnection("::1", self.page.port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/api/state", headers={"Host": f"localhost:{self.page.port}"})
+        self.assertEqual(json.loads(connection.getresponse().read())["page"], self.page.id)
+
+    @unittest.skipUnless(has_ipv6(), "no IPv6 on this machine")
+    def test_a_port_taken_on_ipv6_is_not_used(self) -> None:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as other:
+            other.bind(("::1", 0))
+            other.listen()
+            taken = other.getsockname()[1]
+            page = self.open_page(port=taken, answers=self.root / "round" / "answers-2.json")
+            self.assertNotEqual(page.port, taken)
+            self.assertEqual(self.call("GET", "/api/state", page=page)[1]["page"], page.id)
+
+    def test_a_machine_without_ipv6_still_gets_its_page(self) -> None:
+        no_ipv6 = OSError(errno.EADDRNOTAVAIL, "no such address")
+        with mock.patch.object(pageserver, "_Server6", side_effect=no_ipv6):
+            page = self.open_page(answers=self.root / "round" / "answers-2.json")
+        self.assertEqual(self.call("GET", "/api/state", page=page)[1]["page"], page.id)
+
+    def test_another_program_cannot_share_the_port(self) -> None:
+        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            if family == socket.AF_INET6 and not has_ipv6():
+                continue
+            for option in ("SO_REUSEADDR", "SO_REUSEPORT"):
+                if not hasattr(socket, option):
+                    continue
+                with self.subTest(address=address, option=option), socket.socket(family, socket.SOCK_STREAM) as other:
+                    other.setsockopt(socket.SOL_SOCKET, getattr(socket, option), 1)
+                    with self.assertRaises(OSError):
+                        other.bind((address, self.page.port))
+                        other.listen()
+
+    def test_a_connection_that_says_nothing_is_closed(self) -> None:
+        with mock.patch.object(pageserver, "SILENT_S", 0.2):
+            with socket.create_connection(("127.0.0.1", self.page.port), timeout=5) as silent:
+                self.assertEqual(silent.recv(1), b"")
+
+    def test_a_request_that_never_ends_is_cut(self) -> None:
+        with mock.patch.object(pageserver, "REQUEST_S", 0.5):
+            with socket.create_connection(("127.0.0.1", self.page.port), timeout=5) as slow:
+                slow.sendall(b"GET /api/state HTTP/1.1\r\n")
+                cut = False
+                for _ in range(100):  # a header every now and then, so it is never silent for long
+                    try:
+                        slow.sendall(b"X-More: 1\r\n")
+                    except OSError:
+                        cut = True
+                        break
+                    threading.Event().wait(0.05)
+                self.assertTrue(cut)
+
+    def test_too_many_connections_are_turned_away_and_the_page_comes_back(self) -> None:
+        with mock.patch.object(pageserver, "MAX_CONNECTIONS", 3):
+            held = [socket.create_connection(("127.0.0.1", self.page.port), timeout=5) for _ in range(3)]
+            for connection in held:
+                connection.sendall(b"GET /api/state HTTP/1.1\r\n")  # begun, never finished
+            for _ in range(100):
+                if self.page.connections() == 3:
+                    break
+                threading.Event().wait(0.02)
+            self.assertEqual(self.page.connections(), 3)
+            with self.assertRaises((OSError, http.client.HTTPException)):
+                self.call("GET", "/api/state")
+            for connection in held:
+                connection.close()
+            for _ in range(100):
+                if self.page.connections() == 0:
+                    break
+                threading.Event().wait(0.02)
+            self.assertEqual(self.call("GET", "/api/state")[0], 200)
 
 
 class Files(Case):
@@ -375,6 +466,22 @@ class Submission(Case):
         self.assertEqual(len(refusals), 1)
         self.assertEqual(self.page_file()["state"], "sent")
 
+    def test_answers_that_are_already_there_are_never_written_over(self) -> None:
+        self.answers.write_text("someone else's", encoding="utf-8")
+        status, body, _ = self.call("POST", "/api/submit", self.signed(answers={"a": 1}))
+        self.assertEqual((status, body["state"]), (409, "open"))
+        self.assertIn("already there", body["error"])
+        self.assertEqual(self.answers.read_text(encoding="utf-8"), "someone else's")
+        self.assertEqual(self.page_file()["state"], "open")
+        self.assertEqual(self.call("POST", "/api/draft", self.signed(draft={"a": 1}))[0], 200)
+
+    def test_two_servers_with_the_same_answers_file_keep_the_first_ones(self) -> None:
+        second = self.open_page()
+        self.assertEqual(self.call("POST", "/api/submit", self.signed(answers={"who": "first"}))[0], 200)
+        status, body, _ = self.call("POST", "/api/submit", {"code": second.code, "answers": {"who": "second"}}, page=second)
+        self.assertEqual((status, body["state"]), (409, "open"))
+        self.assertEqual(formats.read(self.answers, "answers")["answers"], {"who": "first"})
+
     def test_text_that_cannot_be_stored_is_refused_and_the_page_stays_open(self) -> None:
         half_a_character = '{"code": %s, "%s": {"note": "\\ud83d"}}'
         json_type = {"Content-Type": "application/json"}
@@ -423,7 +530,7 @@ class Closing(Case):
             try:
                 raise ConnectionResetError("the client went away")
             except ConnectionResetError:
-                self.page._httpd.handle_error(None, ("127.0.0.1", 1))  # type: ignore[union-attr]
+                self.page._servers[0].handle_error(None, ("127.0.0.1", 1))
         self.assertEqual(printed.getvalue(), "")
 
     def test_a_cancelled_page_takes_nothing(self) -> None:
@@ -444,6 +551,45 @@ class Closing(Case):
         self.assertEqual(self.state()["state"], "sent")
         self.call("POST", "/api/cancel", self.signed())
         self.assertEqual(self.page.page_file.read_bytes(), before)
+
+    def test_the_server_does_not_end_before_its_page_file_says_how_it_closed(self) -> None:
+        self.page.linger_s = 0
+        thread = self.threads[self.page.id]
+        refuse = threading.Event()
+        refuse.set()
+        real_write = formats.write
+
+        def disk_refuses(path: Any, kind: Any, data: dict) -> None:
+            if kind == "page" and refuse.is_set():
+                raise PermissionError("the pages folder is locked")
+            real_write(path, kind, data)
+
+        with mock.patch.object(formats, "write", side_effect=disk_refuses):
+            self.assertEqual(self.call("POST", "/api/submit", self.signed(answers={"a": 1}))[0], 200)
+            thread.join(1)
+            self.assertTrue(thread.is_alive(), "the file still says open: the server goes on trying")
+            refuse.clear()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.page_file()["state"], "sent")
+        self.assertTrue(self.page.recorded)
+
+    def test_the_server_gives_up_on_its_page_file_after_a_while_and_says_so(self) -> None:
+        self.page.linger_s = 0
+        thread = self.threads[self.page.id]
+        real_write = formats.write
+
+        def disk_refuses(path: Any, kind: Any, data: dict) -> None:
+            if kind == "page":
+                raise PermissionError("the pages folder is locked")
+            real_write(path, kind, data)
+
+        with mock.patch.object(formats, "write", side_effect=disk_refuses):
+            self.assertEqual(self.call("POST", "/api/submit", self.signed(answers={"a": 1}))[0], 200)
+            self.clock.now += pageserver.RECORD_WITHIN_S + 1
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(self.page.recorded)
 
     def test_the_server_does_not_end_under_an_answer_still_being_sent(self) -> None:
         self.page.linger_s = 0
@@ -498,6 +644,58 @@ class Command(unittest.TestCase):
         self.assertEqual(process.wait(15), 0)
         self.assertEqual(formats.read(root / "answers.json", "answers")["answers"], {"swing": "approved"})
         self.assertEqual(formats.read(opened["page_file"], "page")["state"], "sent")
+
+    def test_a_stuck_connection_does_not_keep_the_command_alive(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        (root / "page").mkdir()
+        (root / "page" / "index.html").write_text("<!doctype html><title>t</title>", encoding="utf-8")
+        command = [sys.executable, "-m", "keepcool.pageserver", "--page-dir", str(root / "page"), "--title", "t"]
+        command += ["--kind", "verdict", "--project", str(root), "--answers", str(root / "answers.json")]
+        command += ["--home", str(root / "home"), "--linger-s", "0"]
+        plugin = Path(__file__).resolve().parent.parent / "plugin"
+        process = subprocess.Popen(command, cwd=plugin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (process.kill() if process.poll() is None else None, process.communicate()))
+        opened = json.loads(process.stdout.readline())  # type: ignore[union-attr]
+        port = int(opened["url"].rsplit(":", 1)[1].strip("/"))
+        stuck = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(stuck.close)
+        stuck.sendall(b"POST /api/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
+
+        def call(method: str, path: str, body: "dict | None" = None) -> "tuple[int, dict]":
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            self.addCleanup(connection.close)
+            data = None if body is None else json.dumps(body).encode()
+            connection.request(method, path, body=data, headers={"Content-Type": "application/json"} if body else {})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        code = call("GET", "/api/state")[1]["code"]
+        self.assertEqual(call("POST", "/api/cancel", {"code": code})[0], 200)
+        self.assertEqual(process.wait(15), 0)
+
+    def test_the_command_fails_if_the_page_file_never_gets_the_end(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        (root / "index.html").write_text("<!doctype html><title>t</title>", encoding="utf-8")
+        arguments = ["--page-dir", str(root), "--title", "t", "--kind", "verdict", "--project", str(root)]
+        arguments += ["--answers", str(root / "answers.json"), "--home", str(root / "home"), "--lifetime-s", "0", "--linger-s", "0"]
+        real_write = formats.write
+        written = []
+
+        def only_the_first_write_works(path: Any, kind: Any, data: dict) -> None:
+            if written:
+                raise PermissionError("the pages folder is locked")
+            written.append(path)
+            real_write(path, kind, data)
+
+        with mock.patch.object(formats, "write", side_effect=only_the_first_write_works), mock.patch.object(pageserver, "RECORD_WITHIN_S", 0):
+            with contextlib.redirect_stderr(io.StringIO()) as printed, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pageserver.main(arguments), 1)
+        self.assertIn("expired", printed.getvalue())
+        self.assertIn(str(written[0]), printed.getvalue())
 
     def test_the_command_refuses_times_that_would_never_end(self) -> None:
         folder = tempfile.TemporaryDirectory()
