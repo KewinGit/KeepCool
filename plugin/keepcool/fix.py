@@ -15,10 +15,11 @@ was made, which its origin says:
         makes a round of that one picture (or animation) with the origin it has, and opens its page, where the person marks it.
     python kc.py fix show --project . --round R
         after review collect: what is marked, where (in pixels), the words, and how it can be corrected.
-    python kc.py fix retouch --project . --round R --item I --images N [--prompt WORDS] [--negative WORDS] [--denoise 0.6]
-                             [--grow 24] [--feather 12] [--seed N] [--keep-server | --stop-server] [--home H]
+    python kc.py fix retouch --project . --round R --item I --images N [--prompt WORDS | --whole-prompt WORDS]
+                             [--negative WORDS | --whole-negative WORDS] [--denoise 0.6] [--grow 24] [--feather 12] [--seed N]
+                             [--keep-server | --stop-server] [--home H]
         draws the marked part again, N pictures (1 to 4), and makes the round that corrects R with them, which shows each next to
-        what it was.
+        what it was. --prompt and --negative add to the words the picture was made with; --whole-prompt and --whole-negative are used instead of them.
 
 The origin of a file is found by its SHA-256 among the items of the rounds and the approved pictures of the project; a file nobody
 knows has the origin {"from": "file", "path": ...}. The marks are of a picture of the round: places from 0 to 1 across it, as the
@@ -754,6 +755,8 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
             one["frame"] = frame
         if almost.get("text"):
             one["text"] = almost["text"]
+        if _drawn_by_comfy(origin):
+            one["words"] = {"prompt": origin["prompt"], "negative": origin.get("negative", "")}
         if almost.get("reasons"):
             one["reasons"] = almost["reasons"]
         if vote.get("marked"):
@@ -816,8 +819,14 @@ def _job(origin: dict, item_id: str, seed: int, prompt: str, negative: str, deno
     return {"item": item_id, "seed": seed, "prompt": prompt, "negative": negative, "parameters": parameters, "workflow": workflow}
 
 
-def _words(text: str, more: "str | None", which: str) -> str:
-    """The words with the new phrases added, none twice."""
+def _words(text: str, more: "str | None", whole: "str | None", which: str) -> str:
+    """The words with the new phrases added, none twice; or the whole new words, if they are given, instead of the old ones."""
+    if whole is not None:
+        if more is not None:
+            raise FixError(f"the {which} is either added to or written whole, not both.")
+        if not whole.strip():
+            raise FixError(f"the whole {which} is empty.")
+        return whole.strip()
     if not more:
         return text
     words = recipes._phrases(text)
@@ -834,6 +843,8 @@ def retouch(
     *,
     prompt: "str | None" = None,
     negative: "str | None" = None,
+    whole_prompt: "str | None" = None,
+    whole_negative: "str | None" = None,
     denoise: float = DEFAULT_DENOISE,
     grow: int = DEFAULT_GROW,
     feather: int = DEFAULT_FEATHER,
@@ -913,7 +924,7 @@ def retouch(
     workflow, found = recipes.load_workflow(root, "retouch")
     first = secrets.randbelow(2**32) if seed is None else seed
     seeds = [first + number for number in range(images)]
-    words, bad = _words(origin["prompt"], prompt, "prompt"), _words(origin.get("negative", ""), negative, "negative prompt")
+    words, bad = _words(origin["prompt"], prompt, whole_prompt, "prompt"), _words(origin.get("negative", ""), negative, whole_negative, "negative prompt")
     try:
         filled = recipes.fill(workflow, _job(origin, item_id, seeds[0], words, bad, denoise, "image.png", "mask.png", found))
     except recipes.RecipeError as error:
@@ -1023,13 +1034,13 @@ def _made_small(root: Path, work: Path, entries: "list[dict]", document: dict, i
     The chain is run with the settings the item had and the method it was made small with, and only if the project approves what it would run (as everywhere). A try that
     the chain refuses, or all of them if it cannot run, keeps the retouched large picture as its file, with "pixel_refused" saying why and a warning in the result. Outside
     the marks (grown by one small pixel) the new small picture is the old one if the two are the same size; if not, the new one is kept as it is and the result says so.
-    Returns {"made": [ids], "stitched": [ids], "kept_new": [{"item", "why"}], "refused": [{"item", "why"}]}.
+    Returns {"made": [ids], "stitched": [ids], "moved": [{"item", "why"}], "kept_new": [{"item", "why"}], "refused": [{"item", "why"}]}.
     """
     family, method = document["family"], job["method"]
     old_data = small.read_bytes()
     old = pictures.read(old_data)
     old_colour = pictures.colour_chunks(old_data)
-    report: dict = {"made": [], "stitched": [], "kept_new": [], "refused": []}
+    report: dict = {"made": [], "stitched": [], "moved": [], "kept_new": [], "refused": []}
     say(f"making {len(entries)} retouched large picture(s) small again")
     try:
         done = pixel.process(root, None, family, item["subject"], [work / "large" / f"{entry['id']}.png" for entry in entries], work / "chain", home, trust.allowed(root, Path(home) if home else None), method, settings=job["settings"])
@@ -1057,14 +1068,14 @@ def _made_small(root: Path, work: Path, entries: "list[dict]", document: dict, i
             new_data = pictures.write_png(_outside_marks(old, new, job["zone"]), old_colour)
             report["stitched"].append(entry["id"])
             if moved:
-                report["kept_new"].append({"item": entry["id"], "why": f"outside the marks it is the old small picture, but the subject is not at the same place as before ({', '.join(moved)} changed), so the join may show"})
+                report["moved"].append({"item": entry["id"], "why": f"outside the marks it is the old small picture, but the subject is not at the same place as before ({', '.join(moved)} changed), so the join may show"})
         else:
             report["kept_new"].append({"item": entry["id"], "why": f"the new small picture is {new.width} by {new.height} pixels and the old one {old.width} by {old.height} (the subject changed shape), so it is left as the chain made it and the part outside the marks is not the old one"})
         inside.write(root, work / "small" / name, new_data)
         entry["file"], entry["large"] = f"small/{name}", f"large/{name}"
         entry["origin"]["pixel"] = {**pixel.applied(job["settings"], family, method), "numbers": numbers}
         report["made"].append(entry["id"])
-    for each in report["kept_new"]:
+    for each in report["moved"] + report["kept_new"]:
         warnings.append(f"{each['item']}: {each['why']}")
     return report
 
@@ -1118,8 +1129,10 @@ def main(arguments: "list[str] | None" = None) -> int:
         if action == "retouch":
             one.add_argument("--item", required=True, help="the item marked almost right")
             one.add_argument("--images", type=int, required=True, help=f"how many pictures to draw, 1 to {MOST_IMAGES}")
-            one.add_argument("--prompt", help="words to add to the prompt")
-            one.add_argument("--negative", help="words to add to the negative prompt")
+            for name in ("prompt", "negative"):
+                words = one.add_mutually_exclusive_group()
+                words.add_argument(f"--{name}", help=f"words to add to the {name} the picture was made with")
+                words.add_argument(f"--whole-{name}", help=f"the {name} to use instead of the one the picture was made with")
             one.add_argument("--denoise", type=float, default=DEFAULT_DENOISE, help="how far the marked part may move from what it was, up to 1")
             one.add_argument("--grow", type=int, default=DEFAULT_GROW, help="pixels the marks are made larger by")
             one.add_argument("--feather", type=int, default=DEFAULT_FEATHER, help="pixels of soft edge round the marked part")
@@ -1137,7 +1150,8 @@ def main(arguments: "list[str] | None" = None) -> int:
             result = show(options.project, options.round, home)
         else:
             result = retouch(
-                options.project, options.round, options.item, options.images, prompt=options.prompt, negative=options.negative, denoise=options.denoise,
+                options.project, options.round, options.item, options.images, prompt=options.prompt, negative=options.negative,
+                whole_prompt=options.whole_prompt, whole_negative=options.whole_negative, denoise=options.denoise,
                 grow=options.grow, feather=options.feather, seed=options.seed, keep_server=False if options.stop_server else None, confirmed=options.yes_from_person, home=home,
             )
         print(json.dumps(result))

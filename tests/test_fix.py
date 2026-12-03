@@ -445,6 +445,21 @@ class Retouch(Voted):
         self.assertEqual((sampler["seed"], sampler["denoise"], sampler["steps"], sampler["cfg"]), (100, 0.5, 5, 7))
         self.assertEqual(workflow["1"]["inputs"]["ckpt_name"], "alpha.safetensors")
 
+    def test_whole_words_are_used_instead_of_the_ones_it_was_made_with(self) -> None:
+        self.make_round()
+        self.assertEqual(fix.show(self.project, "potions-01", self.home)["items"][0]["words"], {"prompt": "a red potion, flat colours", "negative": "photo"})
+        self.retouch(seed=100, whole_prompt=" a green potion, flat colours ", whole_negative="red")
+        workflow = self.sent()[0]
+        self.assertEqual((workflow["2"]["inputs"]["text"], workflow["3"]["inputs"]["text"]), ("a green potion, flat colours", "red"))
+        origin = self.round_of("potions-02")["items"][0]["origin"]
+        self.assertEqual((origin["prompt"], origin["negative"]), ("a green potion, flat colours", "red"))
+
+    def test_whole_words_that_are_empty_or_given_with_words_to_add_are_refused(self) -> None:
+        self.make_round()
+        self.refused("empty", whole_prompt="  ")
+        self.refused("not both", prompt="green", whole_prompt="a green potion")
+        self.refused("not both", negative="red", whole_negative="photo")
+
     def test_n_pictures_have_n_seeds_and_become_the_new_candidates_next_to_what_it_was(self) -> None:
         self.make_round()
         done = self.retouch(images=3, seed=50)
@@ -1213,8 +1228,10 @@ class Again(Voted):
         self.new_numbers = {**FIXED, "subject_box": [4, 2, 36, 23], "scale": 0.2619}
         done = self.retouch(seed=5)
         self.assertEqual(done["pixel"]["stitched"], ["potion"])
-        self.assertIn("subject_box", done["pixel"]["kept_new"][0]["why"])
-        self.assertIn("join may show", done["pixel"]["kept_new"][0]["why"])
+        self.assertEqual(done["pixel"]["kept_new"], [], "its part outside the marks is the old one")
+        self.assertIn("subject_box", done["pixel"]["moved"][0]["why"])
+        self.assertIn("join may show", done["pixel"]["moved"][0]["why"])
+        self.assertTrue(any("join may show" in text for text in done["warnings"]))
 
     def test_the_colour_information_of_the_small_picture_is_kept_when_the_old_one_is_put_together_with_the_new(self) -> None:
         self.make_large_round()
