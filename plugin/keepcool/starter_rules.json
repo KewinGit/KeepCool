@@ -1,0 +1,190 @@
+{
+  "format": "keepcool/starter",
+  "version": 1,
+  "rules": [
+    {
+      "key": "one-subject",
+      "text": {
+        "en": "One subject per image.",
+        "it": "Un solo soggetto per immagine."
+      },
+      "defect": {
+        "en": "two objects",
+        "it": "due oggetti"
+      },
+      "acts": {
+        "as": "prompt",
+        "prompt": "a single subject, centered",
+        "negative": "multiple subjects, two objects, group, duplicate, collage"
+      }
+    },
+    {
+      "key": "plain-background",
+      "text": {
+        "en": "Plain, flat background.",
+        "it": "Sfondo semplice e piatto, a tinta unita."
+      },
+      "defect": {
+        "en": "busy background",
+        "it": "sfondo complesso"
+      },
+      "acts": {
+        "as": "prompt",
+        "prompt": "plain flat solid color background",
+        "negative": "complex background, scenery, gradient background, texture, pattern"
+      }
+    },
+    {
+      "key": "no-ground-shadow",
+      "text": {
+        "en": "No shadow on the ground.",
+        "it": "Nessuna ombra sul terreno."
+      },
+      "defect": {
+        "en": "ground shadow",
+        "it": "ombra sul terreno"
+      },
+      "acts": {
+        "as": "prompt",
+        "prompt": "flat lighting",
+        "negative": "cast shadow, ground shadow, drop shadow, floor reflection"
+      }
+    },
+    {
+      "key": "no-text",
+      "text": {
+        "en": "No text or watermark.",
+        "it": "Nessun testo né filigrana."
+      },
+      "defect": {
+        "en": "text or watermark",
+        "it": "testo o filigrana"
+      },
+      "acts": {
+        "as": "prompt",
+        "negative": "text, letters, words, watermark, signature, logo, caption"
+      }
+    },
+    {
+      "key": "no-border",
+      "text": {
+        "en": "No border or frame.",
+        "it": "Nessun bordo né cornice."
+      },
+      "defect": {
+        "en": "border or frame",
+        "it": "bordo o cornice"
+      },
+      "acts": {
+        "as": "prompt",
+        "negative": "border, frame, picture frame, outline box, vignette"
+      }
+    },
+    {
+      "key": "whole-subject",
+      "text": {
+        "en": "The whole subject stays inside the frame, with a little room around it.",
+        "it": "Il soggetto sta tutto dentro l'inquadratura, con un po' di margine."
+      },
+      "defect": {
+        "en": "subject cut off",
+        "it": "soggetto tagliato"
+      },
+      "acts": {
+        "as": "prompt",
+        "prompt": "full subject in frame, entire object visible, margin around the subject",
+        "negative": "cropped, cut off, out of frame, partially visible"
+      }
+    },
+    {
+      "key": "same-view",
+      "text": {
+        "en": "Every image of a family is seen from the same point of view.",
+        "it": "Tutte le immagini di una famiglia sono viste dallo stesso punto di vista."
+      },
+      "defect": {
+        "en": "view changes inside a family",
+        "it": "punto di vista diverso nella famiglia"
+      },
+      "acts": {
+        "as": "guidance"
+      }
+    },
+    {
+      "key": "readable-outline",
+      "text": {
+        "en": "The outline stays readable when the image is shown small.",
+        "it": "Il contorno resta leggibile anche quando l'immagine è piccola."
+      },
+      "defect": {
+        "en": "outline lost at small size",
+        "it": "contorno illeggibile a dimensione ridotta"
+      },
+      "acts": {
+        "as": "prompt",
+        "prompt": "clean bold outline, strong silhouette, high contrast",
+        "negative": "blurry outline, thin broken lines, muddy edges, low contrast"
+      }
+    },
+    {
+      "key": "few-details",
+      "text": {
+        "en": "Few details, and only those that survive the reduction.",
+        "it": "Pochi dettagli, solo quelli che sopravvivono alla riduzione."
+      },
+      "defect": {
+        "en": "too many details",
+        "it": "troppi dettagli"
+      },
+      "acts": {
+        "as": "prompt",
+        "prompt": "simple shapes, minimal details, bold flat shading",
+        "negative": "intricate details, fine texture, noisy, cluttered, busy"
+      }
+    },
+    {
+      "key": "palette-colours",
+      "text": {
+        "en": "Colours come from the palette of the project.",
+        "it": "I colori vengono dalla palette del progetto."
+      },
+      "defect": {
+        "en": "colours outside the palette",
+        "it": "colori fuori palette"
+      },
+      "acts": {
+        "as": "guidance"
+      }
+    },
+    {
+      "key": "no-extra-limbs",
+      "text": {
+        "en": "No extra or missing limbs, fingers or tails.",
+        "it": "Nessun arto, dito o coda in più o in meno."
+      },
+      "defect": {
+        "en": "extra limbs",
+        "it": "arti in più"
+      },
+      "acts": {
+        "as": "prompt",
+        "prompt": "correct anatomy",
+        "negative": "extra limbs, extra arms, extra legs, extra fingers, missing limbs, deformed, malformed hands"
+      }
+    },
+    {
+      "key": "same-light",
+      "text": {
+        "en": "The light comes from the same direction in every image of a family.",
+        "it": "La luce arriva dalla stessa direzione in tutte le immagini di una famiglia."
+      },
+      "defect": {
+        "en": "light direction changes",
+        "it": "direzione della luce diversa"
+      },
+      "acts": {
+        "as": "guidance"
+      }
+    }
+  ]
+}

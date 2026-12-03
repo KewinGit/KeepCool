@@ -21,6 +21,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import secrets
 import shutil
 import time
@@ -134,6 +135,191 @@ def _local_address(document: dict) -> "str | None":
     return None if local else f'field "url" must be a plain http address on 127.0.0.1 or localhost, found {json.dumps(url)}'
 
 
+#: The states a rule goes through, the places it may hold, the ways it acts and where it comes from.
+RULE_STATES = ("proposed", "active", "rejected", "retired")
+RULE_LEVELS = ("project", "style", "family", "subject")
+RULE_ACTS = ("prompt", "check", "guidance")
+RULE_ORIGINS = ("rejects", "note", "guide", "starter", "history")
+
+#: The languages the texts of the starter rules, and the readable file of the rules, come in.
+LANGUAGES = ("en", "it")
+
+_RULE_ID = re.compile(r"r-[0-9]{3,}\Z")  # \Z and not $: $ would let a trailing newline through
+
+
+def _show(value: Any) -> str:
+    """A value as it stands in a message: JSON where it has a JSON form."""
+    try:
+        return json.dumps(value, ensure_ascii=False, default=repr)
+    except (ValueError, RecursionError):
+        return repr(value)
+
+
+def _has_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def scope_problems(scope: Any) -> list[str]:
+    """What is wrong with the scope of a rule, which says where it holds: the project, a style, a family or a subject."""
+    if not isinstance(scope, dict):
+        return [f'field "scope" must be an object, found {_spell(scope)}']
+    level = scope.get("level")
+    if level not in RULE_LEVELS:
+        return [f'field "scope" needs a "level", one of: {", ".join(RULE_LEVELS)}; found {_show(level)}']
+    problems = []
+    if level == "project":
+        if "name" in scope:
+            problems.append('field "scope" of the whole project has no "name"')
+    elif not _has_text(scope.get("name")):
+        problems.append(f'field "scope" needs a "name", the name of the {level}')
+    if level == "subject" and "family" in scope and not _has_text(scope["family"]):
+        problems.append('field "scope" has a "family" that is not a name')
+    return problems
+
+
+def acts_problems(acts: Any) -> list[str]:
+    """What is wrong with the way a rule acts: on the prompt, as a check by a command of the project, or as guidance."""
+    if not isinstance(acts, dict):
+        return [f'field "acts" must be an object, found {_spell(acts)}']
+    way = acts.get("as")
+    if way not in RULE_ACTS:
+        return [f'field "acts" needs an "as", one of: {", ".join(RULE_ACTS)}; found {_show(way)}']
+    problems = []
+    if way == "prompt":
+        for name in ("prompt", "negative"):
+            if name in acts and not isinstance(acts[name], str):
+                problems.append(f'field "acts": "{name}" must be a text, found {_spell(acts[name])}')
+        if not problems and not (_has_text(acts.get("prompt")) or _has_text(acts.get("negative"))):
+            problems.append('field "acts" as a prompt needs a prompt or a negative prompt with some text')
+    elif way == "check" and not _has_text(acts.get("command")):
+        problems.append('field "acts" as a check needs a "command": the name of a command in keepcool.json')
+    return problems
+
+
+def rule_problems(rule: Any) -> list[str]:
+    """Everything wrong with one rule, in words; empty if it is fine. See rules.py for what a rule is."""
+    if not isinstance(rule, dict):
+        return [f"a rule must be an object, found {_spell(rule)}"]
+    problems: list[str] = []
+    if "id" not in rule:
+        problems.append('field "id" is missing')
+    elif not (isinstance(rule["id"], str) and _RULE_ID.match(rule["id"])):
+        problems.append(f'field "id" must be "r-" and at least three digits, like "r-001", found {_show(rule["id"])}')
+    for name in ("text", "defect"):
+        if name not in rule:
+            problems.append(f'field "{name}" is missing')
+        elif not _has_text(rule[name]):
+            problems.append(f'field "{name}" must be a text with something in it, found {_show(rule[name])}')
+    for name, choices in (("state", RULE_STATES), ("origin", RULE_ORIGINS)):
+        if name not in rule:
+            problems.append(f'field "{name}" is missing')
+        elif rule[name] not in choices or not isinstance(rule[name], str):
+            problems.append(f'field "{name}" is {_show(rule[name])}, expected one of: {", ".join(choices)}')
+    for name, check in (("scope", scope_problems), ("acts", acts_problems)):
+        problems += check(rule[name]) if name in rule else [f'field "{name}" is missing']
+    if "evidence" in rule:
+        problems += _evidence_problems(rule["evidence"])
+    if "created" not in rule:
+        problems.append('field "created" is missing')
+    elif not _is_timestamp(rule["created"]):
+        problems.append(f'field "created" must be {_spell_type("timestamp")}, found {_show(rule["created"])}')
+    if "history" not in rule:
+        problems.append('field "history" is missing')
+    else:
+        problems += _history_problems(rule["history"])
+    return problems
+
+
+def _evidence_problems(evidence: Any) -> list[str]:
+    """The rejections a rule comes from: each one a round and an item of it, none twice."""
+    if not isinstance(evidence, list):
+        return [f'field "evidence" must be an array, found {_spell(evidence)}']
+    problems, seen = [], set()
+    for position, entry in enumerate(evidence):
+        where = f'field "evidence"[{position}]'
+        if not isinstance(entry, dict):
+            problems.append(f"{where} must be an object, found {_spell(entry)}")
+            continue
+        bad = [name for name in ("round", "item") if not _has_text(entry.get(name))]
+        problems += [f'{where} needs a "{name}", the name of a {"round" if name == "round" else "item of it"}' for name in bad]
+        if not bad:
+            key = (entry["round"], entry["item"])
+            if key in seen:
+                problems.append(f"{where} appears twice")
+            seen.add(key)
+    return problems
+
+
+def _history_problems(history: Any) -> list[str]:
+    if not isinstance(history, list):
+        return [f'field "history" must be an array, found {_spell(history)}']
+    problems = []
+    for position, line in enumerate(history):
+        where = f'field "history"[{position}]'
+        if not isinstance(line, dict):
+            problems.append(f"{where} must be an object, found {_spell(line)}")
+            continue
+        if not _is_timestamp(line.get("at")):
+            problems.append(f'{where} needs an "at", {_spell_type("timestamp")}, found {_show(line.get("at"))}')
+        if line.get("state") not in RULE_STATES or not isinstance(line.get("state"), str):
+            problems.append(f'{where} needs a "state", one of: {", ".join(RULE_STATES)}; found {_show(line.get("state"))}')
+        if "why" in line and not isinstance(line["why"], str):
+            problems.append(f'{where}: "why" must be a text, found {_spell(line["why"])}')
+    return problems
+
+
+def _label(position: int, name: Any, usable: bool) -> str:
+    """How a message names a rule: by its id (or key) if that is usable, else by its place in the list."""
+    return _show(name) if usable else f'"rules"[{position}]'
+
+
+def _twice(found: "dict[Any, list[int]]", noun: str) -> list[str]:
+    return [
+        f'{noun} {_show(name)} is used {"twice" if len(places) == 2 else f"{len(places)} times"}, in '
+        + " and ".join(f'"rules"[{place}]' for place in places)
+        for name, places in found.items()
+        if len(places) > 1
+    ]
+
+
+def rules_problem(document: dict) -> "str | None":
+    """Each rule is sound and no two have the same id."""
+    problems, ids = [], {}
+    for position, rule in enumerate(document["rules"]):
+        identifier = rule.get("id") if isinstance(rule, dict) else None
+        found = rule_problems(rule)
+        if found:
+            problems.append(f"rule {_label(position, identifier, isinstance(identifier, str) and bool(_RULE_ID.match(identifier)))}: " + "; ".join(found))
+        if isinstance(rule, dict) and isinstance(rule.get("id"), str):
+            ids.setdefault(rule["id"], []).append(position)
+    problems += _twice(ids, "rule id")
+    return "; ".join(problems) or None
+
+
+def _starter_problem(document: dict) -> "str | None":
+    """Each starter rule has a key, its texts in every language and a way to act; no key twice."""
+    problems, keys = [], {}
+    for position, rule in enumerate(document["rules"]):
+        found = []
+        if not _has_text(rule.get("key")):
+            found.append('field "key" is missing: it names the rule, like "plain-background"')
+        else:
+            keys.setdefault(rule["key"], []).append(position)
+        for name in ("text", "defect"):
+            value = rule.get(name)
+            if not isinstance(value, dict):
+                found.append(f'field "{name}" must be an object with one text per language, found {_spell(value)}')
+                continue
+            found += [f'field "{name}" needs a text in "{language}"' for language in LANGUAGES if not _has_text(value.get(language))]
+        found += acts_problems(rule.get("acts"))
+        if "scope" in rule:
+            found += scope_problems(rule["scope"])
+        if found:
+            problems.append(f"starter rule {_label(position, rule.get('key'), _has_text(rule.get('key')))}: " + "; ".join(found))
+    problems += _twice(keys, "starter key")
+    return "; ".join(problems) or None
+
+
 KINDS: dict[str, Kind] = {
     kind.name: kind
     for kind in (
@@ -165,7 +351,9 @@ KINDS: dict[str, Kind] = {
             object_lists=("commands",),
         ),
         # keepcool/rules.json in the project: the only source of the rules.
-        Kind("rules", 1, required={"rules": "array"}, object_lists=("rules",)),
+        Kind("rules", 1, required={"rules": "array"}, object_lists=("rules",), check=rules_problem),
+        # starter_rules.json in the plugin: rules for people who start a project, each with its texts in every language.
+        Kind("starter", 1, required={"rules": "array"}, object_lists=("rules",), check=_starter_problem),
         # keepcool/scenes/<name>.json in the project: where an item is seen next to the graphics that exist already.
         Kind(
             "scene",

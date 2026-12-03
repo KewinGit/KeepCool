@@ -34,7 +34,6 @@ SAMPLES = {
     },
     "approved": {"commands": [{"project": "/work/game", "run": ["python", "draw.py"], "cwd": ".", "state": "approved", "at": "2026-01-31T09:30:00Z"}]},
     "trustview": {"title": "Commands to approve", "project": "game", "folder": "/work/game", "language": "en", "commands": [{"key": "c1", "run": ["python", "draw.py"]}]},
-    "rules": {"rules": [{"id": "r-001", "text": "One subject per image.", "state": "active"}]},
     "scene": {
         "type": "image",
         "file": "art/meadow.png",
@@ -46,6 +45,32 @@ SAMPLES = {
         "position": 1,
         "gap": 4,
         "command": "draw-in-meadow",
+    },
+    "rules": {
+        "rules": [
+            {
+                "id": "r-001",
+                "text": "One subject per image.",
+                "state": "active",
+                "scope": {"level": "style", "name": "icons-16"},
+                "acts": {"as": "prompt", "prompt": "a single subject", "negative": "two subjects"},
+                "defect": "two objects",
+                "evidence": [{"round": "potions-02", "item": "red-potion-1"}],
+                "origin": "rejects",
+                "created": "2026-01-31T09:00:00Z",
+                "history": [{"at": "2026-01-31T09:00:00Z", "state": "active", "why": "confirmed"}],
+            }
+        ]
+    },
+    "starter": {
+        "rules": [
+            {
+                "key": "plain-background",
+                "text": {"en": "A plain, flat background.", "it": "Uno sfondo semplice e piatto."},
+                "defect": {"en": "busy background", "it": "sfondo complesso"},
+                "acts": {"as": "prompt", "prompt": "plain flat background", "negative": "busy background"},
+            }
+        ]
     },
     "round": {
         "round": "potions-02",
@@ -333,6 +358,46 @@ class Fields(Case):
         del document["round"]
         self.put(document)
         self.refused("votes", '"round" is missing', '"kind"', '"items"')
+
+
+class StarterKind(Case):
+    def starter(self, **changes: object) -> dict:
+        made = {**SAMPLES["starter"]["rules"][0], **changes}
+        return {k: v for k, v in made.items() if v is not None}
+
+    def test_a_starter_rule_that_is_malformed_is_refused_and_named(self) -> None:
+        refusals = [
+            ({"key": None}, '"key"'), ({"key": ""}, '"key"'), ({"key": 3}, '"key"'),
+            ({"text": None}, '"text"'), ({"text": "A plain background."}, '"text"'),
+            ({"text": {"en": "A plain background."}}, '"it"'), ({"text": {"it": "Uno sfondo."}}, '"en"'),
+            ({"text": {"en": "", "it": "Uno sfondo."}}, '"en"'), ({"text": {"en": "x", "it": 4}}, '"it"'),
+            ({"defect": None}, '"defect"'), ({"defect": {"en": "busy background"}}, '"it"'),
+            ({"acts": None}, '"acts"'), ({"acts": {"as": "magic"}}, '"as"'), ({"acts": {"as": "prompt"}}, "prompt or a negative"),
+            ({"scope": {"level": "style"}}, '"name"'),
+        ]
+        for change, fragment in refusals:
+            with self.subTest(change=change):
+                self.put(self.stored("starter", rules=[self.starter(**change)]))
+                self.refused("starter", '"plain-background"' if change.get("key", "x") == "x" else "rules", fragment)
+
+    def test_two_starter_rules_cannot_share_a_key(self) -> None:
+        self.put(self.stored("starter", rules=[self.starter(), self.starter()]))
+        self.refused("starter", '"plain-background"', "twice")
+
+    def test_every_kind_of_acts_and_a_scope_are_accepted(self) -> None:
+        for acts in ({"as": "guidance"}, {"as": "prompt", "negative": "shadow"}, {"as": "check", "command": "two-objects"}):
+            with self.subTest(acts=acts):
+                formats.write(self.path, "starter", {"rules": [self.starter(acts=acts, scope={"level": "family", "name": "potions"})]})
+
+
+class RulesKind(Case):
+    def test_a_rule_without_its_other_fields_is_refused_when_read(self) -> None:
+        self.put(self.stored("rules", rules=[{"id": "r-001", "text": "One subject per image.", "state": "active"}]))
+        self.refused("rules", '"r-001"', '"scope"', '"acts"', '"defect"', '"origin"')
+
+    def test_the_sample_rule_is_read_back_as_it_was_written(self) -> None:
+        formats.write(self.path, "rules", SAMPLES["rules"])
+        self.assertEqual(formats.read(self.path, "rules")["rules"], SAMPLES["rules"]["rules"])
 
 
 class Writing(Case):
