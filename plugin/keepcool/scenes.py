@@ -22,18 +22,18 @@ Standard library only.
 
 from __future__ import annotations
 
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Callable
 
-from . import formats, pictures, rounds, votes
+from . import formats, inside, pictures, rounds, votes
 from .rounds import RoundError
 
 
 def places(project: "str | Path", folder: "str | Path", allowed: "Callable[[dict], bool]" = lambda command: False) -> dict:
     """Where each item of a round is shown, by its id, ready for the page. Items without a scene are not there."""
-    project, folder = Path(project).resolve(), Path(folder).resolve()
+    project = Path(project).resolve()
+    folder = inside.place(project, folder)
     document = rounds.read(folder)
     path = project / "keepcool" / "keepcool.json"
     config = formats.read(path, "config") if path.is_file() else {}
@@ -105,29 +105,27 @@ def _drawn(name: str, scene: dict, items: "list[dict]", project: Path, folder: P
             for suffix in (".png", ".gif"):
                 path = out / f"{item['id']}{suffix}"
                 if path.is_file() and not path.is_symlink():
-                    found[item["id"]] = _kept(path, folder / "places" / name, item["id"], folder)
+                    found[item["id"]] = _kept(path, folder / "places" / name, item["id"], folder, project)
                     break
     return found
 
 
-def _kept(path: Path, target: Path, identifier: str, folder: Path) -> dict:
+def _kept(path: Path, target: Path, identifier: str, folder: Path, project: Path) -> dict:
     """A drawn file, copied into the round. A GIF that moves is taken apart, like everywhere else."""
     data = path.read_bytes()
     if pictures.kind_of(data[:2048]) != path.suffix[1:]:
         raise RoundError(f"{path.name}: the name says {path.suffix[1:]}, the content does not")
-    target.mkdir(parents=True, exist_ok=True)
     try:
         frames = pictures.read_gif(data) if path.suffix == ".gif" else []
     except pictures.PictureError as error:
         raise RoundError(f"{path.name}: {error}") from None
-    (target / path.name).write_bytes(data)
+    inside.write(project, target / path.name, data)
     place: dict = {"type": "drawn", "file": (target / path.name).relative_to(folder).as_posix()}
     if len(frames) > 1:
         place["frames"] = []
-        (target / identifier).mkdir(exist_ok=True)
         for position, (picture, ms) in enumerate(frames):
             one = target / identifier / f"{position:03d}.png"
-            one.write_bytes(pictures.write_png(picture))
+            inside.write(project, one, pictures.write_png(picture))
             place["frames"].append({"file": one.relative_to(folder).as_posix(), "ms": ms})
     return place
 
@@ -146,6 +144,5 @@ def _copied(name: str, file: str, project: Path, folder: Path) -> str:
         if pictures.kind_of(opened.read(2048)) != kind[0]:
             raise RoundError(f"{file}: the name says {kind[0]}, the content does not")
     target = folder / "places" / name / f"{rounds.slug(path.relative_to(project).with_suffix('').as_posix())}{path.suffix.lower()}"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(path, target)
+    inside.copy(project, path, target)
     return target.relative_to(folder).as_posix()

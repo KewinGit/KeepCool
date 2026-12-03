@@ -44,7 +44,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import formats, rounds, rules, trust
+from . import formats, inside, rounds, rules, trust
 
 #: The longest text of a mark, in characters.
 MOST_TEXT = 300
@@ -109,7 +109,7 @@ def run(project: "str | Path", round_name: str, allowed: "Callable[[dict], bool]
     known = {item["id"]: item for item in document["items"]}
     done = [_one(project, folder, rule, declared, known, allowed) for rule in holding(project, round_name) if rule["how"] == "check"]
     outcome = {"round": round_name, "at": formats.timestamp(), "checks": done}
-    formats.write(folder / "checks.json", "checks", outcome)
+    formats.write(inside.place(project, folder / "checks.json"), "checks", outcome)
     return outcome
 
 

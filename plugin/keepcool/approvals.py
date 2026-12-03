@@ -49,7 +49,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import formats, locks, rounds, trust
+from . import formats, inside, locks, rounds, trust
 
 #: A product.json larger than this is not read.
 _LONGEST_PRODUCT = 1_000_000
@@ -100,7 +100,7 @@ def _load(project: Path) -> dict:
 
 
 def _approved_folder(project: Path, config: dict) -> Path:
-    """keepcool/approved, or where "folders" says: a folder inside the project, links followed, that is not for something else."""
+    """keepcool/approved, or where "folders" says: a folder inside the project, with no link on the way, that is not for something else."""
     where = config.get("folders", {}).get("approved", "keepcool/approved")
 
     def refused(why: str) -> ApprovalError:
@@ -111,13 +111,15 @@ def _approved_folder(project: Path, config: dict) -> Path:
     parts = [part for part in where.replace("\\", "/").split("/") if part not in ("", ".")]
     if not parts:
         raise refused("it must not be the whole project")
-    if ".git" in (part.lower() for part in parts):
-        raise refused("it must not be inside the folder of git")
-    folder = (project / Path(*parts)).resolve()
-    if not folder.is_relative_to(project) or folder == project:
-        raise refused("it leads out of the project, or is the project itself")
+    try:
+        folder = inside.place(project, project / Path(*parts)).resolve()
+    except inside.Outside as error:
+        raise refused(str(error).rstrip(".")) from None
+    here = [part.casefold() for part in folder.relative_to(project).parts]
+    if here == ["keepcool"]:  # a family called "rounds" would go among the rounds
+        raise refused("keepcool itself is not where pictures are kept: name a folder of their own in it")
     for kept_apart in ("rounds", "votes"):
-        if folder.is_relative_to((project / "keepcool" / kept_apart).resolve()):
+        if here[:2] == ["keepcool", kept_apart]:
             raise refused(f"keepcool/{kept_apart} is not where pictures are kept")
     return folder
 
@@ -162,10 +164,10 @@ def store(project: "str | Path", round_name: str) -> dict:
     document = rounds.read(folder)
     if document["round"] != round_name:
         raise ApprovalError(f'{folder / "round.json"} is the round "{document["round"]}", not "{round_name}".')
-    registry = _registry_path(project)
+    registry = inside.place(project, _registry_path(project))
     registry.parent.mkdir(parents=True, exist_ok=True)
     with locks.alone(registry):
-        _clear_stages(root)
+        _clear_stages(project, root)
         found = _load(project)
         done = {(entry["round"], entry["item"]): entry["id"] for entry in found["approved"]}
         taken = {entry["id"] for entry in found["approved"]}
@@ -187,7 +189,7 @@ def store(project: "str | Path", round_name: str) -> dict:
                 family = rounds.slug(document["family"]) or "family"
                 target, entry_id = _free_place(root, family, plan, taken)
                 if plan["adopt"] is None:  # otherwise the folder is there already, with exactly these files
-                    stage = root / family / f"{_STAGE}{secrets.token_hex(6)}{_STAGE_END}"
+                    stage = inside.place(project, root / family / f"{_STAGE}{secrets.token_hex(6)}{_STAGE_END}")
                     for source, name in plan["copies"]:
                         _copy_file(source, stage / name)
                     _publish(stage, target)
@@ -275,7 +277,7 @@ def _free_place(root: Path, family: str, plan: dict, taken: "set[str]") -> "tupl
 
 def _holds_exactly(folder: Path, copies: "list[tuple[Path, str]]") -> bool:
     """Whether a folder that is there already has these files, byte for byte, and nothing else."""
-    if folder.is_symlink() or not folder.is_dir():
+    if inside.is_link(folder) or not folder.is_dir():
         return False
     try:
         there = {path.relative_to(folder).as_posix() for path in folder.rglob("*") if not path.is_dir() or path.is_symlink()}
@@ -293,7 +295,7 @@ def _entry(project: Path, target: Path, entry_id: str, document: dict, vote: dic
     for name, value in plan["files"].items():
         files[name] = [{**frame, "file": f"{where}/{frame['file']}"} for frame in value] if name == "frames" else f"{where}/{value}"
     item = plan["item"]
-    entry = {"id": entry_id, "family": document["family"], "subject": item["subject"], "type": item["type"], "round": document["round"], "item": plan["id"], "files": files}
+    entry = {"id": entry_id, "family": document["family"] if document["family"].strip() else "family", "subject": item["subject"], "type": item["type"], "round": document["round"], "item": plan["id"], "files": files}
     if plan["origin"]:
         entry["origin"] = plan["origin"]
     entry["approved"] = formats.timestamp()
@@ -321,11 +323,12 @@ def _forget(folder: Path) -> None:
     rounds._remove_tree(folder)
 
 
-def _clear_stages(root: Path) -> None:
-    """Removes the folders that a run that was stopped left half copied. Only the ones this module names are touched."""
+def _clear_stages(project: Path, root: Path) -> None:
+    """Removes the folders that a run that was stopped left half copied. Only the ones this module names are touched, and none through a link."""
     for old in root.glob(f"*/{_STAGE}*{_STAGE_END}"):
-        if old.is_dir() and not old.is_symlink():
-            _forget(old)
+        with contextlib.suppress(inside.Outside):
+            if inside.place(project, old).is_dir():
+                _forget(old)
 
 
 # Listing
@@ -370,30 +373,37 @@ def carry(project: "str | Path", ids: "list[str]", allowed: "Callable[[dict], bo
         raise ApprovalError(f"the hook {name!r}: {error}") from None
     if not allowed(command):
         raise NotApproved(f'the hook {name!r} has not been approved on this machine: ask the person first (python kc.py trust ask --name {name}), then carry again.')
+    inside.place(project, _registry_path(project))  # before any hook runs: what it does must be written down
     by_id = {entry["id"]: entry for entry in _load(project)["approved"]}
     answer: dict = {"carried": [], "problems": []}
-    products: "dict[str, list[str]]" = {}
     _clear_work(project)
     for identifier in ids:
         try:
             if identifier not in by_id:
                 raise _Problem("no entry has this id")
-            products[identifier] = _carry_one(project, command, allowed, by_id[identifier])
-        except (_Problem, rounds.RoundError, OSError) as error:
+            paths = _carry_one(project, command, allowed, by_id[identifier])
+            try:
+                # Each one at once: the next hook may fail in any way, or be stopped, and this one has run.
+                product = _write_down(project, identifier, paths)
+            except (OSError, ValueError) as error:
+                raise _Problem(f"the hook ran, but what it did could not be written down: {error}") from None
+            answer["carried"].append({"id": identifier, "product": product})
+        except (OSError, ValueError, RuntimeError) as error:  # FormatError, RoundError and _Problem are ValueErrors
             answer["problems"].append({"id": identifier, "problem": str(error)})
-    if products:
-        registry = _registry_path(project)
-        with locks.alone(registry):
-            found = _load(project)
-            for entry in found["approved"]:
-                if entry["id"] in products:
-                    entry["product"] = _newer(entry.get("product"), products[entry["id"]])
-                    answer["carried"].append({"id": entry["id"], "product": entry["product"]})
-            gone = set(products) - {item["id"] for item in answer["carried"]}
-            answer["problems"] += [{"id": identifier, "problem": "the entry went from the registry while the hook ran"} for identifier in sorted(gone)]
-            formats.write(registry, "registry", found)
-        answer["carried"].sort(key=lambda item: ids.index(item["id"]))
     return answer
+
+
+def _write_down(project: Path, identifier: str, paths: "list[str]") -> dict:
+    """Puts what a hook made of an entry into the registry, as it is now. The product the entry has then."""
+    registry = inside.place(project, _registry_path(project))
+    with locks.alone(registry):
+        found = _load(project)
+        entry = next((entry for entry in found["approved"] if entry["id"] == identifier), None)
+        if entry is None:
+            raise _Problem("the entry went from the registry meanwhile")
+        entry["product"] = _newer(entry.get("product"), paths)
+        formats.write(registry, "registry", found)
+    return entry["product"]
 
 
 def _newer(old: Any, paths: "list[str]") -> dict:
@@ -413,7 +423,7 @@ def _carry_one(project: Path, command: dict, allowed: "Callable[[dict], bool]", 
         paths = [_file_in(project, frame["file"]) for frame in files["frames"]]
         main = paths[0].parent
     large = _file_in(project, files["large"]) if "large" in files else None
-    work = project / "keepcool" / f".carrying-{secrets.token_hex(8)}"
+    work = inside.place(project, project / "keepcool" / f".carrying-{secrets.token_hex(8)}")
     work.mkdir(parents=True)
     try:
         rounds.run_command(command, project, work, allowed, file=str(main), large=str(large or ""), id=entry["id"], subject=entry["subject"], family=entry["family"])
@@ -427,7 +437,7 @@ def _clear_work(project: Path) -> None:
     limit = time.time() - rounds.OLD_WORK_S
     for old in (project / "keepcool").glob(".carrying-*"):
         with contextlib.suppress(OSError):
-            if old.is_dir() and not old.is_symlink() and old.stat().st_mtime < limit:
+            if old.is_dir() and not inside.is_link(old) and old.stat().st_mtime < limit:
                 _forget(old)
 
 
@@ -435,11 +445,11 @@ def _product(project: Path, path: Path) -> "list[str]":
     """What the hook said it made: the paths of its product.json, each inside the project and there. None given is none made."""
     if not path.is_file():
         return []
+    if path.stat().st_size > _LONGEST_PRODUCT:
+        raise _Problem("product.json is too large")
     try:
-        if path.stat().st_size > _LONGEST_PRODUCT:
-            raise _Problem("product.json is too large")
         said = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (ValueError, OSError):
+    except (ValueError, RecursionError, OSError):
         raise _Problem('product.json is not JSON like {"paths": ["where/it/went.png"]}') from None
     paths = said.get("paths", []) if isinstance(said, dict) else None
     if not isinstance(paths, list) or not all(isinstance(one, str) for one in paths):
@@ -447,7 +457,10 @@ def _product(project: Path, path: Path) -> "list[str]":
     kept = []
     for one in paths:
         _file_in(project, one)
-        kept.append("/".join(part for part in one.replace("\\", "/").split("/") if part not in ("", ".")))
+        name = "/".join(part for part in one.replace("\\", "/").split("/") if part not in ("", "."))
+        if not name:
+            raise _Problem(f"{one!r}: this is the project itself, not something in it")
+        kept.append(name)
     return kept
 
 

@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from keepcool import formats, rules, setup
+from keepcool import approvals, formats, locks, rules, setup, votes
+
+from .links_for_tests import junction
+from .pictures_for_tests import RED, png
 
 ROOT = Path(__file__).resolve().parent.parent
 DOOR = ROOT / "plugin" / "kc.py"
@@ -168,6 +171,12 @@ class Create(Case):
         with self.assertRaises(formats.FormatError):
             setup.create(self.project, home=self.home)
         self.assertEqual((snapshot(self.project), self.home.exists()), before)
+
+    def test_while_another_setup_of_the_project_is_at_work_it_waits(self) -> None:
+        self.keepcool.mkdir()
+        with locks.alone(self.keepcool / "keepcool.json"), mock.patch.object(locks, "WAIT_S", 0.2), self.assertRaises(locks.Busy):
+            setup.create(self.project, home=self.home)
+        self.assertEqual(list(self.keepcool.iterdir()), [])
 
     def test_rules_that_cannot_be_read_stop_it_with_nothing_written(self) -> None:
         self.keepcool.mkdir()
@@ -440,14 +449,50 @@ class Weight(Case):
         found = self.weight()
         self.assertEqual((found["potions-01"]["open"], found["potions-02"]["open"]), (False, True))
 
-    def test_pages_that_cannot_be_read_are_passed_over(self) -> None:
+    def test_a_page_that_cannot_be_read_may_be_the_page_of_any_round_and_keeps_them_all(self) -> None:
         self.make_round("potions-01")
         self.vote("potions-01")
         (self.home / "pages").mkdir(parents=True)
-        (self.home / "pages" / "p-broken.json").write_text("{", encoding="utf-8")
-        (self.home / "pages" / "p-list.json").write_text("[]", encoding="utf-8")
-        (self.home / "pages" / "p-folder.json").mkdir()
+        (self.home / "pages" / "p-folder.json").mkdir()  # not a page file at all
         self.assertTrue(self.weight()["potions-01"]["cleanable"])
+        for content in ("{", "[]"):
+            with self.subTest(content=content):
+                (self.home / "pages" / "p-broken.json").write_text(content, encoding="utf-8")
+                entry = self.weight()["potions-01"]
+                self.assertFalse(entry["cleanable"])
+                self.assertIn("p-broken.json", entry["why_not"])
+                with self.assertRaisesRegex(setup.SetupError, "p-broken.json"):
+                    setup.clean(self.project, ["potions-01"], home=self.home, now=NOW)
+
+    def test_a_page_whose_project_is_written_in_another_way_keeps_the_round_too(self) -> None:
+        self.make_round("potions-01")
+        self.vote("potions-01")
+        self.page("potions-01", "open", project=self.root / "game" / ".." / "game")
+        self.assertFalse(self.weight()["potions-01"]["cleanable"])
+
+    def test_a_round_with_something_approved_is_kept_until_that_is_in_the_registry(self) -> None:
+        folder = self.make_round("potions-01", pictures={"red.png": 1, "blue.png": 1})
+        for name in ("red", "blue"):
+            (folder / f"{name}.png").write_bytes(png(RED))
+        items = [{"id": name, "type": "image", "subject": name, "file": f"{name}.png"} for name in ("red", "blue")]
+        formats.write(folder / "round.json", "round", {**formats.read(folder / "round.json", "round"), "items": items})
+        formats.write(folder / "answers.json", "answers", {"page": "p", "sent": "2026-01-02T00:00:00Z", "answers": {"round": "potions-01", "items": [{"id": name, "choice": "like", "approved": True} for name in ("red", "blue")]}})
+        votes.write(self.project, folder)
+        entry = self.weight()["potions-01"]
+        self.assertEqual((entry["voted"], entry["cleanable"]), (True, False))
+        self.assertIn("approve store", entry["why_not"])
+        before = snapshot(self.project)
+        with self.assertRaisesRegex(setup.SetupError, "approve store"):
+            setup.clean(self.project, ["potions-01"], home=self.home, now=NOW)
+        self.assertEqual(snapshot(self.project), before)
+        approvals.store(self.project, "potions-01")
+        self.assertTrue(self.weight()["potions-01"]["cleanable"])
+        registry = self.keepcool / "registry.json"
+        document = formats.read(registry, "registry")
+        formats.write(registry, "registry", {**document, "approved": document["approved"][:1]})
+        self.assertIn("1 approved", self.weight()["potions-01"]["why_not"])
+        registry.write_text("{", encoding="utf-8")
+        self.assertIn("registry.json", self.weight()["potions-01"]["why_not"])
 
     def test_a_round_that_a_later_round_corrects_is_kept_until_that_one_is_voted(self) -> None:
         self.make_round("potions-01")
@@ -520,6 +565,16 @@ class Weight(Case):
         self.rounds.mkdir(parents=True)
         link_dir(self.rounds / "potions-01", outside)
         self.assertEqual(self.weight(), {})
+
+    def test_a_junction_in_place_of_a_round_is_not_a_round(self) -> None:
+        outside = self.make_round("potions-01")
+        self.vote("potions-01")
+        shutil.move(outside, self.root / "outside")
+        junction(self.root / "outside", self.rounds / "potions-01")
+        self.assertEqual(self.weight(), {})
+        with self.assertRaises(setup.SetupError):
+            setup.clean(self.project, ["potions-01"], home=self.home, now=NOW)
+        self.assertTrue((self.root / "outside" / "round.json").is_file())
 
     def test_a_link_in_place_of_the_rounds_folder_is_not_followed(self) -> None:
         outside = self.root / "outside"
@@ -730,6 +785,91 @@ class Clean(Case):
         with mock.patch.object(setup.os, "rename", flaky), self.assertRaises(setup.SetupError):
             setup.clean(self.project, ["potions-01", "potions-02", "potions-03"], home=self.home, now=NOW)
         self.assertEqual(snapshot(self.project), before)
+
+    def test_a_second_clean_does_not_delete_what_the_first_is_about_to_put_back(self) -> None:
+        self.done("potions-01", "potions-02")
+        real, calls, second = os.rename, [], []
+
+        def clean() -> None:
+            try:
+                second.append(setup.clean(self.project, [], home=self.home, now=NOW))
+            except OSError as error:
+                second.append(error)
+
+        def flaky(source: Any, target: Any) -> None:
+            calls.append(source)
+            if len(calls) == 2:
+                thread = threading.Thread(target=clean)
+                thread.start()
+                thread.join(30)
+                raise PermissionError("in use")
+            real(source, target)
+
+        before = snapshot(self.project)
+        with mock.patch.object(locks, "WAIT_S", 0.2), mock.patch.object(setup.os, "rename", flaky), self.assertRaisesRegex(setup.SetupError, "nothing was deleted"):
+            setup.clean(self.project, ["potions-01", "potions-02"], home=self.home, now=NOW)
+        self.assertEqual(snapshot(self.project), before)
+        self.assertIsInstance(second[0], locks.Busy)
+
+    def test_a_round_that_could_not_be_put_back_is_put_back_by_the_next_clean(self) -> None:
+        self.done("potions-01", "potions-02")
+        before = snapshot(self.project)
+        real, calls = os.rename, []
+
+        def stuck(source: Any, target: Any) -> None:
+            calls.append(source)
+            if len(calls) >= 2:
+                raise PermissionError("in use")
+            real(source, target)
+
+        with mock.patch.object(setup.os, "rename", stuck), self.assertRaisesRegex(setup.SetupError, "potions-01 could not be put back"):
+            setup.clean(self.project, ["potions-01", "potions-02"], home=self.home, now=NOW)
+        self.assertEqual(list(self.weight()), ["potions-02"])
+        done = setup.clean(self.project, [], home=self.home, now=NOW)
+        self.assertEqual((done["cleaned"], done["leftovers"]), ([], 0))
+        self.assertEqual(snapshot(self.project), before)
+
+    def test_a_round_set_aside_stays_aside_if_its_name_is_taken_now(self) -> None:
+        self.done("potions-01")
+        (self.rounds / "potions-02").mkdir()  # an empty folder is a place that is taken too
+        for name in ("potions-01", "potions-02"):
+            (self.rounds / ".aside-abc" / name).mkdir(parents=True)
+            (self.rounds / ".aside-abc" / name / "x.png").write_bytes(b"x")
+        before = snapshot(self.project)
+        self.assertEqual(setup.clean(self.project, [], home=self.home, now=NOW)["leftovers"], 1)
+        self.assertEqual(snapshot(self.project), before)
+
+    def test_the_rounds_are_all_condemned_in_one_step(self) -> None:
+        self.done("potions-01", "potions-02")
+        before = snapshot(self.project)
+        real, calls = os.rename, []
+
+        def last(source: Any, target: Any) -> None:
+            calls.append(source)
+            if len(calls) == 3:
+                raise PermissionError("in use")
+            real(source, target)
+
+        with mock.patch.object(setup.os, "rename", last), self.assertRaisesRegex(setup.SetupError, "nothing was deleted"):
+            setup.clean(self.project, ["potions-01", "potions-02"], home=self.home, now=NOW)
+        self.assertEqual(snapshot(self.project), before)
+
+    def test_the_permissions_of_what_a_link_leads_to_are_not_changed(self) -> None:
+        self.done("potions-01")
+        outside = self.root / "outside"
+        outside.mkdir()
+        link_dir(self.rounds / "potions-01" / "link", outside)
+        changed: "list[str]" = []
+        real = os.unlink
+
+        def refusing(path: Any, **more: Any) -> None:
+            if os.path.basename(path) == "link":
+                raise PermissionError("refused")
+            real(path, **more)
+
+        with mock.patch.object(setup.os, "unlink", refusing), mock.patch.object(setup.os, "rmdir", side_effect=PermissionError("refused")), mock.patch.object(setup.os, "chmod", lambda path, mode: changed.append(os.path.basename(path))):
+            setup.clean(self.project, ["potions-01"], home=self.home, now=NOW)
+        self.assertNotIn("link", changed)
 
     def test_deep_folders_are_walked_without_recursion(self) -> None:
         folder = self.make_round("potions-01", pictures={"x.png": 1})

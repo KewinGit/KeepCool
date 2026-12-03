@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import formats, pictures, rounds
+from . import formats, inside, pictures, rounds
 
 CHOICES = ("like", "reject", "almost")
 LONGEST_TEXT = 4000
@@ -46,12 +46,16 @@ def is_name(name: Any) -> bool:
 
 
 def _refuse_names(document: dict) -> None:
-    """The round file may have been written by hand: its names stay out of paths unless they are plain, and its frames are lists of files."""
+    """The round file may have been written by hand: its names stay out of paths unless they are plain, none is there twice, and its frames are lists of files."""
     if not is_name(document["round"]):
         raise VotesError(f"{document['round']!r} is not the name of a round: lowercase letters, digits and dashes.")
+    seen: "set[str]" = set()
     for item in document["items"]:
         if not is_name(item.get("id")):
             raise VotesError(f"{item.get('id')!r} is not the id of an item: lowercase letters, digits and dashes.")
+        if item["id"] in seen:
+            raise VotesError(f"{item['id']!r} is the id of an item twice in this round.")
+        seen.add(item["id"])
         frames = item.get("frames", [])
         if not isinstance(frames, list) or not all(isinstance(frame, dict) and isinstance(frame.get("file"), str) for frame in frames):
             raise VotesError(f"the item {item['id']!r} has frames that are not a list of files.")
@@ -59,12 +63,13 @@ def _refuse_names(document: dict) -> None:
 
 def write(project: "str | Path", folder: "str | Path", answers_file: "str | Path | None" = None) -> Path:
     """Writes the votes of a round from its answers. FileExistsError if the round has been voted already."""
-    project, folder = Path(project).resolve(), Path(folder).resolve()
+    project = Path(project).resolve()
+    folder = inside.place(project, folder)
     document = rounds.read(folder)
     _refuse_names(document)
     received = formats.read(answers_file or folder / "answers.json", "answers")
     said = _checked(received["answers"], document)
-    target = project / "keepcool" / "votes" / f"{document['round']}.json"
+    target = inside.place(project, project / "keepcool" / "votes" / f"{document['round']}.json")
     if target.exists():
         raise FileExistsError(f"{target}: this round has been voted already.")
     votes: dict = {"round": document["round"], "kind": document["kind"], "family": document["family"], "sent": received["sent"]}
@@ -79,11 +84,10 @@ def write(project: "str | Path", folder: "str | Path", answers_file: "str | Path
             small = rounds.thumbnail(folder, item, frames[0]["frame"] if frames else 0)
             if small:
                 path = target.with_suffix("") / f"{item['id']}.png"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(small)
+                inside.write(project, path, small)
                 entry["thumbnail"] = path.relative_to(target.parent).as_posix()
         if entry.get("choice") == "almost":
-            marked = _marked(folder, item, entry.get("almost", {}))
+            marked = _marked(project, folder, item, entry.get("almost", {}))
             if marked:
                 entry["marked"] = marked
         if item.get("origin"):
@@ -94,7 +98,7 @@ def write(project: "str | Path", folder: "str | Path", answers_file: "str | Path
     return target
 
 
-def _marked(folder: Path, item: dict, almost: dict) -> "str | None":
+def _marked(project: Path, folder: Path, item: dict, almost: dict) -> "str | None":
     """Draws the marks on a copy of the picture, large enough to see them. None for what cannot be drawn here."""
     frames = item.get("frames", [])
     name = frames[almost.get("frame", 0)]["file"] if frames else item.get("file")
@@ -109,8 +113,7 @@ def _marked(folder: Path, item: dict, almost: dict) -> "str | None":
         return None
     times = max(1, 512 // max(picture.width, picture.height))
     target = folder / "marked" / f"{item['id']}.png"
-    target.parent.mkdir(exist_ok=True)
-    target.write_bytes(pictures.write_png(pictures.draw_marks(pictures.enlarge(picture, times), almost["marks"])))
+    inside.write(project, target, pictures.write_png(pictures.draw_marks(pictures.enlarge(picture, times), almost["marks"])))
     return f"rounds/{folder.name}/marked/{target.name}"
 
 

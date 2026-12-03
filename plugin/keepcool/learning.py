@@ -65,7 +65,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import formats, locks, rounds, rules
+from . import formats, inside, locks, rounds, rules
 
 #: How many rejected images of one defect make a rule worth proposing, when keepcool.json does not say.
 DEFAULT_RULE_AFTER = 3
@@ -243,7 +243,7 @@ def _one_round(project: Path, name: str) -> _Round:
 @contextlib.contextmanager
 def _learning_lock(project: Path) -> Iterator[None]:
     """One proposer or answerer at a time in a project: ids and the writes that follow one another are not shared."""
-    path = project / "keepcool" / "learning"
+    path = inside.place(project, project / "keepcool" / "learning")
     path.parent.mkdir(parents=True, exist_ok=True)
     with locks.alone(path):
         yield
@@ -251,7 +251,7 @@ def _learning_lock(project: Path) -> Iterator[None]:
 
 def _update_votes(project: Path, name: str, change: "Callable[[dict], bool]") -> None:
     """Reads the votes of a round under the lock of the file, lets change() alter them, and writes them if it says so."""
-    path = _votes_folder(project) / f"{_round_name(name)}.json"
+    path = inside.place(project, _votes_folder(project) / f"{_round_name(name)}.json")
     with locks.alone(path):
         try:
             document = _read_votes(path, name)
@@ -654,7 +654,7 @@ def _left_half_way(project: Path, rule: dict, text: str, scope: dict, acts: dict
 
 
 def _proposal_path(project: Path, identifier: str) -> Path:
-    return project / "keepcool" / "proposals" / f"{identifier}.json"
+    return inside.place(project, project / "keepcool" / "proposals" / f"{identifier}.json")
 
 
 def propose(project: "str | Path", document: dict) -> dict:
@@ -795,7 +795,10 @@ def _taste_file(project: Path, name: Any) -> Path:
     """A file of styles or recipes of the project, which must be there and stay inside."""
     if not formats.is_project_path(name):
         raise LearningError(f'"file" must be a path inside the project, found {formats._show(name)}.')
-    path = (project / name).resolve()
+    try:
+        path = inside.place(project, project / name).resolve()
+    except inside.Outside as error:
+        raise LearningError(f"{name}: must be a file inside the project ({error})") from None
     allowed = [(project / "keepcool" / folder).resolve() for folder in _TASTE_FOLDERS]
     if not any(path.is_relative_to(folder) and path != folder for folder in allowed):
         raise LearningError(f"{name}: must be a file inside keepcool/styles or keepcool/recipes of the project.")
@@ -956,7 +959,7 @@ def answer(project: "str | Path", identifier: str, answers: dict) -> dict:
     if not isinstance(identifier, str) or not _PROPOSAL_ID.fullmatch(identifier):
         raise LearningError(f"{formats._show(identifier)} is not the id of a proposal, like r-007 or t-001.")
     with _learning_lock(project):
-        path = project / "keepcool" / "proposals" / f"{identifier}.json"
+        path = _proposal_path(project, identifier)
         if not path.is_file():
             raise LearningError(f"there is no proposal {identifier!r}.")
         proposal = formats.read(path, "proposal")

@@ -13,10 +13,9 @@ Standard library only.
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
-from . import formats, rounds
+from . import formats, inside, rounds
 
 ASSETS = Path(__file__).resolve().parent / "pages"
 
@@ -53,7 +52,8 @@ def build(
     checks is {"<item id>": [{"text": ..., "frame": ...}]}: what the checks of the rules found. redone
     lists what was redone before the person saw it; if it is not given, it is what the round says.
     """
-    project, folder = Path(project).resolve(), Path(folder).resolve()
+    project = Path(project).resolve()
+    folder = inside.place(project, folder)
     document = rounds.read(folder)
     if document["kind"] not in KINDS:
         raise rounds.RoundError(f'there is no page yet for a round of kind "{document["kind"]}".')
@@ -76,6 +76,6 @@ def build(
             view[name] = value
     for asset in sorted(ASSETS.iterdir()):
         if asset.is_file():
-            shutil.copyfile(asset, folder / asset.name)
-    formats.write(folder / "data.json", "view", view)
+            inside.copy(project, asset, folder / asset.name)
+    formats.write(inside.place(project, folder / "data.json"), "view", view)
     return folder

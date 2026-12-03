@@ -53,7 +53,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import formats, locks, recipes, rounds, trust
+from . import formats, inside, locks, recipes, rounds, trust
 from . import pictures as images
 
 #: The folder that holds the package pixelart. It is where the chain is run from, so the project's own files never decide what is imported.
@@ -349,6 +349,7 @@ def choose(project: "str | Path", style: str, method: str, family: "str | None" 
         path = recipes._located(recipes._project(project), "style", style)
     except recipes.RecipeError as error:
         raise PixelError(str(error)) from None
+    path = inside.place(project, path)
     with locks.alone(path):
         try:
             document = formats.read(path, "style")

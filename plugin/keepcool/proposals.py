@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import formats, learning, locks, pages, review, rounds, rules, trust
+from . import formats, inside, learning, locks, pages, review, rounds, rules, trust
 from .pageserver import PageServer, _seconds, run
 
 #: The kind of the page file of a proposal.
@@ -219,11 +219,6 @@ def _name_of(item: Any, default: str) -> str:
     return default
 
 
-def _copy(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
-
-
 def _from_round(project: Path, target: Path, key: str, entry: dict, notes: "list[str]") -> "dict | None":
     """The item of a round that is still there: its name and its frames, with how long each lasts, or its file. None if it is not there."""
     name, item_id = entry["round"], entry["item"]
@@ -259,14 +254,14 @@ def _from_round(project: Path, target: Path, key: str, entry: dict, notes: "list
                 for position, (source, ms) in enumerate(sources):
                     assert source is not None  # all() said so
                     destination = f"evidence/{key}/{position:03d}{source.suffix.lower()}"
-                    _copy(source, target / destination)
+                    inside.copy(project, source, target / destination)
                     copied.append({"file": destination, "ms": ms})
                 shown["frames"] = copied
                 return shown
         source = _inside(folder, item.get("file"), PICTURES | SOUNDS) if item.get("file") is not None else None
         if source is not None:
             destination = f"evidence/{key}{source.suffix.lower()}"
-            _copy(source, target / destination)
+            inside.copy(project, source, target / destination)
             shown.update(file=destination, type="audio" if source.suffix.lower() in SOUNDS else "image")
     except OSError as error:
         notes.append(f"{where}: its picture cannot be copied ({error})")
@@ -291,7 +286,7 @@ def _from_votes(project: Path, target: Path, key: str, entry: dict, notes: "list
         source = _inside(root, found.get("thumbnail"), frozenset({".png"})) if found.get("thumbnail") is not None else None
         if source is None:
             return shown
-        _copy(source, target / f"evidence/{key}.png")
+        inside.copy(project, source, target / f"evidence/{key}.png")
         shown.update(file=f"evidence/{key}.png", type="image")
         return shown
     except FileNotFoundError:
@@ -306,7 +301,7 @@ def _from_votes(project: Path, target: Path, key: str, entry: dict, notes: "list
 def _evidence(project: Path, target: Path, entries: "list[dict]", notes: "list[str]") -> "list[dict]":
     """Each piece of evidence with what can be shown of it: from its round if that is still there, else the thumbnail
     kept next to the votes, else only its name. Whatever is wrong in those files is left out and told in notes."""
-    shutil.rmtree(target / "evidence", ignore_errors=True)  # the page of an earlier opening
+    shutil.rmtree(target / "evidence", ignore_errors=True)  # the page of an earlier opening; a link is left where it is, and copying through it is refused
     shown = []
     for number, entry in enumerate(entries, 1):
         key = f"e{number}"
@@ -326,7 +321,7 @@ def _evidence(project: Path, target: Path, entries: "list[dict]", notes: "list[s
 def build(project: "str | Path", proposal_id: str, document: dict, *, title: str, lead: "str | None" = None, language: "str | None" = None) -> "tuple[Path, list[str]]":
     """Writes the page of a proposal in its folder, and returns the folder and what was left out and why."""
     project = Path(project).resolve()
-    folder = folder_of(project, proposal_id)
+    folder = inside.place(project, folder_of(project, proposal_id))
     wanted = pages.preferences(project)
     reasons = wanted.get("reasons", [])
     if not isinstance(reasons, list) or not all(isinstance(reason, str) and reason.strip() for reason in reasons):
@@ -348,8 +343,8 @@ def build(project: "str | Path", proposal_id: str, document: dict, *, title: str
     view["taste"] = [{name: one[name] for name in ("id", "file", "field", "before", "after")} for one in document.get("taste", [])]
     for asset in sorted((*pages.ASSETS.iterdir(), *RULE_ASSETS.iterdir())):  # the page of the proposal comes last, over index.html
         if asset.is_file():
-            shutil.copyfile(asset, folder / asset.name)
-    formats.write(folder / "data.json", "ruleview", view)
+            inside.copy(project, asset, folder / asset.name)
+    formats.write(inside.place(project, folder / "data.json"), "ruleview", view)
     return folder, notes
 
 

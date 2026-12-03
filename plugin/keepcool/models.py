@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-from . import formats, locks
+from . import formats, inside, locks
 from .trust import default_home
 
 #: The schemes a download may use: https only. Tests set this to True to reach a small server on this machine over http;
@@ -664,6 +664,7 @@ def add(project: "str | Path", key: str) -> dict:
     if not path.is_file():
         raise ModelsError(f'{path}: this project has no keepcool/keepcool.json yet: run "setup create" first.')
     model = {name: chosen[name] for name in formats.MODEL_FIELDS if name in chosen}
+    path = inside.place(root, path)
     with locks.alone(path):
         config = formats.read(path, "config")
         models = list(config.get("models", []))

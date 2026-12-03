@@ -74,7 +74,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import formats, pictures
+from . import formats, inside, pictures
 
 #: What each extension must really be inside, and the type of item it makes.
 FILES = {
@@ -616,7 +616,7 @@ def create(
     earlier = _replaceable(project, replaces, home) if replaces is not None else None
     passes = _passes(earlier, wanted) if earlier else {}
     asked = _almost_right(project, corrects) if corrects else None
-    rounds = project / "keepcool" / "rounds"
+    rounds = inside.place(project, project / "keepcool" / "rounds")
     rounds.mkdir(parents=True, exist_ok=True)
     _clear_old(rounds)
     work = _make_work(rounds)
@@ -726,7 +726,9 @@ def _replaceable(project: Path, name: str, home: "str | Path | None") -> dict:
         try:
             answers = formats.read(path, "page")["answers"]
         except (OSError, formats.FormatError):
-            continue  # a page file that cannot be read is not a page of this round
+            if path.is_file():  # not a folder, and not gone meanwhile
+                raise RoundError(f'{path.name} in the folder of the pages cannot be read, so it may be a page of the round "{name}", and only a round that nobody has seen is replaced: move it away if it is not a page') from None
+            continue
         if os.path.normcase(os.path.realpath(Path(answers).parent)) == here:
             raise RoundError(f'the round "{name}" has been shown already (it has a page): only a round that nobody has seen is replaced')
     return {"folder": folder, "name": name, "document": read(folder)}
@@ -887,7 +889,7 @@ def _clear_old(rounds: Path) -> None:
     limit = time.time() - OLD_WORK_S
     for old in rounds.glob(".making-*"):
         try:
-            if old.is_dir() and not old.is_symlink() and old.stat().st_mtime < limit:
+            if old.is_dir() and not inside.is_link(old) and old.stat().st_mtime < limit:
                 _remove_tree(old)
         except OSError:
             pass
@@ -898,7 +900,7 @@ def _remove_tree(folder: Path) -> None:
 
     def unlock(function: Callable[[str], Any], location: str, *_: Any) -> None:
         for target in (location, os.path.dirname(location)):
-            if Path(target).is_relative_to(folder):
+            if Path(target).is_relative_to(folder) and not inside.is_link(target):  # through a link, what it leads to would be changed
                 try:
                     os.chmod(target, stat.S_IRWXU)
                 except OSError:

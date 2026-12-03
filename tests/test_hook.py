@@ -76,7 +76,7 @@ class Hook(unittest.TestCase):
         if stdin is None:
             stdin = json.dumps({"session_id": "s", "hook_event_name": "SessionStart", "source": "startup", "cwd": str(cwd or self.project)})
         environment = {**os.environ, "CLAUDE_PLUGIN_ROOT": str(PLUGIN), "HOME": str(self.user), "USERPROFILE": str(self.user), "PATH": path or self.path}
-        return subprocess.run([str(SH), "-c", entry()["command"]], input=stdin, capture_output=True, text=True, env=environment, cwd=self.root, timeout=60, check=False)
+        return subprocess.run([str(SH), "-c", entry()["command"]], input=stdin, capture_output=True, encoding="utf-8", env=environment, cwd=self.root, timeout=60, check=False)
 
     def said(self, done: "subprocess.CompletedProcess[str]") -> str:
         self.assertEqual((done.returncode, done.stderr), (0, ""))
@@ -164,6 +164,29 @@ class Hook(unittest.TestCase):
     def test_a_project_written_in_another_case_is_the_same_on_windows(self) -> None:
         self.page("p-1", "sent", project=Path(str(self.project).swapcase()))
         self.assertIn("plants-01", self.said(self.run_hook()))
+
+    def test_a_project_whose_name_is_not_in_ascii_is_found_as_claude_code_writes_it(self) -> None:
+        project = self.make_project("jardín über")
+        self.page("p-1", "sent", project=project)
+        stdin = json.dumps({"cwd": str(project)}, ensure_ascii=False)  # in UTF-8 and not escaped
+        self.assertIn("plants-01", self.said(self.run_hook(stdin=stdin)))
+
+    def test_answers_of_a_page_whose_server_died_before_it_could_say_so_are_said_too(self) -> None:
+        self.page("p-1", "open", round="plants-02")
+        self.page("p-2", "open", round="plants-03")
+        for name, page in (("plants-02", "p-1"), ("plants-03", "p-9")):  # the second is of no page
+            formats.write(self.project / "keepcool" / "rounds" / name / "answers.json", "answers", {"page": page, "sent": "2026-01-31T09:30:00Z", "answers": {}})
+        text = self.said(self.run_hook())
+        self.assertIn("plants-02", text)
+        self.assertNotIn("plants-03", text)
+
+    def test_many_are_counted_but_only_some_are_named(self) -> None:
+        for number in range(13):
+            self.page(f"p-{number:02d}", "sent", round=f"plants-{number:02d}")
+        text = self.said(self.run_hook())
+        self.assertIn("13 rounds", text)
+        self.assertIn("plants-09 and 3 more", text)
+        self.assertEqual(text.count("plants-"), 10)
 
     def test_outside_a_project_it_is_silence(self) -> None:
         self.page("p-1", "sent")

@@ -69,7 +69,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
-from . import formats
+from . import formats, inside
 
 HOSTS = ("127.0.0.1", "localhost")
 MAX_BODY = 1024 * 1024
@@ -324,7 +324,7 @@ class PageServer:
         self.page_dir = Path(page_dir).resolve()
         self.title, self.kind = title, kind
         self.project = Path(project).resolve()
-        self.answers_file = Path(answers).resolve()
+        self.answers_file = Path(answers).parent.resolve() / Path(answers).name  # the file itself is not followed, should it be a link
         self.home = Path(home) if home is not None else Path.home() / ".keepcool"
         self.lifetime_s, self.linger_s = lifetime_s, linger_s
         self._clock = clock
@@ -357,7 +357,7 @@ class PageServer:
         """Takes a port and writes the page file. Nothing is written if the page cannot open."""
         if not (self.page_dir / "index.html").is_file():
             raise FileNotFoundError(f"{self.page_dir}: no index.html, so there is no page to serve.")
-        if self.answers_file.exists():
+        if os.path.lexists(self.answers_file):
             raise FileExistsError(f"{self.answers_file}: the answers are already there, and a page never writes over them.")
         self._servers = self._listen()
         try:
@@ -582,6 +582,8 @@ class PageServer:
                     return 200, {"revision": revision, "saved": now}
                 try:
                     # The answers first, then the state: if the machine stops in between, nothing says "sent" without answers.
+                    if self.answers_file.is_relative_to(self.project):  # the page may have waited for days, and the project changed meanwhile
+                        inside.place(self.project, self.answers_file)
                     formats.create(self.answers_file, "answers", {"page": self.id, "sent": now, "answers": content})
                 except formats.AlreadyThere:
                     return 409, {"error": "The answers of this round are already there, and they are never written over. Nothing was sent.", "state": "open"}

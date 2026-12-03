@@ -72,19 +72,23 @@ class Case(unittest.TestCase):
                 process.kill()
                 process.wait(20)
 
-    def open(self, **options: Any) -> dict:
-        """open_page, with the processes it starts noted down."""
+    def noting(self) -> Any:
+        """While it lasts, the processes that are started are noted down."""
         real = subprocess.Popen
 
-        def noting(*arguments: Any, **keywords: Any) -> "subprocess.Popen[bytes]":
+        def popen(*arguments: Any, **keywords: Any) -> "subprocess.Popen[bytes]":
             process = real(*arguments, **keywords)
             self.processes.append(process)
             return process
 
+        return mock.patch.object(subprocess, "Popen", popen)
+
+    def open(self, **options: Any) -> dict:
+        """open_page, with the processes it starts noted down."""
         settings: dict = dict(title="Garden plants", home=self.home, linger_s=0)
         settings.update(options)
         name = settings.pop("round_name", self.round)
-        with mock.patch.object(subprocess, "Popen", noting):
+        with self.noting():
             opened = review.open_page(self.project, name, **settings)
         self.urls.append(opened["url"])
         return opened
@@ -183,8 +187,71 @@ class Opening(Case):
 
     def test_a_round_whose_answers_are_there_is_refused(self) -> None:
         self.answer({"id": "red-1", "choice": "like"})
+        self.page("p-1", "sent")
         with self.assertRaisesRegex(ReviewError, "answers are already there"):
             review.open_page(self.project, self.round, title="t", home=self.home)
+        self.assertEqual(formats.read(self.answers, "answers")["page"], "p-1")
+
+    def test_answers_that_no_page_of_this_person_wrote_are_set_aside_and_do_not_stop_the_round(self) -> None:
+        self.answer({"id": "red-1", "choice": "like"})  # it came with the project, say
+        for name, state in (("p-1", "cancelled"), ("p-2", "open")):
+            self.page(name, state, answers=str(self.folder.parent / "plants-98" / "answers.json"))
+        before = self.answers.read_bytes()
+        opened = self.open()
+        self.assertFalse(self.answers.exists())
+        self.assertEqual([path.read_bytes() for path in self.folder.glob("answers-*.json")], [before])
+        code = call(opened["url"])[1]["code"]
+        self.assertEqual(call(opened["url"], "POST", "api/submit", {"code": code, "answers": {"round": self.round, "kind": "choose", "items": []}})[0], 200)
+        self.assertEqual([one["page"] for one in review.collect(self.project, self.home)["collected"]], [opened["id"]])
+
+    def test_two_opens_at_once_give_the_same_page(self) -> None:
+        real, gate = review._launch, threading.Barrier(2)
+        opened: "list[Any]" = []
+        started: "list[Any]" = []
+
+        def slowly(*arguments: Any) -> dict:
+            started.append(arguments)
+            time.sleep(0.5)
+            return real(*arguments)
+
+        def one() -> None:
+            gate.wait(10)
+            try:
+                opened.append(review.open_page(self.project, self.round, title="t", home=self.home, linger_s=0))
+            except BaseException as error:  # noqa: BLE001 - reported by the test
+                opened.append(error)
+
+        with self.noting(), mock.patch.object(review, "_launch", slowly):
+            threads = [threading.Thread(target=one) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.urls += [page["url"] for page in opened if isinstance(page, dict)]
+        self.assertEqual((len(opened), len(started)), (2, 1), opened)
+        self.assertEqual(opened[0], opened[1])
+
+    def test_a_round_that_could_be_answered_and_never_collected_is_not_opened(self) -> None:
+        document = rounds.read(self.folder)
+        first = document["items"][0]
+        for items, words in (([*document["items"], first], f"{first['id']}.*twice"), ([{**first, "id": "../x"}], "not the id")):
+            with self.subTest(words=words):
+                formats.write(self.folder / "round.json", "round", {**document, "items": items})
+                with self.assertRaisesRegex(ValueError, words):
+                    self.open()
+        self.assertEqual(self.processes, [])
+
+    def test_the_draft_of_the_newest_page_that_is_gone_is_the_one_that_is_kept(self) -> None:
+        for name in ("p-20260101-old", "p-20260202-new"):
+            self.page(name, "open")
+            formats.write(self.home / "drafts" / f"{name}.json", "draft", {"page": name, "revision": 1, "saved": SENT, "draft": {"from": name}})
+        self.assertEqual(call(self.open()["url"])[1]["draft"], {"from": "p-20260202-new"})
+
+    def test_a_proxy_does_not_come_between_a_page_and_this_machine(self) -> None:
+        first = self.open()
+        proxies = {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "no_proxy": "", "NO_PROXY": ""}
+        with mock.patch.dict(os.environ, proxies):
+            self.assertEqual(self.open(), first)
 
     def test_a_round_that_is_not_there_is_refused(self) -> None:
         for name in ("plants-77", "../garden", ""):
@@ -316,6 +383,83 @@ class Waiting(Case):
 
     def test_without_a_home_there_is_nothing(self) -> None:
         self.assertEqual((review.waiting(self.project, self.home), review.status(self.project, self.home)), ([], []))
+
+
+#: A page server that stops for a long time once the answers are written and before its page file says so.
+STOPS_BETWEEN = """
+import sys, time
+from keepcool import formats, pageserver
+real = formats.write
+
+def write(path, kind, data):
+    if kind == "page" and data["state"] == "sent":
+        print("between the two", flush=True)
+        time.sleep(120)
+    real(path, kind, data)
+
+formats.write = write
+sys.exit(pageserver.main(sys.argv[1:]))
+"""
+
+
+class AServerThatDied(Case):
+    """The machine stops after the answers are written and before the page file says that they were sent."""
+
+    def die_between(self) -> dict:
+        real = review._server_command
+
+        def command(*arguments: Any) -> "list[str]":
+            line = real(*arguments)
+            self.assertEqual(line[1:3], ["-m", "keepcool.pageserver"])
+            return [line[0], "-c", STOPS_BETWEEN, *line[3:]]
+
+        with mock.patch.object(review, "_server_command", command):
+            opened = self.open()
+        code = call(opened["url"])[1]["code"]
+        body = {"code": code, "answers": {"round": self.round, "kind": "choose", "items": [{"id": "red-1", "choice": "like"}]}}
+
+        def send() -> None:
+            with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+                call(opened["url"], "POST", "api/submit", body)
+
+        sender = threading.Thread(target=send)
+        sender.start()
+        (log,) = (self.home / "logs").glob("*.log")
+        deadline = time.monotonic() + 20
+        while b"between the two" not in log.read_bytes():
+            self.assertLess(time.monotonic(), deadline, "the server never got between the two writes")
+            time.sleep(0.05)
+        self.processes[0].returncode = None
+        self.processes[0].kill()
+        self.processes[0].wait(20)
+        sender.join(20)
+        self.assertEqual(formats.read(opened["page_file"], "page")["state"], "open")
+        self.assertEqual(formats.read(self.answers, "answers")["page"], opened["id"])
+        return opened
+
+    def test_its_answers_are_waiting_and_are_collected_once(self) -> None:
+        opened = self.die_between()
+        with self.assertRaisesRegex(ReviewError, "collect them"):
+            self.open()
+        self.assertEqual([page["page"] for page in review.waiting(self.project, self.home)], [opened["id"]])
+        done = review.collect(self.project, self.home)
+        self.assertEqual(([one["page"] for one in done["collected"]], done["problems"]), ([opened["id"]], []))
+        self.assertEqual({item["id"]: item.get("choice") for item in formats.read(self.voted(), "votes")["items"]}["red-1"], "like")
+        self.assertEqual(formats.read(opened["page_file"], "page")["state"], "collected")
+        self.assertEqual(review.collect(self.project, self.home), {"collected": [], "problems": []})
+
+    def test_a_page_whose_server_answers_is_still_its_own(self) -> None:
+        opened = self.open()
+        formats.write(self.answers, "answers", {"page": opened["id"], "sent": SENT, "answers": {"round": self.round, "kind": "choose", "items": []}})
+        self.assertEqual(review.waiting(self.project, self.home), [])
+        self.assertEqual(review.collect(self.project, self.home), {"collected": [], "problems": []})
+
+    def test_answers_of_another_page_are_not_taken_for_those_of_this_one(self) -> None:
+        self.page("p-2", "open")
+        self.answer({"id": "red-1", "choice": "like"})  # they say p-1
+        self.assertEqual(review.waiting(self.project, self.home), [])
+        self.assertEqual(review.collect(self.project, self.home), {"collected": [], "problems": []})
+        self.assertFalse(self.voted().exists())
 
 
 class Collecting(Case):

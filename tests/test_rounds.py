@@ -1327,6 +1327,37 @@ class Leftovers(Case):
         self.make()
         self.assertEqual(sorted(path.name for path in rounds_folder.iterdir()), [".making-new", "kept-01", "potions-01"])
 
+    def test_the_permissions_of_what_a_link_leads_to_are_not_changed(self) -> None:
+        old = self.project / "keepcool" / "rounds" / ".making-old"
+        outside = self.project.parent / "outside"
+        outside.mkdir()
+        link_to(outside, old / "locked" / "link")
+        os.utime(old, (1, 1))
+        changed: "list[str]" = []
+        real = os.unlink
+
+        def refusing(path: object, **more: object) -> None:
+            if os.path.basename(path) == "link":  # type: ignore[call-overload]
+                raise PermissionError("refused")
+            real(path, **more)  # type: ignore[arg-type]
+
+        with mock.patch.object(os, "unlink", refusing), mock.patch.object(os, "rmdir", side_effect=PermissionError("refused")), mock.patch.object(os, "chmod", lambda path, mode, **more: changed.append(os.path.basename(path))):
+            rounds._remove_tree(old)
+        self.assertIn("locked", changed)
+        self.assertNotIn("link", changed)
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "needs permissions that stop this user")
+    def test_a_folder_that_cannot_be_written_in_and_holds_a_link_goes_and_what_the_link_leads_to_stays_as_it_was(self) -> None:
+        old = self.project / "keepcool" / "rounds" / ".making-old"
+        outside = self.project.parent / "outside.txt"
+        outside.write_text("mine", encoding="utf-8")
+        outside.chmod(0o640)
+        link_to(outside, old / "locked" / "link")
+        (old / "locked").chmod(0o500)
+        rounds._remove_tree(old)
+        self.assertFalse(old.exists())
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o640)
+
     def test_the_work_folder_is_made_plainly_with_a_name_of_its_own(self) -> None:
         self.put("a.png")
         names: list = []
@@ -1627,9 +1658,14 @@ class Replacing(ReplacingCase):
     def test_pages_of_other_rounds_or_other_projects_do_not_count(self) -> None:
         self.page("potions-99", name="p-1")
         self.page(self.old, project=self.project.parent / "elsewhere", name="p-2")
-        (self.home / "pages" / "broken.json").write_text("{not json", encoding="utf-8")
+        (self.home / "pages" / "folder.json").mkdir()
         document = self.replace(self.old, {"red": {"why": "x"}})
         self.assertEqual(document["replaces"], self.old)
+
+    def test_a_page_that_cannot_be_read_may_have_shown_the_round(self) -> None:
+        (self.home / "pages").mkdir(parents=True)
+        (self.home / "pages" / "broken.json").write_text("{not json", encoding="utf-8")
+        self.refuses("broken.json", "cannot be read", redone={"red": {"why": "x"}})
 
     def test_the_default_home_is_the_one_of_the_user(self) -> None:
         from keepcool import trust

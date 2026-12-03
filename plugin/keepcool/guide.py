@@ -8,11 +8,13 @@ that points to the readable file made from it. The rest of the guide stays as it
     {"guide": "docs/style.md", "section": "Rules",
      "rules": [{"text": "...", "scope": {"level": "project"}, "acts": {"as": "guidance"}, "defect": "..."}]}
 
-"section" is the text of the heading of that chapter, which ends at the next heading that is not below it.
+"section" is the text of the heading of that chapter, which ends at the next heading that is not below it. A heading is
+a line that starts with "#", or a text with a line of "=" or "-" under it.
 Without it the guide is not touched. A copy of the guide as it was is kept in keepcool/guide-before-import.md.
 
 show() says what an import would do, with the whole text that would leave the guide, so that nothing is lost
-by mistake. bring() does it. After a crash bring() can be repeated: what is already done is not done twice.
+by mistake. bring() does it. After a crash, or if the guide was edited while the rules came in, bring() can be
+repeated: what is already done is not done twice.
 Old votes are not imported: the rules that came from them are in the guide.
 
 Standard library only.
@@ -28,13 +30,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import formats, rules
+from . import formats, inside, rules
 from .rules import RulesError
 
 LONGEST_GUIDE = 2_000_000
 
 _BYTE_ORDER_MARK = "\N{ZERO WIDTH NO-BREAK SPACE}"
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+_UNDERLINE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
+_BREAK = re.compile(r"^ {0,3}([*_-])[ \t]*(?:\1[ \t]*){2,}$")
+_LIST_OR_QUOTE = re.compile(r"^ {0,3}(?:>|(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$))")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 _POINTER = {
@@ -69,17 +74,19 @@ def bring(project: "str | Path", document: dict) -> dict:
     """
     project = Path(project).resolve()
     plan = _plan(project, document)
-    copy = project / "keepcool" / "guide-before-import.md"
+    copy = inside.place(project, project / "keepcool" / "guide-before-import.md")
     if plan["section"] is not None:
         if copy.is_file() and copy.read_bytes() != plan["before"]:
             raise RulesError(f"{copy}: a guide was imported before, and this is its copy. Move it away if this is another guide.")
         if not copy.is_file():
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            formats._replace(copy, plan["before"])
+            inside.write(project, copy, plan["before"])
     entries = [{name: rule[name] for name in ("text", "scope", "acts", "defect")} for rule in plan["rules"]]
     added, already = rules.add_all(project, entries, origin="guide", why=f"from the guide {document['guide']}, accepted", extra={"guide": document["guide"]})
     if plan["section"] is not None:
-        formats._replace(plan["path"], plan["after"])
+        if plan["path"].read_bytes() != plan["before"]:
+            copy.unlink(missing_ok=True)  # nothing has left the guide, and doing it again makes a copy of the guide as it is now
+            raise RulesError(f"{document['guide']}: somebody edited it while the rules came in. They are in, and the guide was left as it is: look at it, and import again to take the chapter out.")
+        inside.write(project, plan["path"], plan["after"])
     answer: dict = {"added": [rule["id"] for rule in added], "already": [rule["id"] for rule in already], "readable": plan["readable"]}
     if plan["section"] is not None:
         answer["copy"] = copy.relative_to(project).as_posix()
@@ -137,8 +144,11 @@ def _plan(project: Path, document: Any) -> dict:
 def _guide(project: Path, name: Any) -> Path:
     if not isinstance(name, str) or not name.strip() or "\0" in name or ":" in name or name.startswith(("/", "\\")):
         raise RulesError('"guide" must be the relative path of a file of the project.')
-    path = (project / name.replace("\\", "/")).resolve()
-    if not path.is_relative_to(project) or not path.is_file():
+    try:
+        path = inside.place(project, project / name.replace("\\", "/")).resolve()
+    except inside.Outside as error:
+        raise RulesError(str(error)) from None
+    if not path.is_file():
         raise RulesError(f"{name}: there is no such file in the project.")
     if path.suffix.lower() not in (".md", ".markdown"):
         raise RulesError(f"{name}: only a guide in Markdown can be imported.")
@@ -158,6 +168,8 @@ def _section(text: str, title: str, path: Path) -> "tuple[int, int]":
     """Where the content of a chapter begins and ends. Headings inside code do not count."""
     headings = []  # level, text, where its line starts, where the next line starts
     fence, place = None, 0
+    lines: "list[str]" = []  # of the paragraph under way, which is a heading if it ends with a line of = or -
+    began, other = 0, False  # where that paragraph began; whether what is under way is a list or a quote, which is no such paragraph
     for line in re.findall(r"[^\n]*\n|[^\n]+$", text):
         bare = line.rstrip("\r\n").lstrip(_BYTE_ORDER_MARK)
         mark = _FENCE.match(bare)
@@ -165,11 +177,21 @@ def _section(text: str, title: str, path: Path) -> "tuple[int, int]":
             if mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence) and not bare.strip().strip(fence[0]):
                 fence = None
         elif mark:
-            fence = mark.group(1)
+            fence, lines, other = mark.group(1), [], False
+        elif lines and (under := _UNDERLINE.match(bare)):
+            headings.append((1 if under.group(1)[0] == "=" else 2, " ".join(lines), began, place + len(line)))
+            lines = []
         else:
             found = _HEADING.match(bare)
             if found:
                 headings.append((len(found.group(1)), (found.group(2) or "").strip(), place, place + len(line)))
+            if found or not bare.strip() or _BREAK.match(bare):
+                lines, other = [], False
+            elif _LIST_OR_QUOTE.match(bare):
+                lines, other = [], True
+            elif not other and (lines or not bare.startswith(("    ", "\t"))):  # a line that starts further in is code, unless it goes on a paragraph
+                began = began if lines else place
+                lines.append(bare.strip())
         place += len(line)
     chosen = [position for position, heading in enumerate(headings) if heading[1] == title]
     if len(chosen) != 1:

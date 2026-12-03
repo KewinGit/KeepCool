@@ -74,6 +74,14 @@ class Alone(Case):
         self.assertEqual(order, ["first", "second"])
         self.assertFalse(self.lock.exists())
 
+    def test_those_who_wait_do_not_all_ask_at_the_same_pace(self) -> None:
+        pauses: "list[float]" = []
+        with locks.alone(self.path), mock.patch.object(locks.time, "sleep", pauses.append):
+            self.refused()
+        self.assertGreater(len(set(pauses[:200])), 1, "with one pace for all, the same one may come too late every time")
+        self.assertLessEqual(max(pauses), 0.02)
+        self.assertGreater(min(pauses), 0)
+
     def test_the_lock_is_released_when_the_work_fails(self) -> None:
         with self.assertRaises(RuntimeError), locks.alone(self.path):
             raise RuntimeError("boom")
@@ -127,6 +135,16 @@ class Staleness(Case):
             os.utime(self.lock, (1, 1))
             self.refused()
             self.assertTrue(self.lock.exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows does not let an open file be removed")
+    def test_the_lock_file_of_somebody_else_is_not_removed(self) -> None:
+        with locks.alone(self.path):
+            self.lock.unlink()  # by hand, say: whoever comes next makes a new one
+            other = locks._taken(self.lock)
+        self.assertTrue(self.lock.exists())
+        self.refused()
+        locks._let_go(other, self.lock)
+        self.assertFalse(self.lock.exists())
 
     def test_a_program_that_dies_frees_its_lock(self) -> None:
         other = self.program("held = locks.alone(path); held.__enter__(); print('held', flush=True); sys.stdin.read()")

@@ -1,5 +1,6 @@
 """Rules: what a rule is allowed to be, how it moves from proposed to active, where it applies, and the readable file."""
 
+import contextlib
 import copy
 import json
 import os
@@ -12,6 +13,8 @@ from unittest import mock
 
 from keepcool import formats, rules
 from keepcool.rules import RulesError
+
+from .links_for_tests import link_folder, short_name
 
 GONE = object()  # in a change: the field is taken out
 
@@ -255,6 +258,37 @@ class Saving(Case):
         with self.assertRaises(RulesError):
             rules.save(self.project, [rule()])
         self.assertEqual(list(target.iterdir()), [])
+        self.assertFalse(self.json.exists())
+
+    def test_another_name_of_rules_json_is_not_written_over_it(self) -> None:
+        other = self.project / "keepcool" / "RULES~1.JSO"  # the name rules.json gets on a Windows disk that keeps short names: elsewhere, a file like any other
+        self.config(folders={"rules": "keepcool/RULES~1.JSO"})
+        for _ in range(2):  # the second time rules.json is there before
+            try:
+                rules.save(self.project, [rule()])
+                self.assertFalse(other.samefile(self.json))
+            except RulesError as error:
+                self.assertIn("rules.json itself", str(error))
+            if self.json.exists():
+                self.assertEqual(rules.load(self.project), [rule()])
+            else:
+                self.assertEqual(list(self.files()), ["keepcool/keepcool.json"])
+                formats.write(self.json, "rules", {"rules": [rule()]})
+
+    def test_the_folder_of_git_is_refused_by_its_short_name_and_through_a_link(self) -> None:
+        (self.project / ".git").mkdir()
+        names = []
+        with contextlib.suppress(unittest.SkipTest):
+            names.append(short_name(self.project / ".git").name)
+        with contextlib.suppress(unittest.SkipTest):
+            link_folder(self.project / ".git", self.project / "docs")
+            names.append("docs")
+        for name in names:
+            with self.subTest(name=name):
+                self.config(folders={"rules": f"{name}/hooks/post-checkout"})
+                with self.assertRaisesRegex(RulesError, '"folders"'):
+                    rules.save(self.project, [rule()])
+        self.assertEqual(list((self.project / ".git").iterdir()), [])
         self.assertFalse(self.json.exists())
 
     def test_fields_of_the_file_that_are_not_rules_are_kept(self) -> None:

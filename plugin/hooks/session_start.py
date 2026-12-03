@@ -39,6 +39,12 @@ def same(first, second):
     return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
 
 
+def answered(page):
+    """True if the answers are there though the page file says "open": its server ended before it could say that they were sent."""
+    with open(page["answers"], encoding="utf-8-sig") as opened:
+        return json.load(opened)["page"] == page["id"]
+
+
 def waiting_in(project, home):
     """The rounds and the proposals of this project whose page was answered and not collected, oldest first: two lists."""
     folder = os.path.join(home, "pages")
@@ -49,7 +55,9 @@ def waiting_in(project, home):
         try:
             with open(os.path.join(folder, name), encoding="utf-8-sig") as opened:
                 page = json.load(opened)
-            if page["state"] == "sent" and page["kind"] in ROUND_KINDS + (PROPOSAL_KIND,) and same(page["project"], project):
+            if page["kind"] not in ROUND_KINDS + (PROPOSAL_KIND,) or not same(page["project"], project):
+                continue
+            if page["state"] == "sent" or (page["kind"] in ROUND_KINDS and page["state"] == "open" and answered(page)):
                 (proposals if page["kind"] == PROPOSAL_KIND else found).append(os.path.basename(os.path.dirname(page["answers"])))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue  # a page file that is not whole is nobody's page
@@ -82,7 +90,7 @@ def message(rounds, proposals=()):
 
 def main():
     try:
-        text = sys.stdin.read()
+        text = sys.stdin.buffer.read()  # the bytes, which are UTF-8: as a text, Windows would read them in the code page of the machine
         cwd = json.loads(text).get("cwd") if text.strip() else None
         project = project_of(cwd if isinstance(cwd, str) and cwd else os.getcwd())
         if project is None:

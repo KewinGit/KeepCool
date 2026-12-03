@@ -110,6 +110,53 @@ class Bring(Case):
         guide.bring(self.project, self.document)
         self.assertIn("Le regole sono in [my rules.md](<my rules.md>)", self.guide.read_text(encoding="utf-8"))
 
+    def test_headings_that_are_underlined_are_headings_too(self) -> None:
+        text = "Garden\n======\n\nRules\n-----\n\n- one\n- two\n---\nmore of two\n\nOn the\nstory\n-------\n\nA seed.\n\nEnd\n===\n"
+        self.guide.write_bytes(text.encode("utf-8"))
+        shown = guide.show(self.project, self.document)["leaves_the_guide"]
+        self.assertEqual(shown.strip(), "- one\n- two\n---\nmore of two")
+        guide.bring(self.project, self.document)
+        self.assertEqual(self.guide.read_bytes().decode("utf-8"), f"Garden\n======\n\nRules\n-----\n\n{POINTER}\n\nOn the\nstory\n-------\n\nA seed.\n\nEnd\n===\n")
+
+    def test_a_chapter_that_starts_with_one_kind_of_heading_may_end_with_the_other(self) -> None:
+        for text, kept in (
+            ("# Rules\n- one\n\nStory\n=====\nseed\n", "Story\n=====\nseed\n"),
+            ("Rules\n=====\n- one\n\nBelow\n---\n- two\n\n# Story\nseed\n", "# Story\nseed\n"),
+            ("## Rules\n- one\n\nStory\n-\nseed\n", "Story\n-\nseed\n"),
+        ):
+            with self.subTest(text=text):
+                self.guide.write_bytes(text.encode("utf-8"))
+                shown = guide.show(self.project, self.document)["leaves_the_guide"]
+                self.assertTrue(shown.lstrip("\n").startswith("- one"))
+                self.assertTrue(text.endswith(shown.strip("\n") + "\n\n" + kept))
+
+    def test_a_line_under_something_else_is_not_the_line_of_a_heading(self) -> None:
+        inside = "- one\nand more\n---\n\n> quoted\n---\n\n    code\n---\n\n***\n---\n\n~~~\nStory\n-----\n~~~\n"
+        self.guide.write_bytes(("## Rules\n" + inside + "## Story\nseed\n").encode("utf-8"))
+        self.assertEqual(guide.show(self.project, self.document)["leaves_the_guide"], inside.strip("\n"))
+
+    def test_a_longer_fence_is_closed_only_by_one_as_long(self) -> None:
+        inside = "- one\n\n````\n```\n## Story\n```\n````\n"
+        self.guide.write_bytes(("## Rules\n" + inside + "## End\nseed\n").encode("utf-8"))
+        self.assertEqual(guide.show(self.project, self.document)["leaves_the_guide"], inside.strip("\n"))
+
+    def test_an_edit_made_while_the_rules_come_in_is_not_lost(self) -> None:
+        real, edited = rules.add_all, GUIDE.replace("It began with a seed.", "It began with a leaf.")
+
+        def meanwhile(*arguments: object, **more: object) -> object:
+            done = real(*arguments, **more)  # type: ignore[arg-type]
+            self.guide.write_bytes(edited.encode("utf-8"))
+            return done
+
+        with mock.patch.object(rules, "add_all", meanwhile), self.assertRaisesRegex(RulesError, "again"):
+            guide.bring(self.project, self.document)
+        self.assertEqual(self.guide.read_bytes().decode("utf-8"), edited)
+        self.assertEqual(guide.bring(self.project, self.document)["already"], ["r-001", "r-002"])
+        after = self.guide.read_text(encoding="utf-8")
+        self.assertIn("It began with a leaf.", after)
+        self.assertNotIn("No shadows", after)
+        self.assertEqual((self.project / "keepcool" / "guide-before-import.md").read_bytes().decode("utf-8"), edited)
+
     def test_done_twice_it_changes_nothing_more(self) -> None:
         guide.bring(self.project, self.document)
         before = self.guide.read_bytes(), rules.load(self.project)
@@ -173,6 +220,12 @@ class Refused(Case):
                 self.refused("", guide=name)
         self.guide.write_bytes(b"# Rules\n\xff\xfe\n")
         self.refused("UTF-8")
+
+    def test_a_guide_in_the_folder_of_git(self) -> None:
+        (self.project / ".git").mkdir()
+        (self.project / ".git" / "style.md").write_text(GUIDE, encoding="utf-8")
+        self.refused("git", guide=".git/style.md")
+        self.refused("git", guide="docs/../.git/style.md")
 
     def test_the_readable_rules_are_not_a_guide(self) -> None:
         formats.write(self.project / "keepcool" / "keepcool.json", "config", {"folders": {"rules": "docs/style.md"}})

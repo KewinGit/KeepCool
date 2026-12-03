@@ -12,9 +12,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from keepcool import approvals, formats, rounds, trust, votes
+from keepcool import approvals, formats, locks, rounds, trust, votes
 from keepcool.approvals import ApprovalError, NotApproved
 
+from .links_for_tests import link_folder, short_name
 from .pictures_for_tests import BLUE, GREEN, RED, png, wav
 
 NOW = "2026-02-01T10:00:00Z"
@@ -291,6 +292,11 @@ class WhatIsWrongInTheRound(Case):
         (self.folder / "images" / "swing" / "001.png").write_bytes(png(GREEN, 2, 2))
         self.only_the_others("potion-2", "gone")
 
+    def test_a_large_picture_is_a_picture(self) -> None:
+        (self.folder / "images" / "potion-2-large.wav").write_bytes(wav())
+        self.edit_round(self.folder, "potion-2", large="images/potion-2-large.wav")
+        self.only_the_others("potion-2", "not a kind of file")
+
     def test_a_kind_of_file_that_is_not_taken_is_refused(self) -> None:
         (self.folder / "images" / "potion-2.exe").write_bytes(b"MZ")
         self.edit_round(self.folder, "potion-2", file="images/potion-2.exe")
@@ -348,7 +354,7 @@ class Where(Case):
         self.assertEqual(list(self.tree()), ["potions/potion-1/item.png"])
 
     def test_a_folder_that_leaves_the_project_or_is_not_for_this_is_refused(self) -> None:
-        for where in ("../elsewhere", "art/../../elsewhere", "/elsewhere", "C:/elsewhere", "\\elsewhere", ".", "", "keepcool/rounds/here", ".git/approved", 3, "a\0b"):
+        for where in ("../elsewhere", "art/../../elsewhere", "/elsewhere", "C:/elsewhere", "\\elsewhere", ".", "", "keepcool/rounds/here", "keepcool/Votes", "keepcool", "KeepCool/.", ".git/approved", ".GIT/approved", "art/.Git", 3, "a\0b"):
             with self.subTest(where=where):
                 self.config(folders={"approved": where})
                 with self.assertRaisesRegex(ApprovalError, '"folders"'):
@@ -366,6 +372,35 @@ class Where(Case):
         with self.assertRaisesRegex(ApprovalError, '"folders"'):
             self.store()
         self.assertEqual(list((self.root / "elsewhere").iterdir()), [])
+
+    def test_the_pictures_never_go_among_the_rounds(self) -> None:
+        folder = rounds.create(self.project, kind="choose", source={"folder": "art"}, family="rounds")
+        self.vote(folder, "potion-1")
+        self.config(folders={"approved": "keepcool"})
+        before = self.tree(self.project / "keepcool" / "rounds")
+        with self.assertRaisesRegex(ApprovalError, '"folders"'):
+            self.store(folder.name)
+        self.assertEqual(self.tree(self.project / "keepcool" / "rounds"), before)
+
+    def test_the_folder_of_git_is_refused_by_its_short_name_and_through_a_link(self) -> None:
+        (self.project / ".git").mkdir()
+        names = []
+        with contextlib.suppress(unittest.SkipTest):
+            names.append(short_name(self.project / ".git").name)
+        with contextlib.suppress(unittest.SkipTest):
+            link_folder(self.project / ".git", self.project / "linked")
+            names.append("linked")
+        for name in names:
+            with self.subTest(name=name):
+                self.config(folders={"approved": f"{name}/approved"})
+                with self.assertRaisesRegex(ApprovalError, '"folders"'):
+                    self.store()
+        self.assertEqual(list((self.project / ".git").iterdir()), [])
+
+    def test_a_family_with_no_name_does_not_stop_the_store(self) -> None:
+        formats.write(self.folder / "round.json", "round", {**rounds.read(self.folder), "family": "  "})
+        self.assertEqual(self.store()["stored"], ["family/potion-1"])
+        self.assertEqual([(entry["family"], entry["files"]["file"]) for entry in self.registry()], [("family", "keepcool/approved/family/potion-1/item.png")])
 
     def test_a_folder_that_is_a_file_is_told(self) -> None:
         (self.project / "keepcool").mkdir(exist_ok=True)
@@ -490,6 +525,15 @@ class Crashing(Case):
         self.assertEqual((mine / "notes.txt").read_bytes(), b"and a note")
         self.assertEqual([entry["id"] for entry in self.registry()], ["potions/potion-1-2", "potions/swing"])
         self.assertEqual(self.tree()["potions/potion-1-2/item.png"], self.art["potion-1.png"])
+
+    def test_a_folder_with_the_same_names_and_other_bytes_is_not_taken_over(self) -> None:
+        mine = self.project / "keepcool" / "approved" / "potions" / "potion-1"
+        mine.mkdir(parents=True)
+        for name in ("item.png", "large.png"):
+            (mine / name).write_bytes(b"somebody's own file")
+        self.store()
+        self.assertEqual(self.registry()[0]["id"], "potions/potion-1-2")
+        self.assertEqual((mine / "item.png").read_bytes(), b"somebody's own file")
 
     def test_a_folder_with_the_same_files_and_more_is_not_taken_over(self) -> None:
         self.store()
@@ -750,6 +794,72 @@ class Carrying(Hooked):
         told = self.carry("potions/potion-1", HOOK_MODE="link")
         self.assertIn("inside the project", told["problems"][0]["problem"])
         self.assertIsNone(self.entry("potions/potion-1")["product"])
+
+    def test_what_one_hook_says_wrongly_does_not_lose_what_the_others_did(self) -> None:
+        script = HOOK + 'elif mode == "bad" and subject == "potion":\n    shutil.copyfile("said.txt", product)\n'
+        (self.project / "hook.py").write_text(script, encoding="utf-8")
+        for says, words in (
+            ('{"paths": ["."]}', "the project itself"),
+            ('{"paths": ["./"]}', "the project itself"),
+            ('{"paths": [""]}', "inside the project"),
+            ("[" * 100_000, "not JSON"),
+            ('{"paths": ["\\ud800"]}', ""),
+            ('{"paths": ["' + "a" * 1_000_001 + '"]}', "too large"),
+        ):
+            with self.subTest(says=says[:20]):
+                (self.project / "said.txt").write_text(says, encoding="utf-8")
+                for name in ("potions/potion-1", "potions/swing"):
+                    self.forget_product(name)
+                told = self.carry("potions/potion-1", "potions/swing", HOOK_MODE="bad")
+                self.assertEqual(([problem["id"] for problem in told["problems"]], [item["id"] for item in told["carried"]]), (["potions/potion-1"], ["potions/swing"]))
+                self.assertIsNone(self.entry("potions/potion-1")["product"])
+                self.assertIsNotNone(self.entry("potions/swing")["product"])
+                self.assertIn(words, told["problems"][0]["problem"])
+
+    def forget_product(self, name: str) -> None:
+        path = self.project / "keepcool" / "registry.json"
+        document = formats.read(path, "registry")
+        next(entry for entry in document["approved"] if entry["id"] == name)["product"] = None
+        formats.write(path, "registry", document)
+
+    def test_a_hook_that_stops_the_run_does_not_lose_what_the_ones_before_did(self) -> None:
+        original = approvals.rounds.run_command
+
+        def stopped(*arguments: object, **more: str) -> None:
+            if more["id"] == "potions/swing":
+                raise SystemExit(143)
+            original(*arguments, **more)  # type: ignore[arg-type]
+
+        with mock.patch.object(approvals.rounds, "run_command", stopped), self.assertRaises(SystemExit):
+            self.carry("potions/potion-1", "potions/swing", "potions/potion-2")
+        self.assertIsNotNone(self.entry("potions/potion-1")["product"])
+        self.assertIsNone(self.entry("potions/swing")["product"])
+
+    def test_a_result_that_cannot_be_written_down_is_told_and_the_others_go_on(self) -> None:
+        original, holding = approvals.rounds.run_command, []
+
+        def with_the_lock_taken(*arguments: object, **more: str) -> None:
+            original(*arguments, **more)  # type: ignore[arg-type]
+            while holding:
+                holding.pop().__exit__(None, None, None)
+            if more["id"] == "potions/potion-1":  # somebody else writes the registry while this one wants to
+                held = locks.alone(self.project / "keepcool" / "registry.json")
+                held.__enter__()
+                holding.append(held)
+
+        with mock.patch.object(locks, "WAIT_S", 0.3), mock.patch.object(approvals.rounds, "run_command", with_the_lock_taken):
+            told = self.carry("potions/potion-1", "potions/swing")
+        self.assertEqual(([problem["id"] for problem in told["problems"]], [item["id"] for item in told["carried"]]), (["potions/potion-1"], ["potions/swing"]))
+        self.assertIn("the hook ran", told["problems"][0]["problem"])
+        self.assertIsNone(self.entry("potions/potion-1")["product"])
+
+    def test_a_work_folder_of_a_hook_that_is_at_work_is_left_and_an_old_one_is_removed(self) -> None:
+        new, old = (self.project / "keepcool" / f".carrying-{name}" for name in ("new", "old"))
+        for folder in (new, old):
+            folder.mkdir()
+        os.utime(old, (1, 1))
+        self.carry("potions/potion-1")
+        self.assertEqual((new.is_dir(), old.exists()), (True, False))
 
     def test_a_product_with_several_paths_is_kept_in_order(self) -> None:
         self.carry("potions/potion-1", HOOK_MODE="many")

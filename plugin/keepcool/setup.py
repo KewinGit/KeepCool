@@ -6,11 +6,15 @@ and the votes, which are in git, are what lasts. create() makes only what is nee
 and adds the project to the list of projects in config.json, in the .keepcool folder of the user.
 
 The rounds pile up, so weight() says what each one takes and which can go: a round is cleanable when it was voted
-more than 30 days ago, no page of it is open, and no later round that corrects it is waiting for its own vote.
+more than 30 days ago, no page of it is open, what was approved in it is in the registry, and no later round that corrects
+it is waiting for its own vote.
 Nothing is deleted unless clean() is asked for those very rounds by name. Because that deletes files, it checks every
-name before it touches anything, deletes nothing if one name is wrong, never follows a link or a Windows junction out of
-the rounds folder, and first renames the folder to ".cleaning-<name>-<random>" (which weight() does not list), so that
-a round that is half deleted is never seen as a round. What could not be deleted is tried again by the next clean().
+name before it touches anything, deletes nothing if one name is wrong, and never follows a link or a Windows junction.
+The rounds are first moved into a hidden folder, ".aside-<random>", which weight() does not list and from which they go
+back if one of them cannot be moved. When all are there, that folder is renamed to ".cleaning-<random>", in one step, and
+only then deleted: so a round that is half deleted is never seen as a round, and one that could not go back, or that a
+stopped clean() left aside, is put back by the next clean(). What could not be deleted is tried again by the next one.
+Only one clean() of a project is at work at a time.
 
 The starter rules are the general rules that rules.py offers to a new project: starter() lists them, accept() takes
 the ones a person chose.
@@ -31,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import formats, locks, pages, rounds, rules
+from . import approvals, formats, inside, locks, pages, rounds, rules
 from .trust import default_home
 
 #: A round is cleanable when it was voted more than this many days ago.
@@ -48,8 +52,6 @@ _IGNORED = (
 
 #: A page file says "open" until the person answers and "sent" until the answers are collected: both keep their round.
 _LIVE_PAGES = ("open", "sent")
-
-_REPARSE_POINT = 0x400  # the Windows flag of a link of any kind, a junction included
 
 
 class SetupError(ValueError):
@@ -79,6 +81,7 @@ def create(project: "str | Path", *, language: "str | None" = None, home: "str |
     folder = root / "keepcool"
     names = {"config": folder / "keepcool.json", "rules": folder / "rules.json", "ignore": folder / ".gitignore"}
     for path in (folder, *names.values()):
+        inside.place(root, path)
         if path.exists() and path.is_dir() != (path is folder):
             raise SetupError(f"{path}: this is not {'a folder' if path is folder else 'a file'}, and KeepCool needs {'a folder' if path is folder else 'a file'} here.")
     _read_machine(home)  # one that cannot be read stops the setup before the project is touched
@@ -132,7 +135,7 @@ def _set_up_project(root: Path, names: "dict[str, Path]", language: "str | None"
     else:
         rules.save(root, [])
         record("keepcool/rules.json", False)
-    record("keepcool/.gitignore", not _add_ignore(names["ignore"]))
+    record("keepcool/.gitignore", not _add_ignore(root, names["ignore"]))
 
 
 def _project(project: "str | Path") -> Path:
@@ -152,7 +155,7 @@ def _read_text(path: Path) -> "str | None":
         raise SetupError(f"{path}: this file is not UTF-8 text, so a line cannot be added to it.") from None
 
 
-def _add_ignore(path: Path) -> bool:
+def _add_ignore(root: Path, path: Path) -> bool:
     """Adds the lines that keep the rounds, the pages of proposals and the folders of generation out of git, unless the file has them. True if any was added."""
     text = _read_text(path) or ""
     present = {line.strip() for line in text.splitlines()}
@@ -161,7 +164,7 @@ def _add_ignore(path: Path) -> bool:
         return False
     end = "\r\n" if "\r\n" in text else "\n"
     gap = "" if not text or text.endswith("\n") else end
-    formats._replace(path, (text + gap + "".join(line + end for line in missing)).encode("utf-8"))
+    inside.write(root, path, (text + gap + "".join(line + end for line in missing)).encode("utf-8"))
     return True
 
 
@@ -201,9 +204,10 @@ def weight(project: "str | Path", *, days: float = DAYS, home: "str | Path | Non
     this round; if it says no "sent" time, the time of the file counts), "open" (a page of this round in the pages folder
     of home is still "open" or "sent") and "cleanable", with "why_not" saying why it is not.
 
-    Cleanable: round.json can be read; voted more than days days before now; no page of it open; and no other round that
-    corrects it and has not been voted itself. A round that has not been voted and cannot be read might correct this one,
-    so it stops the cleaning as well.
+    Cleanable: round.json can be read; voted more than days days before now; no page of it open; everything approved in it
+    is in the registry, which keeps its pictures; and no other round that corrects it and has not been voted itself. What
+    cannot be read keeps the round as well: a page file, which may be of any round, the registry, or a round that has not
+    been voted, which might correct this one.
     """
     if isinstance(days, bool) or not isinstance(days, (int, float)) or math.isnan(days) or days < 0:
         raise SetupError(f"days must be a number that is not negative, found {formats._show(days)}.")
@@ -212,17 +216,24 @@ def weight(project: "str | Path", *, days: float = DAYS, home: "str | Path | Non
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise SetupError("now must be a time that knows its offset from UTC.")
-    folder = root / "keepcool" / "rounds"
-    if _is_link(folder) or not folder.is_dir():
+    try:
+        folder = inside.place(root, root / "keepcool" / "rounds")
+    except inside.Outside:
         return []
-    live = _live_rounds(home, root)
+    if not folder.is_dir():
+        return []
+    live, unreadable = _live_rounds(home, root)
+    stored = _stored(root)
     found = []
     for name in sorted(entry.name for entry in _scan(folder) if not entry.name.startswith(".") and _is_round_folder(entry)):
         place = folder / name
         size, files = _measure(place)
         found.append({"name": name, "bytes": size, "files": files, **_what_it_is(place, name), **_votes(root, name), "open": os.path.normcase(os.path.realpath(place)) in live})
     for entry in found:  # all are weighed before any is trimmed: each one looks at the others
-        entry["why_not"] = _why_not(entry, [other for other in found if other is not entry], days, now)
+        reasons = _why_not(entry, [other for other in found if other is not entry], days, now) + _not_stored(entry, stored)
+        if unreadable:
+            reasons.append(f"{', '.join(unreadable)} in the folder of the pages cannot be read, so it may be the page of this round: move it away if it is not a page that is waiting")
+        entry["why_not"] = "; ".join(reasons) or None
         entry["cleanable"] = entry["why_not"] is None
     return [{name: entry[name] for name in ("name", "bytes", "files", "kind", "created", "voted", "voted_at", "open", "cleanable", "why_not")} for entry in found]
 
@@ -235,17 +246,8 @@ def _scan(folder: Path) -> "list[os.DirEntry[str]]":
         return []
 
 
-def _is_link(path: "str | Path") -> bool:
-    """A symbolic link or, on Windows, any reparse point such as a junction: whatever leads somewhere else."""
-    try:
-        found = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(found.st_mode) or bool(getattr(found, "st_file_attributes", 0) & _REPARSE_POINT)
-
-
 def _is_round_folder(entry: "os.DirEntry[str]") -> bool:
-    return not _is_link(entry.path) and entry.is_dir(follow_symlinks=False)
+    return not inside.is_link(entry.path) and entry.is_dir(follow_symlinks=False)
 
 
 def _measure(folder: Path) -> "tuple[int, int]":
@@ -254,7 +256,7 @@ def _measure(folder: Path) -> "tuple[int, int]":
     pending = [folder]
     while pending:
         for entry in _scan(pending.pop()):
-            if _is_link(entry.path):
+            if inside.is_link(entry.path):
                 continue
             if entry.is_dir(follow_symlinks=False):
                 pending.append(Path(entry.path))
@@ -287,25 +289,46 @@ def _votes(project: Path, name: str) -> dict:
             raise formats.FormatError("this is the votes of another round")
         when = document.get("sent") or formats.timestamp(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
     except (OSError, formats.FormatError, ValueError, OverflowError):
-        return {"voted": False, "voted_at": None}
-    return {"voted": True, "voted_at": when}
+        return {"voted": False, "voted_at": None, "approved": []}
+    return {"voted": True, "voted_at": when, "approved": [item.get("id") for item in document["items"] if item.get("approved") is True]}
 
 
-def _live_rounds(home: Path, project: Path) -> "set[str]":
-    """The folders of the rounds of this project that a page of the user, still open, is waiting on."""
-    live = set()
+def _live_rounds(home: Path, project: Path) -> "tuple[set[str], list[str]]":
+    """The folders of the rounds of this project that a page of the user, still open, is waiting on; and the names of the
+    page files that cannot be read, any of which may be such a page."""
+    live, unreadable = set(), []
     for path in sorted((home / "pages").glob("*.json")):
         try:
             page = formats.read(path, "page")
         except (OSError, formats.FormatError):
-            continue  # a file that cannot be read says nothing about any round
+            if path.is_file():  # not a folder, and not gone meanwhile
+                unreadable.append(path.name)
+            continue
         if page["state"] in _LIVE_PAGES and _same_place(page["project"], project):
             live.add(os.path.normcase(os.path.realpath(Path(page["answers"]).parent)))
-    return live
+    return live, unreadable
 
 
-def _why_not(entry: dict, others: "list[dict]", days: float, now: datetime) -> "str | None":
-    """Why a round must stay, in a sentence; None if it can go."""
+def _stored(project: Path) -> "set[tuple[str, str]] | None":
+    """The items whose pictures the registry keeps, each as its round and its id. None if the registry cannot be read."""
+    try:
+        return {(entry["round"], entry["item"]) for entry in approvals._load(project)["approved"]}
+    except (OSError, formats.FormatError):
+        return None
+
+
+def _not_stored(entry: dict, stored: "set[tuple[str, str]] | None") -> "list[str]":
+    """What was approved in a round and is nowhere else: with the round, its pictures would be lost."""
+    if not entry["approved"]:
+        return []
+    if stored is None:
+        return ["keepcool/registry.json cannot be read, so it is not known whether what was approved in it is kept"]
+    left = sum((entry["name"], identifier) not in stored for identifier in entry["approved"])
+    return [f"{left} approved in it {'is' if left == 1 else 'are'} not in the registry yet (python kc.py approve store --round {entry['name']})"] if left else []
+
+
+def _why_not(entry: dict, others: "list[dict]", days: float, now: datetime) -> "list[str]":
+    """Why a round must stay; empty if its votes, its page and the other rounds let it go."""
     reasons = []
     if not entry["readable"]:
         reasons.append("its round.json cannot be read, so it is not known what this folder is")
@@ -324,7 +347,7 @@ def _why_not(entry: dict, others: "list[dict]", days: float, now: datetime) -> "
             reasons.append(f"{other['name']} corrects it and has not been voted yet")
         elif not other["readable"]:
             reasons.append(f"{other['name']} cannot be read and has not been voted, so it may correct this round")
-    return "; ".join(reasons) or None
+    return reasons
 
 
 # Cleaning
@@ -333,10 +356,11 @@ def _why_not(entry: dict, others: "list[dict]", days: float, now: datetime) -> "
 def clean(project: "str | Path", names: "list[str]", *, days: float = DAYS, home: "str | Path | None" = None, now: "datetime | None" = None) -> dict:
     """Deletes exactly these rounds, each only if it is cleanable now. Returns {"cleaned", "leftovers", "bytes"}.
 
-    If a name is not a round, or one round cannot go, SetupError says which and why, and nothing is deleted. The folders
-    are renamed before they are deleted, and if one cannot be renamed those that were are put back. What could not be
+    If a name is not a round, or one round cannot go, SetupError says which and why, and nothing is deleted. The rounds
+    are moved aside before they are deleted, and if one cannot be moved those that were are put back. What could not be
     deleted after that stays hidden under a ".cleaning-" name, is counted in "leftovers", and is tried again by the next
-    call, which also removes the leftovers of earlier ones, whatever the names are (they may be empty).
+    call, which also removes the leftovers of earlier ones, whatever the names are (they may be empty), and puts back the
+    rounds that were left aside and never condemned. What cannot be put back is counted in "leftovers" too.
     """
     if not isinstance(names, (list, tuple)):
         raise SetupError(f"the rounds to clean must be a list of names, found {formats._spell(names)}.")
@@ -345,6 +369,20 @@ def clean(project: "str | Path", names: "list[str]", *, days: float = DAYS, home
             raise SetupError(f"{formats._show(name)} is not the name of a round: a name is a text.")
     asked = list(dict.fromkeys(names))
     root = _project(project)
+    try:
+        folder = inside.place(root, root / "keepcool" / "rounds")
+    except inside.Outside as error:
+        raise SetupError(f"nothing was deleted: {error}") from None
+    if not folder.is_dir():
+        return _clean_alone(root, folder, asked, days, home, now)  # there is nothing to clean, nor to lock
+    with locks.alone(folder):
+        return _clean_alone(root, folder, asked, days, home, now)
+
+
+def _clean_alone(root: Path, folder: Path, asked: "list[str]", days: float, home: "str | Path | None", now: "datetime | None") -> dict:
+    """clean() for who holds the lock of the rounds."""
+    aside = [Path(entry.path) for entry in _scan(folder) if entry.name.startswith(".aside-") and _is_round_folder(entry)]
+    leftovers = sum(bool(_put_back(place)) for place in aside)
     found = {entry["name"]: entry for entry in weight(root, days=days, home=home, now=now)}
     unknown = [name for name in asked if name not in found]
     if unknown:
@@ -352,30 +390,41 @@ def clean(project: "str | Path", names: "list[str]", *, days: float = DAYS, home
     kept = [f"{name}: {found[name]['why_not']}" for name in asked if not found[name]["cleanable"]]
     if kept:
         raise SetupError("nothing was deleted. " + "; ".join(kept) + ".")
-    folder = root / "keepcool" / "rounds"
-    leftovers = _sweep(folder)
-    moved = _put_aside(folder, asked)
-    for place in moved:
-        leftovers += bool(_remove_tree(place))
+    leftovers += _sweep(folder)
+    if asked:
+        leftovers += bool(_remove_tree(_put_aside(folder, asked)))
     return {"cleaned": [{key: found[name][key] for key in ("name", "bytes", "files")} for name in asked], "leftovers": leftovers, "bytes": sum(found[name]["bytes"] for name in asked)}
 
 
-def _put_aside(folder: Path, names: "list[str]") -> "list[Path]":
-    """Renames each round to a hidden name, all or none."""
-    moved: "list[tuple[Path, Path]]" = []
-    for name in names:
-        aside = folder / f".cleaning-{name}-{secrets.token_hex(4)}"
-        try:
-            os.rename(folder / name, aside)
-        except OSError as error:
-            for original, hidden in reversed(moved):
-                try:
-                    os.rename(hidden, original)
-                except OSError:
-                    pass  # the first error is the one to report
-            raise SetupError(f"nothing was deleted: the round {name} could not be set aside ({error.strerror or error}). Is a program using its files?") from None
-        moved.append((folder / name, aside))
-    return [hidden for _, hidden in moved]
+def _put_aside(folder: Path, names: "list[str]") -> Path:
+    """Moves the rounds into a hidden folder, all or none, and gives that folder the name of what is to be deleted."""
+    mark = secrets.token_hex(4)
+    aside, condemned = folder / f".aside-{mark}", folder / f".cleaning-{mark}"
+    what = "the rounds"
+    try:
+        os.mkdir(aside)
+        for name in names:
+            what = f"the round {name}"
+            os.rename(folder / name, aside / name)
+        what = "the rounds"
+        os.rename(aside, condemned)
+    except OSError as error:
+        stuck = _put_back(aside)
+        left = f" {', '.join(stuck)} could not be put back: the next clean tries again." if stuck else ""
+        raise SetupError(f"nothing was deleted: {what} could not be set aside ({error.strerror or error}). Is a program using the files?{left}") from None
+    return condemned
+
+
+def _put_back(aside: Path) -> "list[str]":
+    """Moves the rounds that were set aside back to their place. Returns the names of those that could not be moved."""
+    stuck = []
+    for entry in _scan(aside):
+        place = aside.parent / entry.name
+        if os.path.lexists(place) or not _try(lambda path: os.rename(path, place), Path(entry.path)):
+            stuck.append(entry.name)
+    if not stuck:
+        _try(os.rmdir, aside)
+    return stuck
 
 
 def _sweep(folder: Path) -> int:
@@ -384,7 +433,7 @@ def _sweep(folder: Path) -> int:
     for entry in _scan(folder):
         if not entry.name.startswith(".cleaning-"):
             continue
-        if _is_link(entry.path):
+        if inside.is_link(entry.path):
             left += not _try(_remove_link, Path(entry.path))
         elif entry.is_dir(follow_symlinks=False):
             left += bool(_remove_tree(Path(entry.path)))
@@ -405,7 +454,7 @@ def _remove_tree(folder: Path) -> int:
     A link, or a junction, is removed itself and never entered. It is one walk with a list, not a recursion, so that a folder
     nested deeper than Python's limit is no problem.
     """
-    if _is_link(folder):
+    if inside.is_link(folder):
         return 0 if _try(_remove_link, folder) else 1
     failed, found = 0, []
     pending = [folder]
@@ -415,7 +464,7 @@ def _remove_tree(folder: Path) -> int:
         _try(_make_writable, place)
         for entry in _scan(place):
             path = Path(entry.path)
-            if _is_link(path):
+            if inside.is_link(path):
                 failed += not _try(_remove_link, path)
             elif entry.is_dir(follow_symlinks=False):
                 pending.append(path)
@@ -440,9 +489,12 @@ def _remove_file(path: Path) -> None:
 
 
 def _remove_link(path: Path) -> None:
-    """Removes the link and only that: a link to a folder is a file on POSIX and, on Windows, a folder to remove empty."""
+    """Removes the link and only that: a link to a folder is a file on POSIX and, on Windows, a folder to remove empty.
+
+    It is never made writable first, as a file is: that would change what it leads to.
+    """
     try:
-        _remove_file(path)
+        os.unlink(path)
     except OSError:
         os.rmdir(path)
 

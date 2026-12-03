@@ -35,11 +35,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from . import formats, locks
+from . import formats, inside, locks
 
 STATES = formats.RULE_STATES
 LANGUAGES = formats.LANGUAGES
@@ -125,7 +126,7 @@ def _alone(project: "str | Path") -> Iterator[None]:
 
     The rollback of a failed save happens inside it too, so it can only put back what this program wrote.
     """
-    path = _json_path(project)
+    path = inside.place(project, _json_path(project))
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with locks.alone(path):
@@ -167,7 +168,7 @@ def _save(project: "str | Path", rules: "list[dict]") -> None:
     target = _readable_path(project, config)
     _refuse_hand_written(target)
     content = readable(rules, _language(config)).encode("utf-8")
-    path = _json_path(project)
+    path = inside.place(project, _json_path(project))
     before = path.read_bytes() if path.is_file() else None
     others: dict = {}
     if before is not None:
@@ -175,6 +176,8 @@ def _save(project: "str | Path", rules: "list[dict]") -> None:
             others = {name: value for name, value in formats.read(path, "rules").items() if name not in ("format", "version", "rules")}
     formats.write(path, "rules", {**others, "rules": rules})
     try:
+        if target.exists() and os.path.samefile(target, path):  # a name that led to nothing before: on Windows RULES~1.JSO is rules.json from the moment it is there
+            raise RulesError(f'"folders" in keepcool.json says {target.name!r} for the readable rules: it cannot be rules.json itself.')
         if not target.is_file() or target.read_bytes() != content:
             formats._replace(target, content)
     except BaseException:
@@ -220,16 +223,18 @@ def _readable_path(project: Path, config: dict) -> Path:
         problem = "it cannot have a colon in it: on Windows that names a stream of another file"
     elif any(part not in (".", "..") and part != part.rstrip(". ") for part in re.split(r"[\\/]", where)):
         problem = "no name in it can end with a dot or a space: Windows drops them, and the file is another one"
-    elif any(part.casefold() == ".git" for part in re.split(r"[\\/]", where)):
-        problem = "it cannot be inside .git"
     else:
-        target = (root / where).resolve()
-        if root not in target.parents:
-            problem = "it must stay inside the project"
-        elif target == _json_path(root).resolve():
-            problem = "it cannot be rules.json itself"
+        try:
+            target = inside.place(root, root / where).resolve()
+        except inside.Outside as error:
+            problem = str(error).rstrip(".")
         else:
-            return target
+            if target == root:
+                problem = "it must be a file inside the project"
+            elif target == _json_path(root).resolve():
+                problem = "it cannot be rules.json itself"
+            else:
+                return target
     raise RulesError(f'"folders" in keepcool.json says {where!r} for the readable rules: {problem}.')
 
 

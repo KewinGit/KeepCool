@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -31,7 +33,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import checks, formats, locks, pages, pageserver, rounds, scenes, trust, votes
+from . import checks, formats, inside, locks, pages, pageserver, rounds, scenes, trust, votes
 from .votes import VotesError
 
 #: How long open_page waits for the server to say where the page is, before it gives up and stops it.
@@ -64,24 +66,37 @@ def open_page(project: "str | Path", round_name: str, *, title: str, lead: "str 
     is gone (the machine was restarted) is closed as cancelled, and the new page starts from its draft.
     The page shows what the checks found, if they were run (they are not run here), and the pictures the
     round says were redone before it was shown. linger_s is how long the server stays after the page closes.
+    Of two that open the same round at once, the second waits and is given the page of the first.
     """
     project = Path(project).resolve()
     home = Path(home) if home is not None else trust.default_home()
     if not round_name or rounds.slug(round_name) != round_name or not (project / "keepcool" / "rounds" / round_name / "round.json").is_file():
         raise ReviewError(f"there is no round {round_name!r} in {project.name}.")
-    folder = project / "keepcool" / "rounds" / round_name
-    answers = folder / "answers.json"
+    folder = inside.place(project, project / "keepcool" / "rounds" / round_name)
+    home.mkdir(parents=True, exist_ok=True)
+    with locks.alone(home / f"opening-{hashlib.sha256(os.path.normcase(folder).encode('utf-8', 'surrogatepass')).hexdigest()[:16]}"):
+        return _open_alone(project, folder, title, lead, home, linger_s)
+
+
+def _open_alone(project: Path, folder: Path, title: str, lead: "str | None", home: Path, linger_s: float) -> dict:
+    """open_page() for who holds the lock of the round."""
+    round_name, answers = folder.name, folder / "answers.json"
     if (project / "keepcool" / "votes" / f"{round_name}.json").exists():
         raise ReviewError(f"{round_name} has been voted already: its page is not opened again.")
-    if answers.exists():
+    mine = [(path, page) for path, page in _pages(project, home) if _same(page["answers"], answers)]
+    if answers.exists() and any(_to_collect(page) for _, page in mine):
         raise ReviewError(f"the answers are already there for {round_name}: collect them (python kc.py review collect).")
     gone = []
-    for path, document in _pages(project, home):
-        if document["state"] == "open" and _same(document["answers"], answers):
-            if _alive(document):
-                return {"url": document["url"], "id": document["id"], "page_file": str(path)}
-            gone.append((path, document))
+    for path, page in mine:
+        if page["state"] == "open":
+            if _alive(page):
+                return {"url": page["url"], "id": page["id"], "page_file": str(path)}
+            gone.append((path, page))
     document = rounds.read(folder)
+    votes._refuse_names(document)  # what is answered must be such that it can be collected
+    if os.path.lexists(answers):
+        # They are of no page that is waiting: they came with the project, say. A page never writes over answers, so they are moved.
+        formats._patiently(lambda: os.rename(answers, folder / f"answers-set-aside-{secrets.token_hex(4)}.json"))
     # What the checks found (when they were run, they are not run here) and what was redone go into the page, so that it shows both.
     marks = checks.for_page(project, round_name)
     pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)), checks=marks, redone=document.get("redone"))
@@ -208,6 +223,23 @@ def _round_of(document: dict) -> str:
     return Path(document["answers"]).parent.name
 
 
+def _to_collect(document: dict) -> bool:
+    """True if this page of a round was answered and not collected.
+
+    It is, too, if the page file says "open", the answers are there, written by this very page, and its server is gone:
+    the machine stopped after the answers were written and before the page file could say so.
+    """
+    if document["kind"] not in ROUND_KINDS:
+        return False
+    if document["state"] != "open":
+        return document["state"] == "sent"
+    try:
+        answered = formats.read(document["answers"], "answers")["page"] == document["id"]
+    except (OSError, formats.FormatError):
+        return False
+    return answered and not _alive(document)
+
+
 def _answers_time(document: dict) -> "str | None":
     try:
         return formats.read(document["answers"], "answers")["sent"]
@@ -222,7 +254,7 @@ def waiting(project: "str | Path", home: "str | Path | None" = None) -> "list[di
     return [
         {"page": document["id"], "title": document["title"], "kind": document["kind"], "round": _round_of(document), "sent": _answers_time(document), "answers": document["answers"]}
         for _, document in _pages(project, home)
-        if document["state"] == "sent" and document["kind"] in ROUND_KINDS
+        if _to_collect(document)
     ]
 
 
@@ -258,7 +290,7 @@ def collect(project: "str | Path", home: "str | Path | None" = None) -> dict:
         try:
             with locks.alone(path):
                 document = formats.read(path, "page")
-                if document["state"] != "sent":
+                if not _to_collect(document):
                     continue  # another collector has been here
                 told = _collect_one(project, document)
                 formats.write(path, "page", {**document, "state": "collected", "updated": formats.timestamp()})

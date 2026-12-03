@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import random
 import time
 from pathlib import Path
 from typing import Iterator
@@ -24,8 +25,12 @@ if os.name == "nt":
 else:
     import fcntl
 
-#: Another writer is waited for this long.
+#: Another writer is waited for this long. A person may be waiting in front of a page meanwhile.
 WAIT_S = 10
+
+#: How long one who waits pauses before asking again: short, and different each time. With one fixed pace for all, those who come and
+#: go all the time take the lock again and again, and one who waits may come too late every time.
+_PAUSE_S = (0.001, 0.02)
 
 
 class Busy(OSError):
@@ -57,7 +62,7 @@ def _taken(lock: Path) -> int:
             while not _held(handle):
                 if time.monotonic() > deadline:
                     raise Busy(f"{lock}: somebody else has been writing for more than {WAIT_S} seconds. Try again later.")
-                time.sleep(0.05)
+                time.sleep(random.uniform(*_PAUSE_S))
             if _in_place(handle, lock):
                 return handle
         except BaseException:
