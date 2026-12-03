@@ -514,6 +514,22 @@ class Writing(Case):
         self.assertEqual(len(refusals), 2)
 
 
+class Nesting(Case):
+    """Data nested more deeply than Python can look into is refused in words, not with a crash."""
+
+    def test_data_nested_too_deeply_is_a_format_error(self) -> None:
+        deep: object = []
+        for _ in range(100_000):
+            deep = [deep]
+        for write in (formats.write, formats.create):
+            with self.subTest(write=write.__name__):
+                with self.assertRaises(formats.FormatError) as caught:
+                    write(self.path, "draft", {"page": "p-1", "revision": 1, "saved": "2026-01-31T09:30:00Z", "draft": {"x": deep}})
+                self.assertIn("nested too deeply", str(caught.exception))
+                self.assertFalse(self.path.exists())
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+
 class Creating(Case):
     """create() is write() for a file that must not be there yet."""
 
@@ -526,8 +542,9 @@ class Creating(Case):
     def test_a_file_that_is_there_stays_as_it_was(self) -> None:
         path = self.folder / "answers.json"
         path.write_text("anything at all", encoding="utf-8")
-        with self.assertRaises(FileExistsError):
+        with self.assertRaises(formats.AlreadyThere) as caught:
             formats.create(path, "answers", SAMPLES["answers"])
+        self.assertIsInstance(caught.exception, FileExistsError)  # what a caller that knows nothing of AlreadyThere catches
         self.assertEqual(path.read_text(encoding="utf-8"), "anything at all")
         self.assertEqual([p.name for p in self.folder.iterdir()], ["answers.json"])
 
@@ -547,7 +564,7 @@ class Creating(Case):
             try:
                 formats.create(path, "answers", {**SAMPLES["answers"], "answers": {"who": who}})
                 created.append(who)
-            except FileExistsError:
+            except formats.AlreadyThere:
                 refused.append(who)
 
         threads = [threading.Thread(target=create, args=(who,)) for who in range(8)]
@@ -565,10 +582,50 @@ class Creating(Case):
         with mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links here")):
             formats.create(path, "answers", SAMPLES["answers"])
             before = path.read_bytes()
-            with self.assertRaises(FileExistsError):
+            with self.assertRaises(formats.AlreadyThere):
                 formats.create(path, "answers", {**SAMPLES["answers"], "answers": {"who": "second"}})
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual([p.name for p in self.folder.iterdir()], ["answers.json"])
+
+    @unittest.skipIf(os.name == "nt", "on Windows the file is made by a rename, which needs no links")
+    def test_a_disk_without_links_leaves_no_half_written_file_behind(self) -> None:
+        path = self.folder / "answers.json"
+        real_fsync = os.fsync
+        calls: list = []
+
+        def disk_fills_up_at_the_second_file(descriptor: int) -> None:
+            calls.append(descriptor)  # the first is the temporary file, which is fine; the second is the file itself
+            if len(calls) > 1:
+                raise OSError(errno.ENOSPC, "no space left")
+            real_fsync(descriptor)
+
+        with mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links here")):
+            with mock.patch.object(os, "fsync", side_effect=disk_fills_up_at_the_second_file):
+                with self.assertRaises(OSError) as caught:
+                    formats.create(path, "answers", SAMPLES["answers"])
+        self.assertEqual(len(calls), 2)
+        self.assertNotIsInstance(caught.exception, FileExistsError)
+        self.assertEqual(list(self.folder.iterdir()), [])
+        formats.create(path, "answers", SAMPLES["answers"])  # nothing is in the way of a second try
+
+    def test_a_failed_write_leaves_no_temporary_file(self) -> None:
+        path = self.folder / "answers.json"
+        for write in (formats.create, formats.write):
+            with self.subTest(write=write.__name__), mock.patch.object(os, "fsync", side_effect=OSError(errno.ENOSPC, "no space left")):
+                with self.assertRaises(OSError):
+                    write(path, "answers", SAMPLES["answers"])
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_a_parent_that_is_a_file_is_not_a_file_that_is_there(self) -> None:
+        (self.folder / "parent").write_text("not a folder", encoding="utf-8")
+        for path in (self.folder / "parent" / "answers.json", self.folder / "parent" / "deeper" / "answers.json"):
+            with self.subTest(path=path.relative_to(self.folder).as_posix()):
+                with self.assertRaises(OSError) as caught:
+                    formats.create(path, "answers", SAMPLES["answers"])
+                self.assertIsInstance(caught.exception, NotADirectoryError)
+                self.assertNotIsInstance(caught.exception, FileExistsError)
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["parent"])
+        self.assertEqual((self.folder / "parent").read_text(encoding="utf-8"), "not a folder")
 
 
 class OlderVersions(Case):

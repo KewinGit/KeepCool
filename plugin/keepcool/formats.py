@@ -80,6 +80,10 @@ class FormatError(ValueError):
     """A data file cannot be read or written as asked."""
 
 
+class AlreadyThere(FileExistsError):
+    """create() found something at the path itself. A parent that is a file is a NotADirectoryError instead."""
+
+
 @dataclass(frozen=True)
 class Kind:
     """One kind of data file: its name, its current version and its top-level fields.
@@ -463,7 +467,7 @@ def write(path: "str | os.PathLike[str]", kind: "str | Kind", data: dict) -> Non
 
 
 def create(path: "str | os.PathLike[str]", kind: "str | Kind", data: dict) -> None:
-    """Like write(), for a file that must not be there yet: if it is, FileExistsError, and it stays as it was.
+    """Like write(), for a file that must not be there yet: if it is, AlreadyThere (a FileExistsError), and it stays as it was.
 
     Of many programs that create the same file at the same moment, exactly one succeeds.
     """
@@ -483,7 +487,10 @@ def _content(path: Path, kind: "str | Kind", data: dict) -> bytes:
             f"{path}: refusing to write version {json.dumps(data['version'])} of the {kind.name} format: "
             f"this KeepCool writes version {kind.version}."
         )
-    strange_key = _key_that_is_not_text(data)
+    try:
+        strange_key = _key_that_is_not_text(data)
+    except RecursionError:
+        raise FormatError(f"{path}: the data cannot be written as JSON (lists or objects nested too deeply).") from None
     if strange_key:
         raise FormatError(f"{path}: {strange_key}.")
     document = {"format": kind.format, "version": kind.version}
@@ -632,32 +639,47 @@ _NO_LINKS = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.E
 
 
 def _create(path: Path, content: bytes) -> None:
-    """The whole file in one move, which fails with FileExistsError if something has that name already."""
+    """The whole file in one move, which fails with AlreadyThere if something has that name already."""
     path = Path(os.path.realpath(path))
     temporary = _temporary(path, content)
     try:
-        if os.name == "nt":
-            _patiently(lambda: os.rename(temporary, path))  # on Windows, unlike elsewhere, a rename never replaces
-            return
         try:
-            os.link(temporary, path)
-        except OSError as error:
-            if error.errno not in _NO_LINKS:
-                raise
-            # Still one winner, but for an instant a reader may find a file that is not whole yet.
-            with open(path, "xb") as out:
-                out.write(content)
-                out.flush()
-                os.fsync(out.fileno())
+            if os.name == "nt":
+                _patiently(lambda: os.rename(temporary, path))  # on Windows, unlike elsewhere, a rename never replaces
+                return
+            try:
+                os.link(temporary, path)
+            except OSError as error:
+                if error.errno not in _NO_LINKS:
+                    raise
+                _write_without_links(path, content)
+        except FileExistsError:
+            raise AlreadyThere(errno.EEXIST, "the file is already there", str(path)) from None
         _discard(temporary)
     except BaseException:
         _discard(temporary)
         raise
 
 
+def _write_without_links(path: Path, content: bytes) -> None:
+    """Still one winner, but for an instant a reader may find a file that is not whole yet."""
+    out = open(path, "xb")  # FileExistsError here means the file was there: it is not ours to remove
+    try:
+        with out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        _discard(path)  # this call made it, so a half-written one must not stay
+        raise
+
+
 def _temporary(path: Path, content: bytes) -> Path:
     """The content, safely on disk under another name next to where it has to go."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except FileExistsError:  # some folder on the way is a file
+        raise NotADirectoryError(errno.ENOTDIR, "not a folder", str(path.parent)) from None
     temporary = path.with_name(f"{path.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
     # os.open and not tempfile: the new file gets the permissions any new file gets here, not the
     # owner-only ones of a temporary file, which the move would then leave on the data file.
