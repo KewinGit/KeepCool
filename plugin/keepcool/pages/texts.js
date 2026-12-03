@@ -83,13 +83,13 @@ const ENGLISH = {
   tasteCount: (n, all) => `Taste: ${n} of ${all} decided`,
   changedElsewhere: 'The answers changed in another window, so nothing was sent. Look at them again and send.',
   methodsTitle: 'Which method of reduction?', methodsLead: 'The same pictures, made small with every method. Tap a picture to choose its method.',
-  methodsLeadSize: (size) => 'The same pictures, made ' + (size.width && size.height ? size.width + ' × ' + size.height : size.height ? size.height + ' pixels high' : size.width + ' pixels wide') + ' with every method. Tap a picture to choose its method.',
+  methodsLeadSize: (size) => 'The same pictures, made small with every method (asked: ' + (size.width && size.height ? size.width + ' × ' + size.height + ' pixels' : size.height ? size.height + ' pixels high' : size.width + ' pixels wide') + '). Tap a picture to choose its method.',
   methodsWhat: 'What each method does', methodsNote: 'Note for Claude (optional)', methodsNoteHint: 'For example: the shield is too dark',
   methodNames: { average: 'Average', dominant: 'Dominant colour', grid: 'Found grid' },
   methodWhat: {
     average: 'Averages the colours of each area: soft, but outline and fill blend together.',
     dominant: 'Takes the colour that is most present in each area: sharp outlines.',
-    grid: 'Looks for the squares already drawn in the picture. If there are none, it gives up.',
+    grid: 'Looks for the squares already drawn in the picture and makes each one a pixel, so the size is the one of the drawing. If there are none, it gives up.',
   },
   tabs: { big: 'Enlarged', real: 'Real size', place: 'In their place' }, tabsLabel: 'How the pictures are shown',
   original: 'Original', styleOf: (name) => 'style “' + name + '”', familyOf: (name) => 'family “' + name + '”',
@@ -105,7 +105,7 @@ const ENGLISH = {
     if (text === 'the chain made no picture of it') return 'It made no picture of this one.';
     return `It cannot: ${text}`;
   },
-  skippedNote: (name, why) => `${name} is not compared: ${why}.`,
+  skippedNote: (name, why) => (/^it refused every picture/.test(why) ? `${name} works on none of these pictures${/no grid of squares/.test(why) ? ': they have no regular squares' : ''}.` : `${name} is not compared: ${why}.`),
   scopeLabel: 'Where it holds', scopeOfFamily: (name) => 'for the family “' + name + '”', scopeOfStyle: (name) => 'for the whole style “' + name + '”',
   methodsScopeFamily: (name) => 'For the family “' + name + '”', scopeFamilyWhy: 'The other families of this style stay as they are.',
   methodsScopeStyle: (name) => 'For the whole style “' + name + '”', scopeStyleWhy: 'It holds for every family that has no method of its own.',
@@ -198,13 +198,13 @@ const ITALIAN = {
   tasteCount: (n, all) => `Gusto: ${n} su ${all} ${n === 1 ? 'deciso' : 'decisi'}`,
   changedElsewhere: 'Le risposte sono cambiate in un\'altra finestra, quindi non è stato inviato niente. Riguardale e invia.',
   methodsTitle: 'Quale metodo di riduzione?', methodsLead: 'Le stesse immagini, rese piccole con ogni metodo. Tocca un\'immagine per scegliere il suo metodo.',
-  methodsLeadSize: (size) => 'Le stesse immagini, portate a ' + (size.width && size.height ? size.width + ' × ' + size.height : size.height ? size.height : size.width + ' di larghezza') + ' pixel con ogni metodo. Tocca un\'immagine per scegliere il suo metodo.',
+  methodsLeadSize: (size) => 'Le stesse immagini, rese piccole con ogni metodo (misura chiesta: ' + (size.width && size.height ? size.width + ' × ' + size.height + ' pixel' : size.height ? size.height + ' pixel di altezza' : size.width + ' pixel di larghezza') + '). Tocca un\'immagine per scegliere il suo metodo.',
   methodsWhat: 'Che cosa fa ogni metodo', methodsNote: 'Nota per Claude (facoltativa)', methodsNoteHint: 'Per esempio: lo scudo è troppo scuro',
   methodNames: { average: 'Media', dominant: 'Colore dominante', grid: 'Griglia trovata' },
   methodWhat: {
     average: 'Fa la media dei colori di ogni zona: morbido, ma contorno e riempimento si mescolano.',
     dominant: 'Prende il colore più presente in ogni zona: contorni netti.',
-    grid: 'Cerca i quadretti già disegnati nell\'immagine. Se non ci sono, rinuncia.',
+    grid: 'Cerca i quadretti già disegnati nell\'immagine e di ognuno fa un pixel, quindi la misura è quella del disegno. Se non ci sono, rinuncia.',
   },
   tabs: { big: 'Ingrandite', real: 'Reali', place: 'Al loro posto' }, tabsLabel: 'Come si vedono le immagini',
   original: 'Originale', styleOf: (name) => 'stile «' + name + '»', familyOf: (name) => 'famiglia «' + name + '»',
@@ -220,7 +220,7 @@ const ITALIAN = {
     if (text === 'the chain made no picture of it') return 'Non ha prodotto nessuna immagine di questa.';
     return `Non riesce: ${text}`;
   },
-  skippedNote: (name, why) => `${name} non è confrontato: ${why}.`,
+  skippedNote: (name, why) => (/^it refused every picture/.test(why) ? `${name} non riesce su nessuna di queste immagini${/no grid of squares/.test(why) ? ': non hanno quadretti regolari' : ''}.` : `${name} non è confrontato: ${why}.`),
   scopeLabel: 'Dove vale', scopeOfFamily: (name) => 'per la famiglia «' + name + '»', scopeOfStyle: (name) => 'per tutto lo stile «' + name + '»',
   methodsScopeFamily: (name) => 'Per la famiglia «' + name + '»', scopeFamilyWhy: 'Le altre famiglie di questo stile restano come sono.',
   methodsScopeStyle: (name) => 'Per tutto lo stile «' + name + '»', scopeStyleWhy: 'Vale per ogni famiglia che non ha un metodo suo.',

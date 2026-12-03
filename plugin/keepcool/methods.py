@@ -55,6 +55,9 @@ SCOPES = ("family", "style")
 #: Colours are counted in pictures up to this many pixels; the pictures of the methods are small.
 MOST_PIXELS_COUNTED = 1_000_000
 
+#: How the reason of a method that made none of the pictures begins; the page has words for it.
+ALL_REFUSED = "it refused every picture"
+
 #: The id of a comparison: eight digits of a hash, and a number if the same comparison was answered before.
 _ID = re.compile(r"[0-9a-f]{8}(-[0-9]{1,3})?\Z")  # \Z and not $: $ would let a trailing newline through
 
@@ -162,7 +165,8 @@ def _from_round(project: Path, round_name: str) -> "list[dict]":
             continue
         if path.suffix.lower() not in rounds.LARGE_SUFFIXES:
             continue
-        found.append({"id": item["id"], "path": path, "subject": item.get("subject") or item["id"]})
+        seed = item["origin"].get("seed") if isinstance(item.get("origin"), dict) else None
+        found.append({"id": item["id"], "path": path, "subject": item.get("subject") or item["id"], **({"seed": seed} if type(seed) is int else {})})
     if not found:
         raise MethodsError(f"the round {round_name} has no picture that can be compared (a still PNG, JPEG or WebP).")
     return found
@@ -270,7 +274,11 @@ def _build(project: Path, compare_id: str, *, style: str, family: "str | None", 
             else:
                 why = result["methods"][name]["refused"].get(picture["path"].name) or "the chain made no picture of it"
                 cells.append({"method": name, "refused": why})
-        subjects.append({"id": picture["id"], "name": picture["subject"], "original": original, "cells": cells})
+        subjects.append({"id": picture["id"], "name": picture["subject"], **({"seed": picture["seed"]} if "seed" in picture else {}), "original": original, "cells": cells})
+    skipped = dict(result["skipped"])
+    for name in result["methods"]:
+        if name not in shown:  # it has no column, so the page says why
+            skipped[name] = f"{ALL_REFUSED}: {next(iter(result['methods'][name]['refused'].values()), 'it made no picture')}"
     view: dict = {
         "title": title,
         "project": project.name,
@@ -279,7 +287,7 @@ def _build(project: Path, compare_id: str, *, style: str, family: "str | None", 
         "subjects": subjects,
         "methods": [{"name": name, "description": table[name].description} for name in shown],
     }
-    for name, value in (("family", family), ("round", round_name), ("lead", lead), ("size", size or None), ("skipped", result["skipped"] or None)):
+    for name, value in (("family", family), ("round", round_name), ("lead", lead), ("size", size or None), ("skipped", skipped or None)):
         if value:
             view[name] = value
     place = _place_of(project, folder, family, notes)

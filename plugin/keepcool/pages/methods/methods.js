@@ -50,6 +50,13 @@ async function start() {
   const whatOf = (method) => (Object.hasOwn(words.methodWhat, method) ? words.methodWhat[method] : (data.methods.find((one) => one.name === method) || {}).description || '');
   const subjects = listOf(data.subjects);
   const total = subjects.length;
+  /** The name of a subject and, when the page has more than one picture of it, which one this is. */
+  const which = (subject) => {
+    const same = subjects.filter((one) => one.name === subject.name);
+    if (same.length < 2) return '';
+    return Number.isInteger(subject.seed) ? words.seed(subject.seed) : words.try(same.indexOf(subject) + 1);
+  };
+  const titleOf = (subject) => [readable(subject.name), which(subject)].filter(Boolean).join(' · ');
   const views = data.place ? ['big', 'real', 'place'] : ['big', 'real'];
   const scopeText = (scope) => (scope === 'family' ? words.scopeOfFamily(data.family) : words.scopeOfStyle(data.style));
   const kline = ['KeepCool', data.project, words.styleOf(data.style), data.family ? words.familyOf(data.family) : ''].filter(Boolean).join(' · ');
@@ -113,7 +120,7 @@ async function start() {
     for (const cell of subject.cells) {
       if (!cell.file) continue;
       const id = subject.id + '/' + cell.method;
-      items.set(id, { id, method: cell.method, subject, cell, name: readable(subject.name), variant: nameOf(cell.method), full: readable(subject.name) + ' · ' + nameOf(cell.method), type: 'image', file: cell.file });
+      items.set(id, { id, method: cell.method, subject, cell, name: titleOf(subject), variant: nameOf(cell.method), full: titleOf(subject) + ' · ' + nameOf(cell.method), type: 'image', file: cell.file });
       if (data.place) places[id] = data.place;
     }
   }
@@ -147,7 +154,7 @@ async function start() {
 
   const originalCell = (subject) => {
     const size = h('span', {});
-    const picture = h('img', { class: 'gr', src: subject.original, alt: readable(subject.name) + ' · ' + words.original });
+    const picture = h('img', { class: 'gr', src: subject.original, alt: titleOf(subject) + ' · ' + words.original });
     picture.addEventListener('load', () => { size.textContent = picture.naturalWidth + ' × ' + picture.naturalHeight; });
     return h('div', { class: 'mt orig' }, h('div', { class: 'pic' }, picture), h('div', { class: 'cap' }, h('b', {}, words.original), size));
   };
@@ -159,12 +166,12 @@ async function start() {
     const item = items.get(subject.id + '/' + cell.method);
     const screen = state.view === 'place' ? new PlaceScreen(item, data.place) : new Screen(item, '');
     const numbers = numbersOf(cell);
-    const label = words.cellLabel(readable(subject.name), nameOf(cell.method), numbers);
+    const label = words.cellLabel(titleOf(subject), nameOf(cell.method), numbers);
     const pic = h('button', { class: 'pic', type: 'button', 'aria-pressed': 'false', 'aria-label': label, 'data-pick': cell.method, onclick: () => choose(cell.method) },
       screen.element, h('span', { class: 'vb' }, icon('check')));
     longPress(pic, () => enlarge(item));
     screens.push({ screen, pic });
-    const expand = h('button', { class: 'exp', type: 'button', 'aria-label': words.enlargeCell(readable(subject.name), nameOf(cell.method)), onclick: () => enlarge(item) }, h('span', {}, icon('expand')));
+    const expand = h('button', { class: 'exp', type: 'button', 'aria-label': words.enlargeCell(titleOf(subject), nameOf(cell.method)), onclick: () => enlarge(item) }, h('span', {}, icon('expand')));
     return h('div', { class: 'mt', 'data-m': cell.method }, pic, expand, h('div', { class: 'cap' }, h('b', {}, nameOf(cell.method)), h('span', {}, numbers)));
   };
 
@@ -182,7 +189,7 @@ async function start() {
   function paint() {
     screens = [];
     main.setAttribute('aria-label', words.tabs[state.view]);
-    main.replaceChildren(...subjects.map((subject) => h('section', { class: 'subj', 'aria-label': readable(subject.name) }, h('header', {}, h('h2', {}, readable(subject.name))),
+    main.replaceChildren(...subjects.map((subject) => h('section', { class: 'subj', 'aria-label': titleOf(subject) }, h('header', {}, h('h2', {}, readable(subject.name)), which(subject) ? h('small', {}, which(subject)) : ''),
       h('div', { class: 'mgrid' }, originalCell(subject), subject.cells.map((cell) => (cell.file ? madeCell(subject, cell) : refusedCell(cell)))))));
     for (const button of tabs.querySelectorAll('button')) {
       button.setAttribute('aria-selected', String(button.dataset.view === state.view));

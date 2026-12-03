@@ -28,8 +28,8 @@ SUBJECTS = (("potion", 17, 32), ("mushroom", 34, 32), ("shield", 32, 32), ("whit
 COLOURS = {"average": RED, "dominant": GREEN, "grid": BLUE}
 
 
-def build(root: Path, *, scene: bool = False, make: Any = png, refuse: str = "no grid of squares was found in the picture: the best is squares of about 63.7 pixels, but only 3% sure, and 50% is needed") -> "tuple[Path, str, Path]":
-    """A project and the page of its comparison, as methods.open_page writes it, without drawing anything. make(colour, width, height) is the picture."""
+def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png, refuse: str = "no grid of squares was found in the picture: the best is squares of about 63.7 pixels, but only 3% sure, and 50% is needed") -> "tuple[Path, str, Path]":
+    """A project and the page of its comparison, as methods.open_page writes it, without drawing anything. make(colour, width, height) is the picture. odd: the grid refuses every picture, and the first two are of one subject."""
     project = root / "workshop"
     (project / "keepcool" / "styles").mkdir(parents=True)
     (project / "art").mkdir()
@@ -50,9 +50,9 @@ def build(root: Path, *, scene: bool = False, make: Any = png, refuse: str = "no
     for position, (subject, width, height) in enumerate(SUBJECTS):
         original = project / "art" / f"{subject}.png"
         original.write_bytes(make(GREEN, 64, 64))
-        chosen.append({"id": subject, "path": original, "subject": subject})
+        chosen.append({"id": subject, "path": original, "subject": "potion", "seed": 11 + position} if odd and position < 2 else {"id": subject, "path": original, "subject": subject})
         for name, colour in COLOURS.items():
-            if name == "grid" and position < len(SUBJECTS) - 1:
+            if name == "grid" and (odd or position < len(SUBJECTS) - 1):
                 result["methods"][name]["refused"][original.name] = refuse
                 continue
             (made / name / f"{subject}.png").write_bytes(make(colour, width, height))
@@ -64,6 +64,7 @@ def build(root: Path, *, scene: bool = False, make: Any = png, refuse: str = "no
 @unittest.skipUnless(sync_playwright, "Playwright is not installed")
 class Case(unittest.TestCase):
     scene = False
+    odd = False
     size: dict = DESK
     playwright: Any
     browser: Any
@@ -83,7 +84,7 @@ class Case(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
-        self.project, self.id, self.folder = build(self.root, scene=self.scene)
+        self.project, self.id, self.folder = build(self.root, scene=self.scene, odd=self.odd)
         self.answers = self.folder / "answers.json"
         view = formats.read(self.folder / "data.json", "methodsview")
         self.server = MethodsServer(view=view, compare_id=self.id, project=self.project, title="Which method of reduction?", home=self.root / "home")
@@ -130,6 +131,21 @@ class Case(unittest.TestCase):
         page.locator(".sheet .primary").click()
         page.wait_for_selector(".sentbanner")
         return formats.read(self.answers, "answers")["answers"]
+
+
+class Odd(Case):
+    odd = True
+
+    def test_a_method_that_refused_every_picture_has_no_column_and_the_page_says_so(self) -> None:
+        page = self.open()
+        self.assertEqual(page.locator(".mt.no").count(), 0)
+        self.assertEqual(page.locator("p.small").all_inner_texts(), ["Found grid works on none of these pictures: they have no regular squares."])
+
+    def test_two_pictures_of_one_subject_are_told_apart(self) -> None:
+        page = self.open()
+        self.assertEqual(page.locator(".subj > header").all_inner_texts()[:2], ["Potion\nseed 11", "Potion\nseed 12"])
+        self.assertEqual(page.locator(".subj").nth(1).get_attribute("aria-label"), "Potion · seed 12")
+        self.assertEqual(page.locator(".subj > header").nth(2).inner_text(), "Shield")
 
 
 class Scenarios:
