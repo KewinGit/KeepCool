@@ -506,6 +506,19 @@ class OpenedAgain(Case):
         self.assertEqual(self.call("POST", "/api/draft", {"code": page.code, "draft": {"red-potion-1": "reject"}}, page=page)[1]["revision"], 2)
 
 
+    def test_the_draft_it_is_given_is_on_disk_before_anything_changes(self) -> None:
+        page = self.open_page(draft={"red-potion-1": "like"}, answers=self.root / "round" / "answers-2.json")
+        on_disk = formats.read(self.home / "drafts" / f"{page.id}.json", "draft")
+        self.assertEqual((on_disk["page"], on_disk["revision"], on_disk["draft"]), (page.id, 1, {"red-potion-1": "like"}))
+        self.assertEqual(on_disk["saved"], page.view()["saved"])
+
+    def test_a_page_that_cannot_open_leaves_no_draft(self) -> None:
+        page = self.make_page(draft={"red-potion-1": "like"}, answers=self.root / "round" / "answers-2.json")
+        with mock.patch.object(page, "_page_document", side_effect=OSError("no")), self.assertRaises(OSError):
+            page.start()
+        self.assertEqual([path for path in (self.home / "drafts").glob("*")], [])
+
+
 class Submission(Case):
     def test_the_answers_are_written_and_the_page_says_sent(self) -> None:
         self.call("POST", "/api/draft", self.signed(draft={"red-potion-1": "like"}))
@@ -1096,6 +1109,56 @@ class DiskTrouble(Case):
 
         with mock.patch.object(formats, "write", side_effect=draft_in_the_way):
             self.assertEqual(self.call("POST", "/api/draft", self.signed(draft={"a": 1}))[0], 500)
+
+
+class SendingMore(Case):
+    """A page whose sending does something more: that step and the answers file are made both or neither."""
+
+    def open_failing(self, *errors: "BaseException | None") -> PageServer:
+        """A page whose extra step raises these errors, one for each time it is sent."""
+        left = list(errors)
+        self.written: list = []
+
+        class More(PageServer):
+            def once_written(self, answers: dict) -> None:
+                test.written.append(formats.read(self.answers_file, "answers")["answers"])
+                error = left.pop(0)
+                if error is not None:
+                    raise error
+
+        test = self
+        with mock.patch.dict(globals(), {"PageServer": More}):
+            return self.open_page(answers=self.root / "round" / "answers-3.json")
+
+    def send(self, page: PageServer) -> "tuple[int, Any]":
+        return self.call("POST", "/api/submit", {"code": page.code, "answers": {"a": 1}}, page=page)[:2]
+
+    def test_it_comes_after_the_answers_are_on_disk(self) -> None:
+        page = self.open_failing(None)
+        self.assertEqual(self.send(page)[0], 200)
+        self.assertEqual((self.written, page.state), ([{"a": 1}], "sent"))
+
+    def test_if_it_fails_the_answers_are_taken_back_and_the_page_can_be_sent_again(self) -> None:
+        page = self.open_failing(PermissionError("locked"), formats.FormatError("damaged"), RuntimeError("boom"), None)
+        for status in (500, 400, 500):
+            self.assertEqual(self.send(page)[0], status)
+            self.assertEqual((page.answers_file.exists(), page.state), (False, "open"))
+        self.assertEqual(self.send(page)[0], 200)
+        self.assertTrue(page.answers_file.exists())
+
+    def test_it_is_not_called_if_the_answers_cannot_be_written(self) -> None:
+        page = self.open_failing()
+        page.answers_file.write_text("{}", encoding="utf-8")
+        self.assertEqual(self.send(page)[0], 409)
+        self.assertEqual(self.written, [])
+        self.assertEqual(page.answers_file.read_text(encoding="utf-8"), "{}", "answers that were there are never taken back")
+
+    def test_a_disk_that_times_out_is_not_a_browser_that_is_gone(self) -> None:
+        page = self.open_failing(TimeoutError("the disk"), ConnectionResetError("the network folder"))
+        for _ in range(2):
+            status, body = self.send(page)
+            self.assertEqual((status, page.state), (500, "open"))
+            self.assertIn("Nothing was changed", body["error"])
 
 
 class Strange(Case):

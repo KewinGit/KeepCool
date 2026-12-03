@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import formats, locks, pages, rounds
-from .pageserver import PageServer, run
+from .pageserver import PageServer, _seconds, run
 
 TRUST_ASSETS = pages.ASSETS / "trust"
 
@@ -39,25 +39,37 @@ def default_home() -> Path:
     return Path.home() / ".keepcool"
 
 
-def _line(project: "str | Path", command: dict) -> "tuple[str, tuple[str, ...], str]":
-    """What identifies a command: the project, the program with its arguments, the folder it runs in."""
-    folder = os.path.normcase(str(Path(project).resolve()))
-    return folder, tuple(command["run"]), command.get("cwd") or "."
+def _line(project: str, command: dict) -> "tuple[str, tuple[str, ...], str]":
+    """What identifies a command: the project, the program with its arguments, the folder it runs in.
+
+    The project is compared as it is written. A path on file was resolved when the person said yes: resolved again
+    later, it could lead to another project, if a link has taken the place of the folder.
+    """
+    return os.path.normcase(project), tuple(command["run"]), command.get("cwd") or "."
 
 
-def _decided(home: "Path | None") -> "dict[tuple, dict]":
-    """The decisions on file, by line. An entry that is not whole decides nothing."""
-    path = (home or default_home()) / "approved.json"
+def _listed(home: Path) -> dict:
+    """The list of this machine, as it is on file. Empty if there is none yet."""
     try:
-        entries = formats.read(path, "approved")["commands"]
+        return formats.read(home / "approved.json", "approved")
     except FileNotFoundError:
-        return {}
-    found: "dict[tuple, dict]" = {}
-    for entry in entries:
-        run, project = entry.get("run"), entry.get("project")
-        whole = isinstance(project, str) and isinstance(run, list) and run and all(isinstance(part, str) for part in run) and isinstance(entry.get("cwd", "."), str)
-        if whole and entry.get("state") in ("approved", "rejected"):
-            found[_line(project, entry)] = entry
+        return {"commands": []}
+
+
+def _line_of(entry: dict) -> "tuple[str, tuple[str, ...], str] | None":
+    """The line an entry on file is about. None if the entry is not whole."""
+    run, project = entry.get("run"), entry.get("project")
+    whole = isinstance(project, str) and isinstance(run, list) and run and all(isinstance(part, str) for part in run) and isinstance(entry.get("cwd", "."), str)
+    return _line(project, entry) if whole else None
+
+
+def _decided(home: "Path | None") -> "dict[tuple, str]":
+    """The decisions on file, by line: "approved" or "rejected". An entry that is not whole decides nothing, and of two about one line the no wins."""
+    found: "dict[tuple, str]" = {}
+    for entry in _listed(home or default_home())["commands"]:
+        line, state = _line_of(entry), entry.get("state")
+        if line is not None and state in ("approved", "rejected") and found.get(line) != "rejected":
+            found[line] = state
     return found
 
 
@@ -67,7 +79,7 @@ def is_approved(project: "str | Path", command: dict, home: "Path | None" = None
         rounds.check_command(command)
     except rounds.RoundError:
         return False
-    return _decided(home).get(_line(project, command), {}).get("state") == "approved"
+    return _decided(home).get(_line(str(Path(project).resolve()), command)) == "approved"
 
 
 def allowed(project: "str | Path", home: "Path | None" = None) -> "Callable[[dict], bool]":
@@ -88,11 +100,16 @@ def commands(project: "str | Path", home: "Path | None" = None) -> "list[dict]":
         try:
             rounds.check_command(command)
         except rounds.RoundError as error:
-            found.append({"name": name, "state": "broken", "problem": str(error)})
+            found.append({"name": _writable(name), "state": "broken", "problem": str(error)})
             continue
-        state = decided.get(_line(project, command), {}).get("state", "new")
-        found.append({"name": name, "run": command["run"], "cwd": command.get("cwd") or ".", "uses": uses.get(name, []), "state": state})
+        state = decided.get(_line(str(project), command), "new")
+        found.append({"name": _writable(name), "run": command["run"], "cwd": command.get("cwd") or ".", "uses": [_writable(use) for use in uses.get(name, [])], "state": state})
     return found
+
+
+def _writable(text: str) -> str:
+    """A name as a file can hold it: JSON can spell half of a character, which no file can, and it becomes "?"."""
+    return text.encode("utf-8", "replace").decode("utf-8")
 
 
 def _uses(project: Path, config: dict) -> "dict[str, list[str]]":
@@ -107,9 +124,9 @@ def _uses(project: Path, config: dict) -> "dict[str, list[str]]":
         if isinstance(source, dict):
             add(source.get("command"), f"source: {name}")
     for path in sorted((project / "keepcool" / "scenes").glob("*.json")):
-        with contextlib.suppress(formats.FormatError):
+        with contextlib.suppress(formats.FormatError, OSError):  # one that cannot be read says nothing, and stops nothing
             add(formats.read(path, "scene").get("command"), f"scene: {path.stem}")
-    with contextlib.suppress(formats.FormatError, FileNotFoundError):
+    with contextlib.suppress(formats.FormatError, OSError):
         for rule in formats.read(project / "keepcool" / "rules.json", "rules")["rules"]:
             acts = rule.get("acts")
             if isinstance(acts, dict):
@@ -128,7 +145,7 @@ class TrustServer(PageServer):
         for entry in commands(project, self._trust_home):
             if entry["state"] == "broken" or (names is None and entry["state"] != "new") or (names is not None and entry["name"] not in names):
                 continue
-            line = _line(project, entry)
+            line = _line(str(project), entry)
             if line in asked:  # the same line under another name: one question
                 asked[line]["name"] += f", {entry['name']}"
                 asked[line]["uses"] += entry["uses"]
@@ -142,18 +159,32 @@ class TrustServer(PageServer):
 
     def start(self) -> None:
         self._page.mkdir(parents=True)
-        for asset in (*pages.ASSETS.iterdir(), *TRUST_ASSETS.iterdir()):
-            if asset.is_file():
-                shutil.copyfile(asset, self._page / asset.name)
-        view = {
-            "title": self.title,
-            "project": self.project.name,
-            "folder": str(self.project),
-            "language": pages.preferences(self.project).get("language") or "en",
-            "commands": [{"key": key, **entry} for key, entry in self._shown.items()],
-        }
-        formats.write(self._page / "data.json", "trustview", view)
-        super().start()
+        try:
+            for asset in (*pages.ASSETS.iterdir(), *TRUST_ASSETS.iterdir()):
+                if asset.is_file():
+                    shutil.copyfile(asset, self._page / asset.name)
+            view = {
+                "title": self.title,
+                "project": self.project.name,
+                "folder": str(self.project),
+                "language": pages.preferences(self.project).get("language") or "en",
+                "commands": [{"key": key, **entry} for key, entry in self._shown.items()],
+            }
+            formats.write(self._page / "data.json", "trustview", view)
+            super().start()
+        except BaseException:
+            self._clear()
+            raise
+
+    def serve(self) -> None:
+        """Serves the page and, when it is over, removes its folder: what was decided is in the list of this machine."""
+        try:
+            super().serve()
+        finally:
+            self._clear()
+
+    def _clear(self) -> None:
+        shutil.rmtree(self._page, ignore_errors=True)
 
     def problem_with(self, answers: dict) -> "str | None":
         """Only commands that were shown can be decided on, and nothing else can be said."""
@@ -162,22 +193,28 @@ class TrustServer(PageServer):
             return "Each command shown is approved or rejected, and nothing else."
         return None
 
-    def before_sending(self, answers: dict) -> None:
-        """Writes the decisions in the list of this machine. If it cannot, the page is not sent and nothing is approved."""
+    def once_written(self, answers: dict) -> None:
+        """Writes the decisions in the list of this machine. If it cannot, the page is not sent and nothing is approved.
+
+        This comes after the answers file, because it is the step that counts. If it fails, the answers are taken back.
+        If even that fails, or the machine stops between the two, what is left is a file of answers that approves nothing.
+        The other way round, a failure would leave approved commands that the person was told were not.
+        """
         _record(self._trust_home, self.project, {key: self._shown[key] for key in answers["decisions"]}, answers["decisions"])
 
 
 def _record(home: Path, project: Path, shown: "dict[str, dict]", decisions: "dict[str, str]") -> None:
-    """Adds decisions to the list, in place of older ones about the same lines."""
+    """Adds decisions to the list, in place of older ones about the same lines. Whatever else is on file stays as it is."""
     path = home / "approved.json"
     home.mkdir(parents=True, exist_ok=True)
+    now = {}
+    for key, entry in shown.items():
+        state = "approved" if decisions[key] == "approve" else "rejected"
+        now[_line(str(project), entry)] = {"project": str(project), "run": list(entry["run"]), "cwd": entry["cwd"], "name": entry["name"], "state": state, "at": formats.timestamp()}
     with locks.alone(path):
-        decided = _decided(home)
-        for key, entry in shown.items():
-            line = _line(project, entry)
-            state = "approved" if decisions[key] == "approve" else "rejected"
-            decided[line] = {"project": str(project), "run": list(entry["run"]), "cwd": entry["cwd"], "name": entry["name"], "state": state, "at": formats.timestamp()}
-        formats.write(path, "approved", {"commands": list(decided.values())})
+        listed = _listed(home)
+        kept = [entry for entry in listed["commands"] if _line_of(entry) not in now]
+        formats.write(path, "approved", {**listed, "commands": [*kept, *now.values()]})
 
 
 def main(arguments: "list[str] | None" = None) -> int:
@@ -190,7 +227,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
         if action == "ask":
             one.add_argument("--name", action="append", help="ask about this command, also if it was decided already; may be repeated")
-            one.add_argument("--linger-s", type=float, default=600, help="seconds the server stays after the answers")
+            one.add_argument("--linger-s", type=_seconds, default=600, help="seconds the server stays after the answers")
     options = parser.parse_args(arguments)
     home = Path(options.home) if options.home else None
     try:

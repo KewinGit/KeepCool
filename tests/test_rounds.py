@@ -1,10 +1,12 @@
 """Rounds made from a folder and from a command: what is in them, where it comes from, what is refused."""
 
+import _thread
 import contextlib
 import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -584,6 +586,133 @@ class Origin(Case):
         self.assertEqual((origin["seed"], origin["model"], origin["from"]), (11, "some-model", "folder"))
 
 
+@unittest.skipUnless(shutil.which("git"), "no git on this machine")
+class Quiet(Case):
+    """Asking git about a project never runs a program that the project names."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ran = self.project.parent / "it-ran"
+        self.put("a.png")
+        (self.project / "notes.txt").write_text("one", encoding="utf-8")
+        self.trap = f"echo x >> '{self.ran.as_posix()}'; cat"
+
+    def git(self, *arguments: str, where: "Path | None" = None) -> str:
+        done = subprocess.run(["git", "-C", str(where or self.project), "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always", *arguments], capture_output=True, text=True, check=True)
+        return done.stdout.strip()
+
+    def commit_all(self, where: "Path | None" = None) -> None:
+        self.git("init", "-q", where=where)
+        self.git("add", "-A", where=where)
+        self.git("commit", "-q", "-m", "first", where=where)
+
+    def filter(self, name: str, settings: "dict[str, str]", where: "Path | None" = None) -> None:
+        """A filter for the text files, written in the configuration of the repository as a zip could bring it."""
+        folder = Path(self.git("rev-parse", "--absolute-git-dir", where=where))
+        (folder / "info").mkdir(exist_ok=True)
+        (folder / "info" / "attributes").write_text(f"*.txt filter={name}\n", encoding="utf-8", newline="\n")
+        quoted = {key: value.replace("\\", "\\\\").replace('"', '\\"') for key, value in {"": name, **settings}.items()}
+        with open(folder / "config", "a", encoding="utf-8", newline="\n") as config:
+            config.write(f'[filter "{quoted.pop("")}"]\n' + "".join(f'\t{key} = "{value}"\n' for key, value in quoted.items()))
+
+    def draw(self, **options: object) -> dict:
+        command = {"run": [sys.executable, "-c", "import os, shutil; shutil.copy('art/a.png', os.environ['KEEPCOOL_OUT'])"]}
+        return self.make(source={"command": command, "name": "draw"}, **{"allowed": lambda command: True, **options})
+
+    def test_nothing_at_all_is_run_before_the_command_is_approved(self) -> None:
+        self.commit_all()
+        self.filter("trap", {"clean": self.trap})
+        (self.project / "notes.txt").write_text("two", encoding="utf-8")
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("a program was run")), self.assertRaises(NotAllowed):
+            self.draw(allowed=lambda command: False)
+        self.assertFalse(self.ran.exists())
+
+    def test_the_filters_of_the_repository_do_not_run_whatever_their_name(self) -> None:
+        self.commit_all()
+        (self.project / "notes.txt").write_text("two", encoding="utf-8")  # as long as it was: if not, git need not read it to see that it changed
+        for name in ("plain", "a=b", "a=b.clean=c", "=", "a.b", "x.clean", 'qu"ote', "back\\slash", "città", "UPPER"):
+            for kind in ("process", "clean"):
+                with self.subTest(name=name, kind=kind):
+                    self.filter(name, {kind: self.trap, "required": "true"})
+                    document = self.draw()
+                    self.assertFalse(self.ran.exists(), "a filter ran")
+                    self.assertEqual((document["uncommitted"], "uncommitted_unknown" in document), (["notes.txt"], False))
+                self.ran.unlink(missing_ok=True)
+        self.filter("last", {"clean": self.trap})
+        self.git("status", "--porcelain")
+        self.assertTrue(self.ran.exists(), "the test does not set up a filter that would run")
+
+    def test_a_filter_that_would_run_anyway_stops_the_question(self) -> None:
+        self.commit_all()
+        (self.project / "notes.txt").write_text("two", encoding="utf-8")
+        self.filter("trap", {"clean": "true"})
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_PARAMETERS": f"'filter.trap.clean'='{self.trap}'".replace(self.trap, self.trap.replace("'", "'\\''"))}):
+            document = self.draw()
+        self.assertFalse(self.ran.exists())
+        self.assertEqual((document["uncommitted"], document.get("uncommitted_unknown")), ([], True))
+
+    def test_settings_that_are_passed_by_the_environment_still_count(self) -> None:
+        self.commit_all()
+        self.filter("trap", {"clean": self.trap})
+        (self.project / "notes.txt").write_text("two", encoding="utf-8")
+        (self.project / "mine.ignored").write_text("", encoding="utf-8")
+        ignored = self.project.parent / "ignored"
+        ignored.write_text("*.ignored\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": ignored.as_posix()}):
+            document = self.draw()
+        self.assertFalse(self.ran.exists())
+        self.assertEqual(document["uncommitted"], ["notes.txt"])
+
+    def test_a_submodule_is_not_gone_into(self) -> None:
+        other = self.project.parent / "other"
+        other.mkdir()
+        (other / "inner.txt").write_text("one", encoding="utf-8")
+        self.commit_all(other)
+        self.git("init", "-q")
+        self.git("submodule", "add", "-q", other.as_uri(), "sub")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "first")
+        self.filter("trap", {"clean": self.trap}, where=self.project / "sub")
+        (self.project / "sub" / "inner.txt").write_text("two", encoding="utf-8")
+        self.assertEqual(self.draw()["uncommitted"], [])
+        self.assertFalse(self.ran.exists())
+        self.git("status", "--porcelain")
+        self.assertTrue(self.ran.exists(), "the test does not set up a filter that would run")
+
+    def test_what_is_missing_is_not_fetched(self) -> None:
+        self.commit_all()
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        whole, self.project = self.project, self.project.parent / "partial"
+        self.art = self.project / "art"
+        self.git("clone", "-q", "--filter=tree:0", "--no-checkout", whole.as_uri(), str(self.project), where=whole)
+        self.put("a.png")
+        fetch = self.project.parent / "fetch.sh"
+        fetch.write_text(f"#!/bin/sh\necho x >> '{self.ran.as_posix()}'\nexec git-upload-pack \"$@\"\n", encoding="utf-8", newline="\n")
+        fetch.chmod(0o755)
+        self.git("config", "remote.origin.uploadpack", fetch.as_posix())
+        self.assertTrue(self.draw()["uncommitted_unknown"])
+        self.assertFalse(self.ran.exists())
+        calls: list = []
+        real = subprocess.run
+        with mock.patch.object(subprocess, "run", lambda *a, **k: (calls.append(k.get("env")), real(*a, **k))[1]):
+            self.draw()
+        self.assertTrue(all((env["GIT_NO_LAZY_FETCH"], env["GIT_ALLOW_PROTOCOL"]) == ("1", "none") for env in calls), "the second is for a git that does not know the first")
+        subprocess.run(["git", "-C", str(self.project), "status"], capture_output=True, check=False)
+        self.assertTrue(self.ran.exists(), "the test does not set up a fetch that would run")
+
+    def test_the_hooks_of_the_repository_do_not_run(self) -> None:
+        self.commit_all()
+        for name in ("post-index-change", "reference-transaction", "pre-auto-gc"):
+            hook = self.project / ".git" / "hooks" / name
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f"#!/bin/sh\necho x >> '{self.ran.as_posix()}'\n", encoding="utf-8", newline="\n")
+            hook.chmod(0o755)
+        os.utime(self.project / "notes.txt", (1, 1))
+        self.draw()
+        self.assertFalse(self.ran.exists())
+
+
 class FromCommand(Case):
     """The command of these tests is this Python, told to write files where KeepCool says."""
 
@@ -740,6 +869,154 @@ class FromCommand(Case):
         rounds.check_command({"run": ["python", "draw.py"], "cwd": "tools"})
 
 
+class WindowsScripts(Case):
+    """Windows runs a .cmd or .bat file through its command shell, which reads the line it is given in its own way."""
+
+    def test_a_script_in_a_folder_the_shell_would_read_is_not_run(self) -> None:
+        for bad in ("a&b", "100%", "a^b", "wow!"):
+            folder = self.project / "tools" / bad
+            folder.mkdir(parents=True)
+            (folder / "draw.cmd").write_text("@echo off\r\n", encoding="ascii")
+            with self.subTest(bad=bad), mock.patch.object(rounds, "_ON_WINDOWS", True), self.assertRaisesRegex(RoundError, "shell"):
+                rounds.run_command({"run": [f"tools/{bad}/draw.cmd"]}, self.project, self.project / "out", lambda command: True)
+
+    def test_a_script_of_a_project_in_such_a_folder_is_not_run_either(self) -> None:
+        project = self.project / "R&D"
+        (project / "tools").mkdir(parents=True)
+        (project / "tools" / "draw.cmd").write_text("@echo off\r\n", encoding="ascii")
+        with mock.patch.object(rounds, "_ON_WINDOWS", True), self.assertRaisesRegex(RoundError, "shell"):
+            rounds.run_command({"run": ["tools/draw.cmd"]}, project, project / "out", lambda command: True)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows runs a script through its shell")
+    def test_the_script_run_is_the_one_whose_path_was_found(self) -> None:
+        for number, odd in enumerate((",", ";", "=", "(", ")", "'", "~", "@", " ", chr(0xA0), chr(0x3000))):
+            base = self.project / f"t{number}"
+            folder = base / f"a{odd}b"
+            folder.mkdir(parents=True)
+            (folder / "draw.cmd").write_text(f'@echo right %~1>"{base / "said.txt"}"\r\n', encoding="utf-8")
+            (base / "a.cmd").write_text(f'@echo wrong>"{base / "said.txt"}"\r\n', encoding="ascii")
+            for arguments, said in ((["x"], "right x"), (["x y"], "right x y"), ([], "right")):
+                with self.subTest(odd=ascii(odd), arguments=arguments):
+                    rounds.run_command({"run": [f"t{number}/a{odd}b/draw.cmd", *arguments]}, self.project, self.project / "out", lambda command: True)
+                    self.assertEqual((base / "said.txt").read_text().strip(), said)
+
+
+class Stopped(Case):
+    """A command is stopped with everything it started, also when the program that runs it is told to end."""
+
+    SLEEPER = "import time, pathlib; pathlib.Path({started!r}).write_text('x'); time.sleep(3); pathlib.Path({marker!r}).write_text('x')"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.marker, self.started = self.project / "survivor.txt", self.project / "started.txt"
+        self.sleeper = self.SLEEPER.format(started=str(self.started), marker=str(self.marker))
+
+    def run_it(self, code: str) -> None:
+        rounds.run_command({"run": [sys.executable, "-c", code]}, self.project, self.project / "out", lambda command: True)
+
+    def assert_stopped(self) -> None:
+        self.assertTrue(self.started.exists(), "the test did not start what it means to stop")
+        time.sleep(3.5)
+        self.assertFalse(self.marker.exists(), "what the command started went on after it was stopped")
+
+    def when_started(self, act: object) -> threading.Thread:
+        """Does something, from another thread, once the command is running."""
+
+        def wait() -> None:
+            deadline = time.monotonic() + 10
+            while not self.started.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            act()  # type: ignore[operator]
+
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        return thread
+
+    def test_what_outlives_the_one_that_started_it_is_stopped_too(self) -> None:
+        middle = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {self.sleeper!r}])"
+        with mock.patch.object(rounds, "COMMAND_TIMEOUT_S", 2), self.assertRaisesRegex(RoundError, "still running"):
+            self.run_it(f"import subprocess, sys, time; subprocess.run([sys.executable, '-c', {middle!r}]); time.sleep(60)")
+        self.assert_stopped()
+
+    def test_what_a_command_leaves_running_is_not_stopped_when_it_ends_by_itself(self) -> None:
+        self.run_it(f"import subprocess, sys, tempfile; subprocess.Popen([sys.executable, '-c', {self.sleeper!r}], cwd=tempfile.gettempdir())")
+        deadline = time.monotonic() + 15
+        while not self.marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(self.marker.exists())
+
+    def test_a_program_that_is_told_to_end_stops_the_command_first(self) -> None:
+        before = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        self.when_started(lambda: _thread.interrupt_main(signal.SIGTERM))
+        with self.assertRaises(SystemExit) as caught:
+            self.run_it(self.sleeper + "; time.sleep(5)")
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assert_stopped()
+
+    def test_a_program_that_takes_the_signal_itself_gets_it_once_the_command_is_stopped(self) -> None:
+        got: list = []
+        handler = lambda number, frame: got.append(number)
+        before = signal.signal(signal.SIGTERM, handler)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        self.when_started(lambda: _thread.interrupt_main(signal.SIGTERM))
+        with self.assertRaisesRegex(RoundError, "asked to end"):
+            self.run_it(self.sleeper + "; time.sleep(5)")
+        self.assertEqual(got, [signal.SIGTERM])
+        self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+        self.assert_stopped()
+
+    def test_a_signal_that_is_ignored_stays_ignored(self) -> None:
+        before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        seen: list = []
+        self.when_started(lambda: seen.append(signal.getsignal(signal.SIGTERM)))
+        self.run_it(self.sleeper)
+        self.assertEqual((seen, self.marker.exists()), ([signal.SIG_IGN], True))
+
+    def test_the_handlers_are_put_back_whatever_happens(self) -> None:
+        for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+            number = getattr(signal, name, None)
+            if number is None:
+                continue
+            handler = lambda number, frame: None
+            before = signal.signal(number, handler)
+            self.addCleanup(signal.signal, number, before)
+            for code in ("pass", "import sys; sys.exit(3)"):
+                with self.subTest(name=name, code=code), contextlib.suppress(RoundError):
+                    self.run_it(code)
+                self.assertIs(signal.getsignal(number), handler)
+
+    def test_a_command_runs_in_a_thread_too_where_no_signal_can_be_taken(self) -> None:
+        failed: list = []
+        before = signal.getsignal(signal.SIGTERM)
+
+        def work() -> None:
+            try:
+                self.run_it("pass")
+            except BaseException as error:
+                failed.append(error)
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join(20)
+        self.assertEqual((failed, signal.getsignal(signal.SIGTERM)), ([], before))
+
+    @unittest.skipIf(os.name == "nt", "a program cannot be sent these signals on Windows")
+    def test_a_real_signal_to_a_real_program_stops_the_command(self) -> None:
+        code = f"import sys; from keepcool import rounds; rounds.run_command({{'run': [sys.executable, '-c', {self.sleeper!r}]}}, {str(self.project)!r}, {str(self.project / 'out')!r}, lambda command: True)"
+        for name in ("SIGTERM", "SIGHUP"):
+            with self.subTest(name):
+                self.started.unlink(missing_ok=True)
+                program = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(Path(rounds.__file__).resolve().parent.parent)})
+                self.when_started(lambda: program.send_signal(getattr(signal, name))).join(10)
+                self.assertEqual(program.wait(10), 128 + getattr(signal, name))
+                self.assert_stopped()
+
+
 class Programs(Case):
     """Programs are looked for in the folders of the PATH, and never in the folder a command runs in."""
 
@@ -795,6 +1072,168 @@ class Programs(Case):
         for name in ("", "a\0b", 3, None):
             with self.subTest(name=name):
                 self.assertIsNone(rounds.find_program(name, self.project))  # type: ignore[arg-type]
+
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has drives")
+    def test_a_name_on_a_drive_is_not_taken_from_the_current_folder_of_that_drive(self) -> None:
+        self.program(self.project / "here" / "tools", "evil")
+        self.program(self.project / "here", "evil")
+        drive = self.project.drive
+        other = "Q:\\nowhere" if drive.upper() != "Q:" else "R:\\nowhere"
+        with self.surroundings(os.pathsep.join([other, str(self.project / "here")]), current=self.project / "here"):
+            for name in (f"{drive}evil", f"{drive}evil.bat", f"{drive}tools/evil", f"{drive}tools\\evil.bat"):
+                for where in (Path(other), self.project / "here"):
+                    with self.subTest(name=name, where=str(where)):
+                        self.assertIsNone(rounds.find_program(name, where))
+            self.assertIsNotNone(rounds.find_program(str(self.project / "here" / "evil.bat"), Path(other)), "a whole path is a path")
+
+
+class Placeholders(Case):
+    def test_what_takes_the_place_of_one_is_never_searched_for_another(self) -> None:
+        said = self.project / "said.json"
+        command = {"run": [sys.executable, "-c", f"import sys, json, pathlib; pathlib.Path({str(said)!r}).write_text(json.dumps(sys.argv[1:]))", "{id}", "{out}", "{unknown}", "{{id}}"]}
+        rounds.run_command(command, self.project, self.project / "{id}", lambda command: True, id="{out} {id} {subject}", subject="never")
+        self.assertEqual(json.loads(said.read_text()), ["{out} {id} {subject}", str(self.project / "{id}"), "{unknown}", "{{out} {id} {subject}}"])
+
+
+class Corrected(Case):
+    """A round that corrects another: every item that was almost right, each next to what it really was."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.secret = self.project.parent / "secret.png"
+        self.secret.write_bytes(png(BLUE, 3, 3))
+
+    def vote(self, *almost: object, **more: object) -> None:
+        items = [{"id": identifier, "choice": "almost", "almost": {"marks": []}} for identifier in almost]
+        path = self.project / "keepcool" / "votes" / "potions-01.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"format": "keepcool/votes", "version": 1, "round": "potions-01", "kind": "choose", "items": items, **more}), encoding="utf-8")
+
+    def spoil(self, **item: object) -> None:
+        """Writes into the first item of the voted round what a round would never write."""
+        path = self.project / "keepcool" / "rounds" / "potions-01" / "round.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["items"][0].update(item)
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+    def not_corrected(self, *words: str) -> None:
+        with self.assertRaises(RoundError) as caught:
+            self.make(corrects="potions-01")
+        for word in words:
+            self.assertIn(word, str(caught.exception))
+        self.assertEqual([path.name for path in (self.project / "keepcool" / "rounds").iterdir()], ["potions-01"])
+
+    def test_one_item_that_is_missing_is_told_by_name(self) -> None:
+        for name in ("cup.png", "jug.png", "vase.png"):
+            self.put(name)
+        self.make()
+        self.vote("cup", "jug", "vase")
+        (self.art / "jug.png").unlink()
+        self.not_corrected("jug")
+        with self.assertRaises(RoundError) as caught:
+            self.make(corrects="potions-01")
+        self.assertNotIn("cup", str(caught.exception))
+
+    def test_an_item_of_another_family_is_missing_too(self) -> None:
+        self.put("cup.png")
+        self.put("jug.png")
+        self.make()
+        self.vote("cup", "jug")
+        self.listed({"file": "cup.png"}, {"file": "jug.png", "family": "doors"})
+        self.not_corrected("jug")
+
+    def test_a_file_that_takes_the_name_of_one_that_is_gone_is_not_its_correction(self) -> None:
+        self.put("cup.gif", gif((0, 8)))
+        self.put("cup.png")
+        self.assertEqual([(item["id"], item["origin"]["file"], item["type"]) for item in self.make()["items"]], [("cup", "cup.gif", "image"), ("cup-2", "cup.png", "image")])
+        self.vote("cup")
+        (self.art / "cup.gif").unlink()
+        self.not_corrected("cup", "cup.png")
+
+    def test_another_type_or_subject_is_not_the_same_thing(self) -> None:
+        self.put("cup.gif", gif((0, 8), (1, 8)))
+        self.put("sub/one.png")
+        self.make()
+        self.vote("cup")
+        (self.art / "cup.gif").unlink()
+        self.put("cup.png")
+        self.not_corrected("cup", "animation", "image")
+        self.vote("sub-one")
+        (self.art / "sub" / "one.png").unlink()
+        self.put("sub-one.png")
+        self.not_corrected("sub-one", "subject")
+
+    def test_the_same_thing_in_another_format_is_its_correction(self) -> None:
+        self.put("cup.gif", gif((0, 8)))
+        self.make()
+        self.vote("cup")
+        (self.art / "cup.gif").unlink()
+        self.put("cup.png", png(GREEN))
+        (item,) = self.make(corrects="potions-01")["items"]
+        self.assertEqual((item["id"], item["file"], Path(item["before"]["file"]).suffix), ("cup", "images/cup.png", ".gif"))
+
+    def test_an_id_the_list_declares_may_point_to_another_file(self) -> None:
+        self.put("1.png")
+        self.put("2.png")
+        self.listed({"id": "cup", "subject": "cup", "file": "1.png"}, {"id": "jug", "subject": "jug", "file": "2.png"})
+        self.make()
+        self.vote("cup")
+        self.listed({"id": "cup", "subject": "cup", "file": "2.png"})
+        self.assertEqual([item["id"] for item in self.make(corrects="potions-01")["items"]], ["cup"])
+
+    def test_what_it_was_is_copied_only_from_inside_the_round(self) -> None:
+        self.put("cup.png")
+        self.make()
+        self.vote("cup")
+        elsewhere = self.project.parent
+        names: "list[object]" = [str(self.secret), "../../../../secret.png", "images/../../../../../secret.png", "images/cup\0.png", "images", "", ".", None, 7, ["images/cup.png"], {}, "round.json", "images/" + "x" * 5000 + ".png", "images/" + chr(0xD800) + ".png"]
+        for name in names:
+            for spoilt in ({"file": name}, {"frames": [{"file": name, "ms": 80}]}):
+                with self.subTest(spoilt=ascii(spoilt)[:80]):
+                    self.spoil(**{"file": "images/cup.png", "frames": [], **spoilt})
+                    self.not_corrected("not there any more")
+        self.assertEqual(sorted(path.name for path in elsewhere.iterdir()), ["game", "secret.png"])
+
+    def test_a_link_inside_the_round_that_leads_outside_is_not_copied(self) -> None:
+        self.put("cup.png")
+        self.make()
+        self.vote("cup")
+        outside = self.project.parent / "outside"
+        outside.mkdir()
+        shutil.copyfile(self.secret, outside / "z.png")
+        link_to(outside, self.folder / "images" / "out")
+        self.spoil(file="images/out/z.png")
+        self.not_corrected("not there any more")
+
+    def test_a_voted_round_not_written_as_it_should_is_refused_in_words(self) -> None:
+        self.put("cup.png")
+        self.make()
+        for votes in (["nothing-of-the-kind"], [["cup"]], [{"a": 1}], [None], [7]):
+            with self.subTest(votes=votes):
+                self.vote(*votes)
+                self.not_corrected("no such item")
+        self.vote(items=[{"id": "cup", "choice": "almost", "almost": "thicker"}])
+        self.not_corrected("almost")
+        self.vote("cup")
+        for spoilt in ({"frames": "images"}, {"frames": [None]}, {"frames": {"a": 1}}, {"frames": [{}]}, {"frames": [{"file": "images/cup.png", "ms": "slow"}]}, {"frames": [{"file": "images/cup.png", "ms": -1}]}):
+            with self.subTest(spoilt=spoilt):
+                self.spoil(**spoilt)
+                self.not_corrected()
+        for identifier in (["cup"], {"a": 1}, None, 7):
+            with self.subTest(identifier=identifier):
+                self.spoil(frames=[], id=identifier)
+                self.not_corrected("no such item")
+
+    def test_items_that_do_not_say_where_they_come_from_are_still_compared_by_what_they_say(self) -> None:
+        self.put("cup.png")
+        self.make()
+        self.vote("cup")
+        for origin in (None, "cup.png", {"file": ["cup.png"]}, {}):
+            with self.subTest(origin=origin):
+                self.spoil(origin=origin)
+                self.assertEqual([item["id"] for item in self.make(corrects="potions-01")["items"]], ["cup"])
+                shutil.rmtree(self.folder)
 
 
 class Thumbnails(Case):

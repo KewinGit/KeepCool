@@ -130,7 +130,7 @@ def _alone(project: "str | Path") -> Iterator[None]:
     try:
         with locks.alone(path):
             yield
-    except TimeoutError as error:
+    except locks.Busy as error:
         raise RulesError(str(error)) from None
 
 

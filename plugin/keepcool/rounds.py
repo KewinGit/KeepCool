@@ -55,6 +55,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -65,12 +66,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import formats, pictures
 
@@ -102,6 +104,12 @@ OLD_WORK_S = 24 * 3600
 _LOOK = 2100
 
 _ON_WINDOWS = os.name == "nt"
+
+#: The Windows flag of a process that is started and waits to be let go (see _Job).
+_CREATE_SUSPENDED = 0x00000004
+
+#: How often the wait for a command looks at whether it has to be stopped.
+_BEAT_S = 0.2
 
 #: What the Windows command shell reads as its own when it runs a .cmd or .bat file, whatever the program asks for.
 _SHELL_CHARACTERS = '%^&|<>!"\r\n'
@@ -351,6 +359,8 @@ def find_program(name: str, where: "str | Path") -> "str | None":
     """
     if not isinstance(name, str) or not name or "\0" in name:
         return None
+    if Path(name).drive and not Path(name).root:  # "C:tool" on Windows: in whatever folder is the current one on that drive
+        return None
     extensions = [extension.lower() for extension in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if extension] if _ON_WINDOWS else []
     if any(separator and separator in name for separator in (os.sep, os.altsep)):
         return _program_at(Path(where) / name, extensions, needs_to_run=False)
@@ -383,16 +393,14 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
     arguments one by one, with no shell in between, and the folder to run in if it is not the root of
     the project. "{out}" becomes the folder to write into, which is also in KEEPCOOL_OUT; what is given in
     more becomes "{name}" and KEEPCOOL_NAME in the same way. The program is found by find_program(). On Windows a .cmd or .bat file is run by the command shell whatever is
-    done, so it is given no argument that the shell would read as something of its own.
+    done, so neither its path nor any argument may have something that the shell would read as its own.
 
     The command has no input, and it is stopped, with everything it started, if it is still running after
-    COMMAND_TIMEOUT_S seconds. What it leaves running after it has ended is not chased: it is the
-    command's own business.
+    COMMAND_TIMEOUT_S seconds, or if this program is told to end meanwhile (see _told_to_end()). What it
+    leaves running after it has ended is not chased: it is the command's own business.
     """
-    check_command(command)
+    _may_run(command, allowed)
     project = Path(project).resolve()
-    if not allowed(command):
-        raise NotAllowed(f"this command has not been approved on this machine: {json.dumps(command['run'])}")
     where = _resolved(project / command.get("cwd", "."))
     if where is None or not where.is_relative_to(project) or not where.is_dir():
         raise RoundError(f'"cwd" must be a folder of the project, found {json.dumps(command.get("cwd"))}')
@@ -401,18 +409,20 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
     program = find_program(arguments[0], where)
     if program is None:
         raise RoundError(f"the command could not start: there is no program {json.dumps(arguments[0])} (a name without a folder is looked for in the PATH only)")
+    line: "str | list[str]" = [program, *arguments[1:]]
     if _ON_WINDOWS and program.lower().endswith((".cmd", ".bat")):
-        for argument in arguments[1:]:
-            if any(character in argument for character in _SHELL_CHARACTERS):
+        for what, text in (("its path", program), *(("the argument", argument) for argument in arguments[1:])):
+            if any(character in text for character in _SHELL_CHARACTERS):
                 raise RoundError(
-                    f"{Path(program).name} is a script that Windows runs through its command shell, which would read part of the argument {json.dumps(argument)} "
+                    f"{Path(program).name} is a script that Windows runs through its command shell, which would read part of {what} {json.dumps(text)} "
                     f"as its own commands (the characters % ^ & | < > ! \" and line breaks are such). Run a program instead, or leave these characters out."
                 )
-    group: "dict[str, Any]" = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if _ON_WINDOWS else {"start_new_session": True}
-    with tempfile.TemporaryFile() as said:  # a file and not a pipe: a child that outlives the command would hold a pipe open
+        line = " ".join([f'"{program}"', *([subprocess.list2cmdline(arguments[1:])] if arguments[1:] else [])])  # in quotes whatever it has in it: without them "a,b" is "a" to the shell, which would run another script
+    group: "dict[str, Any]" = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) | _CREATE_SUSPENDED} if _ON_WINDOWS else {"start_new_session": True}
+    with tempfile.TemporaryFile() as said, _told_to_end() as told_to_end:  # a file and not a pipe: a child that outlives the command would hold a pipe open
         try:
             process = subprocess.Popen(
-                [program, *arguments[1:]],
+                line,
                 cwd=where,
                 env={**os.environ, **{f"KEEPCOOL_{name.upper()}": value for name, value in given.items()}},
                 stdin=subprocess.DEVNULL,
@@ -422,14 +432,20 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
             )
         except (OSError, ValueError) as error:
             raise RoundError(f"the command could not start: {error}") from None
+        job = None
         try:
-            code = process.wait(timeout=COMMAND_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            _stop(process)
-            raise RoundError(f"the command was still running after {COMMAND_TIMEOUT_S} seconds and was stopped") from None
+            job = _Job(process) if _ON_WINDOWS else None
+            code = _outcome(process, told_to_end)
+            if code is None:
+                _stop(process, job)
+                raise RoundError("the command was stopped, because this program was asked to end" if told_to_end else f"the command was still running after {COMMAND_TIMEOUT_S} seconds and was stopped")
         except BaseException:
-            _stop(process)
+            if process.poll() is None:
+                _stop(process, job)
             raise
+        finally:
+            if job is not None:
+                job.close()
         if code:
             said.seek(0, os.SEEK_END)
             said.seek(max(0, said.tell() - 8000))
@@ -437,9 +453,84 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
             raise RoundError(f"the command ended with {code}." + (f" It said:\n{told}" if told else " It said nothing."))
 
 
-def _stop(process: "subprocess.Popen[bytes]") -> None:
-    """Stops a command and everything it started: the whole tree on Windows, the whole process group elsewhere."""
-    if _ON_WINDOWS:
+def _may_run(command: Any, allowed: "Callable[[dict], bool]") -> None:
+    """Refuses a command that is not written as it should be, or that nobody has approved."""
+    check_command(command)
+    if not allowed(command):
+        raise NotAllowed(f"this command has not been approved on this machine: {json.dumps(command['run'])}")
+
+
+def _outcome(process: "subprocess.Popen[bytes]", told_to_end: "list[int]") -> "int | None":
+    """Waits for a command: the code it ended with, or None if it has to be stopped, being late or because this program was told to end."""
+    deadline = time.monotonic() + COMMAND_TIMEOUT_S
+    while not told_to_end and time.monotonic() < deadline:
+        try:
+            return process.wait(timeout=_BEAT_S)
+        except subprocess.TimeoutExpired:
+            continue
+    return process.poll()
+
+
+@contextlib.contextmanager
+def _told_to_end() -> "Iterator[list[int]]":
+    """While a command runs, a signal that tells this program to end (a termination, a hang-up or, on Windows, a break)
+    is put in the list this gives, instead of ending the program on the spot and leaving the command behind.
+
+    Afterwards the handlers are put back as they were, and the signal has its effect: a program that takes it gets it
+    again, and another one ends with SystemExit, which lets it clean up, and with the code that a shell shows for that
+    signal. One that is ignored stays so. Only the main thread can do this: in another one, signals are left alone.
+    """
+    told: "list[int]" = []
+    previous: dict = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+            number = getattr(signal, name, None)  # not every system has every one
+            if number is not None and signal.getsignal(number) not in (signal.SIG_IGN, None):
+                previous[number] = signal.signal(number, lambda number, frame: told.append(number))
+    try:
+        yield told
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        if told and previous[told[0]] is signal.SIG_DFL:
+            raise SystemExit(128 + told[0])
+        if told:
+            signal.raise_signal(told[0])
+
+
+class _Job:
+    """A Windows job: a process and all that it starts, whoever has ended in between, as a process group is elsewhere.
+
+    The process must have been started suspended. It is put in the job and only then let go, so nothing that it
+    starts can be outside. Closing the job ends nothing. If Windows refuses the job, holds is False.
+    """
+
+    def __init__(self, process: "subprocess.Popen[bytes]") -> None:
+        import ctypes  # only Windows comes here
+
+        self._kernel = ctypes.WinDLL("kernel32")
+        self._kernel.CreateJobObjectW.restype = ctypes.c_void_p  # a handle is as long as a pointer
+        handle = ctypes.c_void_p(int(process._handle))  # type: ignore[attr-defined]
+        self._job = ctypes.c_void_p(self._kernel.CreateJobObjectW(None, None))
+        self.holds = bool(self._job and self._kernel.AssignProcessToJobObject(self._job, handle))
+        if ctypes.WinDLL("ntdll").NtResumeProcess(handle) < 0:
+            self.close()
+            raise RoundError("the command could not start: Windows did not let it go on")
+
+    def stop(self) -> None:
+        self._kernel.TerminateJobObject(self._job, 1)
+
+    def close(self) -> None:
+        if self._job:
+            self._kernel.CloseHandle(self._job)
+            self._job.value = None
+
+
+def _stop(process: "subprocess.Popen[bytes]", job: "_Job | None") -> None:
+    """Stops a command and everything it started: the whole job on Windows, the whole process group elsewhere."""
+    if job is not None and job.holds:
+        job.stop()
+    elif _ON_WINDOWS:  # the next best: what has lost the one that started it is not found
         taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
         try:
             subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -462,11 +553,22 @@ def check_command(command: Any) -> None:
     if not isinstance(command, dict) or set(command) - {"run", "cwd"}:
         raise RoundError('a command is an object with "run" and, if needed, "cwd"')
     run = command.get("run")
-    if not isinstance(run, list) or not run or not all(isinstance(part, str) and "\0" not in part for part in run) or not run[0].strip():
-        raise RoundError('"run" must be a list of texts: the program, then its arguments one by one')
+    if not isinstance(run, list) or not run or not all(_is_text(part) for part in run) or not run[0].strip():
+        raise RoundError('"run" must be a list of texts: the program, then its arguments one by one (no NUL and no half of a surrogate pair)')
     cwd = command.get("cwd", "")
-    if not isinstance(cwd, str) or "\0" in cwd or ":" in cwd or cwd.startswith(("/", "\\")):
+    if not _is_text(cwd) or ":" in cwd or cwd.startswith(("/", "\\")):
         raise RoundError('"cwd" must be a folder of the project, written as a relative path')
+
+
+def _is_text(value: Any) -> bool:
+    """Whether a value is a text that a file can hold and a program can be given: no NUL, and no half of a surrogate pair, which JSON can spell."""
+    if not isinstance(value, str) or "\0" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 # Making a round
@@ -491,7 +593,8 @@ def create(
     the items are of several families, family says which one the round is about.
 
     corrects is the name of a voted round: the new one has only the items that were almost right there,
-    found by their id, each with what it was before and what was asked.
+    found by their id, each with what it was before and what was asked. All of them must be there, and be
+    what they were: a missing one, or another thing that has taken its id, is refused by name.
 
     replaces is the name of a round that nobody has seen, that this one takes the place of. redone says,
     for the ids of some of its items, {"why": what was wrong, "how": what was done about it (optional)}:
@@ -519,6 +622,8 @@ def create(
     work = _make_work(rounds)
     try:
         by_command = "command" in source
+        if by_command:
+            _may_run(source["command"], allowed)  # before anything is run, git too
         commit, changed, unknown = _git(project, by_command)  # before the command: what it ran against, not what it made
         if by_command:
             made = work / "made"
@@ -700,14 +805,43 @@ def _almost_right(project: Path, name: str) -> "dict[str, dict]":
     votes = project / "keepcool" / "votes" / f"{name}.json"
     if not votes.is_file() or not (folder / "round.json").is_file():
         raise RoundError(f'the round "{name}" cannot be corrected: it has not been voted, or it has been cleaned away')
-    items = {item.get("id"): item for item in read(folder)["items"]}
+    items = {item["id"]: item for item in read(folder)["items"] if isinstance(item.get("id"), str)}
     found = {}
     for vote in formats.read(votes, "votes")["items"]:
-        if vote.get("choice") == "almost" and vote.get("id") in items:
-            found[vote["id"]] = {"folder": folder, "round": name, "item": items[vote["id"]], "almost": vote.get("almost") or {}}
+        if vote.get("choice") != "almost":
+            continue
+        identifier, almost = vote.get("id"), vote.get("almost") or {}
+        if not isinstance(identifier, str) or identifier not in items:
+            raise RoundError(f'the round "{name}" cannot be corrected: its votes say that {json.dumps(identifier)} was almost right, and it has no such item')
+        if not isinstance(almost, dict):
+            raise RoundError(f'the round "{name}" cannot be corrected: in its votes, "almost" of {json.dumps(identifier)} must be an object')
+        others = {_came_from(item) for other, item in items.items() if other != identifier}
+        found[identifier] = {"folder": folder, "round": name, "item": items[identifier], "almost": almost, "others": others}
     if not found:
         raise RoundError(f'in the round "{name}" nothing was almost right')
     return found
+
+
+def _came_from(item: dict) -> "str | None":
+    """The file of the source that an item of a round came from, if the item says it."""
+    origin = item.get("origin")
+    name = origin.get("file") if isinstance(origin, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def _same_thing(asked: dict, entry: dict, by_name: bool) -> None:
+    """Refuses, as the correction of an item, something that only has its id: of another type or subject, or the file of another item of that round.
+
+    by_name says that the id was made from a name, and so can pass from a file that is gone to another one. An id that
+    the list of the source declares goes where the list says.
+    """
+    old, round_name = asked["item"], asked["round"]
+    for name in ("type", "subject"):
+        if name in old and old[name] != entry[name]:
+            raise RoundError(f'{entry["id"]}: what has this id now is not what was almost right in the round "{round_name}": its {name} was {json.dumps(old[name])} and is {json.dumps(entry[name])}')
+    came_from = entry["origin"]["file"]
+    if by_name and came_from != _came_from(old) and came_from in asked["others"]:
+        raise RoundError(f'{entry["id"]}: what was almost right in the round "{round_name}" is not here, and {came_from}, which was another item there, has taken its id')
 
 
 def _before(asked: dict, ready: Path, identifier: str) -> dict:
@@ -716,17 +850,19 @@ def _before(asked: dict, ready: Path, identifier: str) -> dict:
     before: dict = {"round": asked["round"], "almost": asked["almost"]}
 
     def copied(name: Any, to: str) -> str:
-        path = _resolved(folder / name) if isinstance(name, str) and "\0" not in name else None
-        if path is None or not path.is_relative_to(folder.resolve()) or not path.is_file():
+        path = _resolved(folder / name) if _is_text(name) else None
+        if path is None or not path.is_relative_to(folder.resolve()) or not os.path.isfile(path) or path.suffix.lower() not in FILES:
             raise RoundError(f'{identifier}: its file in the round "{asked["round"]}" is not there any more')
-        _put(ready / to, path)
-        return to
+        _put(ready / (to + path.suffix), path)
+        return to + path.suffix
 
     frames = old.get("frames") or []
+    if not isinstance(frames, list) or not all(isinstance(frame, dict) for frame in frames):
+        raise RoundError(f'{identifier}: its "frames" in the round "{asked["round"]}" must be a list of objects')
     if frames:
-        before["frames"] = [{"file": copied(frame["file"], f"before/{identifier}/{position:03d}{Path(frame['file']).suffix}"), "ms": frame["ms"]} for position, frame in enumerate(frames)]
-    elif old.get("file"):
-        before["file"] = copied(old["file"], f"before/{identifier}{Path(old['file']).suffix}")
+        before["frames"] = [{"file": copied(frame.get("file"), f"before/{identifier}/{position:03d}"), "ms": _ms(frame.get("ms"))} for position, frame in enumerate(frames)]
+    else:
+        before["file"] = copied(old.get("file"), f"before/{identifier}")
     return before
 
 
@@ -820,9 +956,12 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
                 entry["frames"].append({"file": path, "ms": ms})
         given = item.extra.get("origin")
         entry["origin"] = {**(given if isinstance(given, dict) else {}), **origin, "file": own.as_posix()}
+        if asked is not None:
+            _same_thing(asked[identifier], entry, by_name=item.id is None)
         written.append(entry)
-    if asked is not None and not written:
-        raise RoundError(f"none of the items to correct is here: {', '.join(sorted(asked))}")
+    missing = sorted(set(asked or ()) - {entry["id"] for entry in written})
+    if missing:
+        raise RoundError(("some of the items to correct are not here: " if written else "none of the items to correct is here: ") + ", ".join(missing))
     return written
 
 
@@ -950,14 +1089,22 @@ def _git(project: Path, with_changes: bool) -> "tuple[str | None, list[str], boo
     repository. They are not known when git cannot say, or when there is a repository with no commit yet:
     then the list is empty and the third value is True. Without git, or outside a repository, there is
     nothing to tell: (None, [], False).
+
+    A repository can name programs for git to run, and it came with the project: none of them is run. This
+    costs some precision. A file that goes through a filter (as with Git LFS) is compared without it, so one
+    that git has to read again may be told as changed when it is not. Submodules are not looked into, so
+    nothing is told of them. What is missing from a partial clone is not fetched, so there the changes may
+    not be known. If a filter cannot be turned off, the changes are not asked for, and are not known.
     """
     program = find_program("git", project)
     if program is None or program.lower().endswith((".cmd", ".bat")):
         return None, [], False
     environment = {name: value for name, value in os.environ.items() if name not in _GIT_REPOSITORY_VARIABLES}
-    environment["GIT_OPTIONAL_LOCKS"] = "0"  # asking must not touch the index
+    environment["GIT_OPTIONAL_LOCKS"] = "0"  # asking must not touch the index, nor run the hook that comes after touching it
+    environment["GIT_NO_LAZY_FETCH"] = "1"
+    environment["GIT_ALLOW_PROTOCOL"] = "none"  # no protocol has this name: for a git that does not know the line above
 
-    def ask(*arguments: str) -> "str | None":
+    def ask(*arguments: str, fine: "tuple[int, ...]" = (0,)) -> "str | None":
         try:
             done = subprocess.run(
                 [program, "-C", str(project), "-c", "core.quotepath=off", "-c", "core.fsmonitor=false", *arguments],
@@ -968,9 +1115,30 @@ def _git(project: Path, with_changes: bool) -> "tuple[str | None, list[str], boo
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return None
-        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+        return done.stdout.decode("utf-8", "replace") if done.returncode in fine else None
+
+    def filters() -> "dict[str, str] | None":
+        """The settings of the filters, as they count: the last value of each. None if git cannot say."""
+        listed = ask("config", "-z", "--get-regexp", r"^filter\.", fine=(0, 1))  # 1: there is none
+        return None if listed is None else {name: value for name, _, value in (entry.partition("\n") for entry in listed.split("\0") if entry)}
+
+    def without_filters() -> bool:
+        """Turns every filter off for what is asked from here on, and says whether they are off.
+
+        They go through the environment and not through -c, which ends a name at its first "=". A git too old to
+        read them there, or a name that does not come through, is found out by asking again.
+        """
+        found = filters()
+        count = int(environment.get("GIT_CONFIG_COUNT") or 0)
+        for name in sorted({key.rpartition(".")[0] for key in found or ()}):
+            for setting, value in (("clean", ""), ("process", ""), ("required", "false")):
+                environment[f"GIT_CONFIG_KEY_{count}"], environment[f"GIT_CONFIG_VALUE_{count}"] = f"{name}.{setting}", value
+                count += 1
+        environment["GIT_CONFIG_COUNT"] = str(count)
+        left = filters() if found else found
+        return left is not None and not any(value and key.endswith((".clean", ".process")) for key, value in left.items())
 
     commit = ask("rev-parse", "HEAD")
     if not commit:
@@ -979,7 +1147,7 @@ def _git(project: Path, with_changes: bool) -> "tuple[str | None, list[str], boo
     if not with_changes:
         return commit.strip(), [], False
     prefix = ask("rev-parse", "--show-prefix")
-    status = ask("status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal", "--", ".", ":(exclude)keepcool")
+    status = ask("status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all", "--", ".", ":(exclude)keepcool") if without_filters() else None
     if prefix is None or status is None:
         return commit.strip(), [], True
     prefix = prefix.rstrip("\r\n")

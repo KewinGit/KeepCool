@@ -366,9 +366,13 @@ class PageServer:
             self.url = f"http://127.0.0.1:{self.port}/"
             self._created = self._updated = self._clock()
             self._expires = self._created + self.lifetime_s
+            if self._draft is not None:  # on disk from the start, in case this server too is lost before the first change
+                formats.write(self.draft_file, "draft", {"page": self.id, "revision": self._revision, "saved": self._saved, "draft": self._draft})
             formats.write(self.page_file, "page", self._page_document())
         except BaseException:
             self._close_servers()
+            with contextlib.suppress(OSError):
+                self.draft_file.unlink()
             raise
 
     def _listen(self) -> "list[_Server]":
@@ -576,12 +580,17 @@ class PageServer:
                     formats.write(self.draft_file, "draft", {"page": self.id, "revision": revision, "saved": now, "draft": content})
                     self._draft, self._revision, self._saved = content, revision, now
                     return 200, {"revision": revision, "saved": now}
-                self.before_sending(content)
                 try:
                     # The answers first, then the state: if the machine stops in between, nothing says "sent" without answers.
                     formats.create(self.answers_file, "answers", {"page": self.id, "sent": now, "answers": content})
                 except formats.AlreadyThere:
                     return 409, {"error": "The answers of this round are already there, and they are never written over. Nothing was sent.", "state": "open"}
+                try:
+                    self.once_written(content)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        formats._patiently(self.answers_file.unlink)  # this very call made it
+                    raise
             except formats.FormatError as error:
                 return 400, {"error": f"This cannot be saved: {error}"}
             self._sent = {"sent": now, "answers": content}
@@ -592,9 +601,9 @@ class PageServer:
         """For a page that takes only certain answers: what is wrong with these, or None."""
         return None
 
-    def before_sending(self, answers: dict) -> None:
-        """For a page whose sending does something more. Called once the answers are sound, before they are
-        written; if it raises OSError the page is not sent."""
+    def once_written(self, answers: dict) -> None:
+        """For a page whose sending does something more. Called when the answers are on disk, before the page
+        counts as sent; if it raises, the answers are removed again and the page is not sent."""
 
     def _expire_if_due(self) -> None:
         if self.state == "open" and self._clock() >= self._expires:
@@ -742,7 +751,11 @@ def _handler_for(page: PageServer) -> type:
                 return self._json(400, {"error": "The body is not valid JSON."})
             if not isinstance(body, dict):
                 return self._json(400, {"error": "The body must be a JSON object."})
-            self._json(*page.change(what, body))
+            try:
+                status, answer = page.change(what, body)
+            except (TimeoutError, ConnectionError) as error:  # of a disk far away, say: the browser is still there, and gets an answer
+                raise OSError(str(error)) from error
+            self._json(status, answer)
 
         def _file(self, path: str) -> None:
             """A file of the page folder, whole. Anything that is not exactly one of them is not found."""

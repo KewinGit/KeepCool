@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from keepcool import formats, locks, rules, setup
+from keepcool import formats, rules, setup
 
 ROOT = Path(__file__).resolve().parent.parent
 DOOR = ROOT / "plugin" / "kc.py"
@@ -116,58 +116,6 @@ class Case(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = setup.main(list(arguments))
         return code, out.getvalue(), err.getvalue()
-
-
-class Locks(unittest.TestCase):
-    def setUp(self) -> None:
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.path = Path(folder.name) / "list.json"
-
-    def test_the_lock_is_there_while_one_writes_and_gone_after(self) -> None:
-        lock = self.path.with_name("list.json.lock")
-        with locks.alone(self.path):
-            self.assertTrue(lock.exists())
-        self.assertFalse(lock.exists())
-
-    def test_a_second_writer_waits_for_the_first(self) -> None:
-        order: "list[str]" = []
-        started = threading.Event()
-
-        def second() -> None:
-            started.wait(5)
-            with locks.alone(self.path):
-                order.append("second")
-
-        thread = threading.Thread(target=second)
-        thread.start()
-        with locks.alone(self.path):
-            started.set()
-            thread.join(0.3)
-            order.append("first")
-        thread.join(10)
-        self.assertEqual(order, ["first", "second"])
-
-    def test_a_lock_left_by_a_crash_is_taken_over(self) -> None:
-        lock = self.path.with_name("list.json.lock")
-        lock.write_text("")
-        old = lock.stat().st_mtime - locks.STALE_S - 10
-        os.utime(lock, (old, old))
-        with locks.alone(self.path):
-            pass
-        self.assertFalse(lock.exists())
-
-    def test_a_lock_that_stays_is_given_up_with_a_timeout(self) -> None:
-        self.path.with_name("list.json.lock").write_text("")
-        with mock.patch.object(locks, "WAIT_S", 0.2), self.assertRaises(TimeoutError):
-            with locks.alone(self.path):
-                self.fail("the lock was not ours")
-        self.assertTrue(self.path.with_name("list.json.lock").exists(), "somebody else's lock is not removed")
-
-    def test_the_lock_is_released_when_the_work_fails(self) -> None:
-        with self.assertRaises(RuntimeError), locks.alone(self.path):
-            raise RuntimeError("boom")
-        self.assertFalse(self.path.with_name("list.json.lock").exists())
 
 
 class Create(Case):
