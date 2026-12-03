@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from keepcool import formats, generate, inside, pictures, pixel, recipes, rounds, server
+from keepcool import comfy, formats, generate, inside, pictures, pixel, recipes, rounds, server
 from keepcool.comfy import Comfy
 from keepcool.generate import GenerateError
 
@@ -890,6 +890,48 @@ class Stopping(Case):
             self.assertEqual(self.run_it(made)["round"], "potions-01")
 
 
+class Believing(Case):
+    def test_a_state_with_the_client_name_of_another_program_is_refused_and_nothing_is_sent(self) -> None:
+        made = self.plan()
+        jobs = generate.read_plan(self.project, made["id"])["jobs"]
+        items = [{"item": job["item"], "seed": job["seed"], "state": "queued", "job": "x1"} for job in jobs]
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        formats.write(path, "run", {"plan": made["id"], "client": "otherprogram", "passes": [{"number": 1, "action": "run", "state": "stopped", "items": items, "jobs": jobs}]})
+        self.refused(lambda: self.run_it(made), "client")
+        self.assertEqual(len(self.fake.history), 0)
+
+    def test_a_server_that_answers_badly_for_long_does_not_make_the_picture_be_drawn_twice(self) -> None:
+        self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}], seeds=[1])
+        made = self.plan()
+        self.fake.delay = 0.4
+        real, failing, queues = Comfy._get, [True], [0]
+
+        def get(client: Comfy, path: str) -> object:
+            if failing[0] and path.startswith("/queue"):
+                queues[0] += 1
+            if failing[0] and (path.startswith("/history/") or (path.startswith("/queue") and queues[0] > 2)):
+                raise comfy.ComfyError("The server answered with status 500, not 200.")
+            return real(client, path)
+
+        with mock.patch.object(generate, "LOOK_AGAIN_S", 0.01), mock.patch.object(Comfy, "_get", get):
+            first = self.run_it(made)
+        self.assertTrue(first["stopped"], first)
+        self.assertEqual(self.state(made)["passes"][0]["items"][0]["state"], "queued")
+        failing[0] = False
+        time.sleep(1.0)
+        second = self.run_it(made)
+        self.assertEqual((len(self.fake.history), second["made"]), (1, 1))
+
+    def test_a_plan_whose_state_was_deleted_makes_a_round_of_the_new_pictures(self) -> None:
+        made, first = self.drawn()
+        folder = self.project / "keepcool" / "generated" / made["id"]
+        (folder / "state.json").unlink()
+        shutil.rmtree(folder / "pass-1")
+        second = self.run_it(made)
+        self.assertNotEqual(second["round"], first["round"])
+        self.assertEqual(len(self.round(second["round"])["items"]), 4)
+
+
 class TheServer(Case):
     def test_the_server_this_run_started_is_kept_by_default_after_a_run_and_stopped_if_asked(self) -> None:
         self.started = True
@@ -925,12 +967,37 @@ class TheServer(Case):
             if "1 of 4" in line:
                 raise KeyboardInterrupt
 
+        with mock.patch("keepcool.generate.server.read_record", return_value={"pid": 4242, "began": "then"}):
+            first = self.run_it(made, say=say, keep_server=False)
+            self.assertTrue(first["stopped"])
+            self.assertEqual(self.stopped, [], "a run that is not finished does not stop the server")
+            self.started = False  # it is running now, and this run did not start it: the first one did
+            later = self.run_it(made, keep_server=False)
+        self.assertEqual((later["server"]["started_by_this_run"], later["server"]["stopped"]), (True, True))
+
+    def test_a_server_whose_process_is_not_known_is_only_stopped_by_the_run_that_started_it(self) -> None:
+        self.started = True  # a remote server has no process of this machine: the record that is read has no pid
+        made = self.plan()
+
+        def say(line: str) -> None:
+            if "1 of 4" in line:
+                raise KeyboardInterrupt
+
         first = self.run_it(made, say=say, keep_server=False)
         self.assertTrue(first["stopped"])
-        self.assertEqual(self.stopped, [], "a run that is not finished does not stop the server")
-        self.started = False  # it is running now, and this run did not start it: the first one did
+        self.started = False  # days later it is a server that another session started
         later = self.run_it(made, keep_server=False)
-        self.assertEqual((later["server"]["started_by_this_run"], later["server"]["stopped"]), (True, True))
+        self.assertEqual((later["server"]["stopped"], self.stopped), (False, []))
+        self.assertIn("left alone", later["server"]["why"])
+
+    def test_a_state_that_says_a_server_was_started_without_saying_which_is_not_believed(self) -> None:
+        made = self.plan()
+        jobs = generate.read_plan(self.project, made["id"])["jobs"]
+        items = [{"item": job["item"], "seed": job["seed"], "state": "waiting"} for job in jobs]
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        formats.write(path, "run", {"plan": made["id"], "client": generate._client_name(made["id"]), "passes": [{"number": 1, "action": "run", "state": "stopped", "server": {"started": True}, "items": items, "jobs": jobs}]})
+        result = self.run_it(made, keep_server=False)
+        self.assertEqual((result["server"]["stopped"], self.stopped), (False, []))
 
     def test_a_server_that_cannot_be_started_is_a_refusal_with_the_reason(self) -> None:
         made = self.plan()

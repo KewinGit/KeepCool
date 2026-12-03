@@ -424,6 +424,8 @@ def _claimed(root: Path, state_path: Path, plan_id: str) -> Iterator[dict]:
                 state = formats.read(state_path, "run")
             except FileNotFoundError:
                 state = {"plan": plan_id, "client": _client_name(plan_id), "passes": []}
+            if state.get("client") != _client_name(plan_id):
+                raise GenerateError(f"the state of the plan {plan_id} (its state.json) names a client that is not the plan's: its jobs are not believed. Nothing was sent to the server. Delete the file to start the plan over, or make a new plan.")
             runner = state.get("runner")
             if runner is not None and _alive(runner):
                 raise GenerateError(f"another run of the plan {plan_id} is drawing now (process {runner['pid']}). Wait for it, or stop it, and run this again: it goes on from where that one is.")
@@ -557,22 +559,30 @@ class _Painter:
                         self.say(f"the server could not be asked about {each['item']} ({error}): looking again")
                         time.sleep(LOOK_AGAIN_S)
                         continue
-                    self.take_out(each, sure=not resumed)
+                    if not self.take_out(each, sure=not resumed):  # it may go on drawing at the server: calling it failed would draw it a second time
+                        self.save()
+                        raise _Stopped(f"the server could not be asked about {each['item']} ({error}), and its job could not be taken out of the queue. Run the same command again: it looks for that job first.") from None
                 self.fail(each, str(error))
                 return
 
-    def take_out(self, each: dict, sure: bool = False) -> None:
-        """Takes the job of an item out of the queue of the server, if it is one of ours (sure: this run sent it just now)."""
-        if sure or self.is_ours(each):
-            with contextlib.suppress(comfy.ComfyError):
+    def take_out(self, each: dict, sure: bool = False) -> bool:
+        """Takes the job of an item out of the queue of the server, if it is one of ours (sure: this run sent it just now). False if that could not be done for certain."""
+        ours = sure or self.is_ours(each)
+        if ours is None:
+            return False
+        if ours:
+            try:
                 self.client.cancel(each["job"])
+            except comfy.ComfyError:
+                return False
+        return True
 
-    def is_ours(self, each: dict) -> bool:
-        """Whether the server has a job with this id that this plan sent for this item: the id in a state file is not enough to touch a job."""
+    def is_ours(self, each: dict) -> "bool | None":
+        """Whether the server has a job with this id that this plan sent for this item: the id in a state file is not enough to touch a job. None if the queue could not be read."""
         try:
             queue = self.client.queue()
         except comfy.ComfyError:
-            return False
+            return None
         return any(there.id == each["job"] and there.ours and there.item == each["item"] for there in (*queue.running, *queue.pending))
 
     def forget_job(self, each: dict) -> None:
@@ -756,7 +766,7 @@ def _server(home: "str | Path | None", say: "Callable[[str], None]", recipe: str
     return client, started
 
 
-def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable[[str], None]") -> dict:
+def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable[[str], None]", token: "str | None" = None) -> dict:
     """Stops the server if this run started it, its queue is empty and it is not to be kept; says what was done and why."""
     started = bool(one.get("server", {}).get("started"))
     if not started:
@@ -764,6 +774,8 @@ def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable
     if keep:
         return {"started_by_this_run": True, "stopped": False, "why": "kept for the redoing; stop it with the comfy stop command when the round is done"}
     mine = one.get("server", {})
+    if mine.get("pid") is None and mine.get("by") != token:  # which server it was is not known (a remote one, or a state from elsewhere), and this is not the run that started it
+        return {"started_by_this_run": True, "stopped": False, "why": "it is not known which server this run started, so it was left alone"}
     if mine.get("pid") is not None:
         now = server.read_record(server._home(home)) or {}
         if (now.get("pid"), now.get("began")) != (mine["pid"], mine.get("began")):
@@ -778,7 +790,7 @@ def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable
     return {"started_by_this_run": True, "stopped": True, "why": "this run started it, its queue was empty and it was not to be kept"}
 
 
-def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Painter, entries: "list[dict]", create: dict, home: "str | Path | None") -> "str | None":
+def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Painter, entries: "list[dict]", create: dict, home: "str | Path | None", resumed: bool) -> "str | None":
     """Makes the round of a pass from the pictures that were made. Returns its name, or None if no picture was made."""
     if not any(each["state"] == "done" for each in one["items"]):
         one["state"] = "stopped"
@@ -787,7 +799,7 @@ def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Paint
         return None
     _put(root, folder / "sources.json", "sources", {"items": entries, "plan": document["id"], "created": formats.timestamp()})
     try:
-        made_round = _round_made(root, document, one) or rounds.create(root, kind=document["kind"], source={"folder": str(folder), "family": document["family"]}, family=document["family"], label=document.get("label"), home=home, **create)
+        made_round = (_round_made(root, document, one) if resumed else None) or rounds.create(root, kind=document["kind"], source={"folder": str(folder), "family": document["family"]}, family=document["family"], label=document.get("label"), home=home, **create)
     except (rounds.RoundError, formats.FormatError, OSError) as error:
         one["state"] = "stopped"
         painter.save()
@@ -910,7 +922,7 @@ def _go(
         def end_server() -> None:
             """The pictures are drawn: ComfyUI is not needed for what comes next, so it goes now if it is to go, and does not wait for the chain."""
             if not ended:
-                ended.append(_end_server(home, one, keep_when_auto if keep is None else keep, say))
+                ended.append(_end_server(home, one, keep_when_auto if keep is None else keep, say, state["runner"]["token"]))
 
         with _terminating():
             painter = None
@@ -918,13 +930,13 @@ def _go(
                 client, started = _server(home, say, document["recipe"], root)
                 if started:
                     record = server.read_record(server._home(home)) or {}
-                    one.setdefault("server", {}).update(started=True, pid=record.get("pid"), began=record.get("began"))  # which server it was: another one that is there days later is not this run's to stop
-                client.client = state["client"]
+                    one.setdefault("server", {}).update(started=True, pid=record.get("pid"), began=record.get("began"), by=state["runner"]["token"])  # which server it was: another one that is there days later is not this run's to stop
+                client.client = _client_name(document["id"])
                 painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s)
                 painter.save()
                 painter.draw()
                 painter.reduce(end_server)
-                name = _finish(root, pass_folder, document, one, painter, entries(one, {"version": painter.version}), create(one), home)
+                name = _finish(root, pass_folder, document, one, painter, entries(one, {"version": painter.version}), create(one), home, resumed)
             except KeyboardInterrupt:
                 if painter is not None:
                     painter.cancel()
@@ -946,7 +958,7 @@ def _go(
         if name is None:
             result.update(stopped=True, why="no picture was made", to_go_on=how_to_go_on, server=_server_left(one, "the run is not finished, so the server is left as it is"))
         else:
-            result["server"] = ended[0] if ended else _end_server(home, one, keep_when_auto if keep is None else keep, say)
+            result["server"] = ended[0] if ended else _end_server(home, one, keep_when_auto if keep is None else keep, say, state["runner"]["token"])
         _put(root, state_path, "run", state)
         result["spent"] = sum(_committed(each) for each in state["passes"])
         result["at_most"] = document["at_most"]

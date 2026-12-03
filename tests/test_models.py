@@ -161,7 +161,7 @@ class Case(unittest.TestCase):
 
     def part_of(self, body: bytes = BODY, file: str = "a.safetensors", folder: str = "checkpoints") -> Path:
         """Where the partial file of a model that declares this body is kept: its name says which model it is of."""
-        return self.place(file, folder).with_name(f"{file}.{sha(body)[:8]}.part")
+        return self.place(file, folder).with_name(f"{file}.{sha(body)}.part")
 
     def parts(self) -> "list[Path]":
         return sorted(self.models.rglob("*.part"))
@@ -710,6 +710,35 @@ class Downloading(Case):
         (result,) = self.download(["a.safetensors"])
         self.assertEqual(result["state"], "downloaded")
         self.assertEqual((theirs.read_bytes(), other.read_bytes()), (BODY + b"more than the model weighs", OTHER[:3000]))
+
+    def test_a_model_that_declares_the_same_first_digits_has_a_partial_file_of_its_own(self) -> None:
+        place = self.place()
+        mine, other = "abcdef12" + "0" * 56, "abcdef12" + "1" * 56
+        self.assertNotEqual(models._part_of(place, mine), models._part_of(place, other))
+        self.assertIn(other, models._part_of(place, other).name)
+
+    def test_the_end_of_a_download_does_not_wait_for_the_server_to_close_the_connection(self) -> None:
+        class Response:
+            status, reason = 200, "OK"
+            sent = 0
+
+            def getheader(self, name: str, default: "str | None" = None) -> "str | None":
+                return str(len(BODY)) if name == "Content-Length" else default
+
+            def read1(self, size: int) -> bytes:
+                if self.sent >= len(BODY):
+                    raise AssertionError("read after all the bytes had arrived: Python 3.10 and 3.11 would wait here for the time limit")
+                block = BODY[self.sent : self.sent + size]
+                self.sent += len(block)
+                return block
+
+            def close(self) -> None:
+                pass
+
+        part = self.models / "a.part"
+        with mock.patch.object(models, "_open", return_value=(Response(), mock.Mock())):
+            models._fetch("https://example.invalid/a", part, 0, len(BODY), "a")
+        self.assertEqual(part.read_bytes(), BODY)
 
     def test_a_partial_file_of_this_model_that_is_larger_than_the_model_counts_for_nothing(self) -> None:
         self.want(self.model())

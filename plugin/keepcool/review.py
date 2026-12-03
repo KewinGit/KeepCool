@@ -102,12 +102,20 @@ def _open_alone(project: Path, folder: Path, title: str, lead: "str | None", hom
             raise ReviewError(f"the answers are already there for {round_name}: collect them (python kc.py review collect).")
         set_aside = folder / f"answers-set-aside-{secrets.token_hex(4)}.json"
         formats._patiently(lambda: os.rename(answers, set_aside))
-    # What the checks found (when they were run, they are not run here) and what was redone go into the page, so that it shows both.
-    marks = checks.for_page(project, round_name)
-    pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)), checks=marks, redone=document.get("redone"))
-    draft = _draft_of(home, [page["id"] for _, page in gone])
-    command = _server_command(folder, title, document["kind"], project, answers, home, linger_s, draft)
-    opened = _launch(command, home / "logs" / f"{round_name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log")
+    try:
+        # What the checks found (when they were run, they are not run here) and what was redone go into the page, so that it shows both.
+        marks = checks.for_page(project, round_name)
+        pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)), checks=marks, redone=document.get("redone"))
+        draft = _draft_of(home, [page["id"] for _, page in gone])
+        command = _server_command(folder, title, document["kind"], project, answers, home, linger_s, draft)
+        opened = _launch(command, home / "logs" / f"{round_name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log")
+    except Exception as error:
+        if set_aside is not None:  # no page came of it, so the answers that were moved go back where they were, or the person is told where they are
+            try:
+                formats._patiently(lambda: os.rename(set_aside, answers))
+            except OSError:
+                raise ReviewError(f"the page of {round_name} could not be opened ({error}), and the answers that were there could not be put back: they are in {set_aside}.") from error
+        raise
     if draft is not None:
         # The new page keeps the draft too, in case this server is also lost before the person changes anything.
         with contextlib.suppress(OSError, formats.FormatError):

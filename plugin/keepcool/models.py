@@ -21,7 +21,7 @@ cannot cover something other than what was shown. What it does and does not trus
   the bytes are not trusted for where they came from: what decides is the fingerprint declared in keepcool.json, which
   is checked on the whole file before it is moved into place, and a model that is declared without one is not downloaded.
 - The size is checked as the file arrives, and the transfer stops as soon as it is more than declared.
-- The file is written next to its place, as <name>.<first 8 digits of the declared sha256>.part. A .part left by an interrupted download is resumed with a Range
+- The file is written next to its place, as <name>.<declared sha256>.part. A .part left by an interrupted download is resumed with a Range
   request if the server answers with the rest, and started again if the server answers with the whole file. The finished
   file is moved into place only if its fingerprint is right, and never over a file that is there. A wrong fingerprint
   deletes the .part and says so.
@@ -169,12 +169,12 @@ class _Model:
 
 
 def _part_of(place: Path, sha256: "str | None") -> Path:
-    """Where the bytes of a download are kept until they are all there: next to the place, and named after the fingerprint that is declared.
+    """Where the bytes of a download are kept until they are all there: next to the place, and named after the whole fingerprint that is declared (not its first digits: a project may declare any digits it likes).
 
     A partial file that another program left, or that another project keeps for a model of the same name that declares another
     fingerprint, is not this one, so it is never resumed or deleted.
     """
-    return place.with_name(f"{place.name}.{sha256[:8]}.part" if sha256 else f"{place.name}.part")
+    return place.with_name(f"{place.name}.{sha256}.part" if sha256 else f"{place.name}.part")
 
 
 def _models_of(root: Path) -> "list[_Model]":
@@ -586,6 +586,7 @@ def _fetch(url: str, part: Path, have: int, total: int, label: str) -> None:
         else:
             hint = " Some models need a login on the site, which KeepCool never gives: download it by hand and put it in place." if response.status in (401, 403) else ""
             raise ModelsError(f"{label}: the server answered {response.status} {response.reason}.{hint}")
+        bounded = response.getheader("Content-Length", "").strip() == str(total - have)  # the answer says how long it is, so that it is over when that many bytes are there
         written, last = have, time.monotonic()
         window_at, window_bytes = last, written
         with open(part, mode) as out:
@@ -609,6 +610,8 @@ def _fetch(url: str, part: Path, have: int, total: int, label: str) -> None:
                 if time.monotonic() - last >= PROGRESS_S:
                     _say(f"{label}: {_size(written)} of {_size(total)} ({written * 100 // total}%)")
                     last = time.monotonic()
+                if bounded and written == total:
+                    break  # all that the server said it would send: read1 of Python 3.10 and 3.11 would wait for the end of the connection, up to the time limit
         if written < total:
             raise ModelsError(f"{label}: the download stopped after {_size(written)} of {_size(total)}. Run the same command again to go on from there.")
     finally:

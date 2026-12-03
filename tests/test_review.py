@@ -211,6 +211,29 @@ class Opening(Case):
         self.assertEqual(len(aside), 1)
         self.assertEqual(opened["set_aside"], str(aside[0]))
 
+    def test_answers_that_were_moved_are_put_back_if_the_page_cannot_be_made(self) -> None:
+        self.answer({"id": "red-1", "choice": "like"})
+        before = self.answers.read_bytes()
+        with mock.patch("keepcool.review.pages.build", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.open()
+        self.assertEqual((self.answers.read_bytes(), list(self.folder.glob("answers-set-aside-*.json"))), (before, []))
+
+    def test_answers_that_cannot_be_put_back_are_told_where_they_are(self) -> None:
+        self.answer({"id": "red-1", "choice": "like"})
+        real = os.rename
+        calls: "list[int]" = []
+
+        def rename(source: object, target: object) -> None:
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("locked")
+            real(source, target)
+
+        with mock.patch("keepcool.review.pages.build", side_effect=OSError("disk full")), mock.patch("keepcool.review.os.rename", rename):
+            with self.assertRaisesRegex(ReviewError, "answers-set-aside-"):
+                self.open()
+
     def test_answers_that_arrive_while_the_page_is_being_opened_are_not_set_aside(self) -> None:
         first = self.open()
         code = call(first["url"])[1]["code"]
