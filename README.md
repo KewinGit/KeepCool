@@ -88,6 +88,12 @@ Pillow and NumPy, put in a folder of their own only after your yes.
 python -m unittest discover -s tests -t .
 ```
 
+The same tests, several files at the same time (three or four minutes instead of ten):
+
+```
+python -m tests.parallel
+```
+
 ## License
 
 [MIT](LICENSE). KeepCool talks to ComfyUI (GPL-3.0) over the network and
