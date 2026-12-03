@@ -731,6 +731,24 @@ class Propose(Case):
                 self.stays_as_it_was(self.document(), "r-001")
         (self.project / "keepcool" / "rules.json").unlink()
 
+    def test_a_proposal_stopped_before_its_file_is_finished_by_proposing_again(self) -> None:
+        real = formats.write
+
+        def failing(path: "Path | str", kind: str, document: dict) -> None:
+            if kind == "proposal":
+                raise OSError("the disk is full")
+            real(path, kind, document)
+
+        with mock.patch.object(formats, "write", failing), self.assertRaises(OSError):
+            learning.propose(self.project, self.document())
+        self.assertEqual([rule["state"] for rule in rules.load(self.project)], ["proposed"])
+        with self.assertRaises(LearningError):  # not the same proposal
+            learning.propose(self.project, self.document(text="Something else."))
+        self.assertEqual(learning.propose(self.project, self.document())["proposal"], "r-001")
+        self.assertEqual(len(rules.load(self.project)), 1)
+        with self.assertRaises(LearningError):  # now it is whole, and waiting
+            learning.propose(self.project, self.document())
+
     def test_a_rule_the_person_rejected_comes_back_only_with_new_evidence(self) -> None:
         old = self.document()["evidence"]
         self.set_rules(make_rule("r-001", scope=FAMILY, state="rejected", evidence=old))
@@ -1349,7 +1367,7 @@ class Door(Case):
                 self.assertEqual((code, err), (0, ""))
                 self.assertIn(key, json.loads(out))
 
-    def test_record_propose_and_answer_read_their_document_from_a_file_or_from_the_input(self) -> None:
+    def test_record_and_propose_read_their_document_from_a_file_or_from_the_input(self) -> None:
         self.three_rejects()
         project = ["--project", str(self.project)]
         document = self.project.parent / "record.json"
@@ -1361,8 +1379,18 @@ class Door(Case):
         proposal = {"text": "t", "defect": "two objects", "origin": "rejects", "guess": "g", "scopes": [FAMILY], "acts": [PROMPT], "evidence": [seen("potions-01", "a-1"), seen("potions-01", "a-2"), seen("potions-02", "b-1")]}
         code, out, err = self.run_main("propose", "--file", "-", *project, stdin=json.dumps(proposal))
         self.assertEqual((code, err, json.loads(out)["proposal"]), (0, "", "r-001"))
-        code, out, err = self.run_main("answer", "--id", "r-001", "--file", "-", *project, stdin=json.dumps({"rule": {"decision": "accept"}}))
-        self.assertEqual((code, err, json.loads(out)["rule"]["state"]), (0, "", "active"))
+        # Accepting is for the page alone: no command takes the answers from a document.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_main("answer", "--id", "r-001", "--file", "-", *project, stdin=json.dumps({"rule": {"decision": "accept"}}))
+        self.assertEqual(rules.load(self.project)[0]["state"], "proposed")
+
+    def test_an_active_rule_is_taken_out_of_use_with_a_reason(self) -> None:
+        self.set_rules(make_rule("r-001", scope=FAMILY, state="active"), make_rule("r-002", defect="shadow", scope=FAMILY, state="proposed"))
+        code, out, _ = self.run_main("retire", "--id", "r-001", "--why", "It did not help.", "--project", str(self.project))
+        self.assertEqual((code, json.loads(out)["rule"]["state"]), (0, "retired"))
+        self.assertEqual(rules.load(self.project)[0]["history"][-1]["why"], "It did not help.")
+        code, out, err = self.run_main("retire", "--id", "r-002", "--why", "x", "--project", str(self.project))
+        self.assertEqual((code, out, "r-002" in err), (1, "", True))
 
     def test_a_failure_is_one_clear_line_on_stderr_and_nothing_on_stdout(self) -> None:
         project = ["--project", str(self.project)]
@@ -1372,7 +1400,7 @@ class Door(Case):
             (["record", "--round", "potions-09", "--file", "-", *project], "{not json"),
             (["record", "--round", "potions-09", "--file", str(self.project / "missing.json"), *project], ""),
             (["propose", "--file", "-", *project], "[1]"),
-            (["answer", "--id", "r-001", "--file", "-", *project], "{}"),
+            (["retire", "--id", "r-001", "--why", "x", *project], ""),
             (["due", "--project", str(self.project / "nowhere" / "deeper" / "x\0y")], ""),
         ):
             with self.subTest(arguments=arguments[:2]):
@@ -1382,7 +1410,7 @@ class Door(Case):
                 self.assertEqual(len(err.strip().splitlines()), 1)
 
     def test_a_command_that_is_not_there_or_arguments_that_are_missing_exit_with_2(self) -> None:
-        for arguments in ([], ["dance"], ["show"], ["answer", "--file", "-"]):
+        for arguments in ([], ["dance"], ["show"], ["retire", "--id", "r-001"]):
             with self.subTest(arguments=arguments):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:

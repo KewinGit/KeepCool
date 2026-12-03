@@ -41,13 +41,14 @@ if it fails:
     python kc.py learn defects [--family F] [--style S] [--defect D]
     python kc.py learn due
     python kc.py learn propose --file <document.json | ->
-    python kc.py learn answer --id <proposal id> --file <answers.json | ->
+    python kc.py learn retire --id <rule id> --why <text>
     python kc.py learn effect
     python kc.py learn subjects
     python kc.py learn history
 
 Every command takes --project (the folder of the project, by default the current one). Nothing here opens
-a window or a browser, starts a process or touches git.
+a window or a browser, starts a process or touches git. There is no command for answer(): what a person decided
+about a proposal comes from its page (proposals.py), never from a document that Claude could write.
 
 Standard library only.
 """
@@ -628,6 +629,17 @@ def _blocker(listed: "list[dict]", defect: str, scope: dict, evidence: "list[dic
     return next((rule for rule in listed if not rules.may_propose([rule], defect, scope, evidence)), None)
 
 
+def _left_half_way(project: Path, rule: dict, text: str, scope: dict, acts: dict, evidence: "list[dict]") -> bool:
+    """Whether a rule waiting for a decision is this very proposal, stopped by a crash before its file was written."""
+    if rule["state"] != "proposed" or _proposal_path(project, rule["id"]).exists():
+        return False
+    return (rule["text"], rule["scope"], rule["acts"], rule["evidence"]) == (text, scope, acts, evidence)
+
+
+def _proposal_path(project: Path, identifier: str) -> Path:
+    return project / "keepcool" / "proposals" / f"{identifier}.json"
+
+
 def propose(project: "str | Path", document: dict) -> dict:
     """Proposes a rule to a person, or a change of taste, or both. Returns {"proposal", "file", "rule"}.
 
@@ -645,7 +657,8 @@ def propose(project: "str | Path", document: dict) -> dict:
     path to a text in it, which must be exactly "before". "note" links the rule to the line of the sorted note
     ("sorted.rules[index]" of that round) that dictated it, which is then marked as proposed.
 
-    The rule is added to rules.json as proposed, and the proposal file is written at once after it.
+    The rule is added to rules.json as proposed, and the proposal file is written at once after it. If a crash came
+    between the two, proposing the same again finds the rule without its file and goes on with it.
     """
     project = Path(project).resolve()
     if not isinstance(document, dict):
@@ -696,10 +709,13 @@ def _propose_rule(project: Path, document: dict, listed: "list[dict]", taste: "l
     refs = [ref for ref, _ in evidence]
     contradicts = _checked_contradicts(document.get("contradicts", []), listed)
     blocker = _blocker(listed, defect, scopes[0], refs)
-    if blocker and not (origin == "note" and blocker["state"] == "active"):
+    if blocker and _left_half_way(project, blocker, text, scopes[0], acts[0], refs):
+        made = blocker
+    elif blocker and not (origin == "note" and blocker["state"] == "active"):
         said = {"active": "is active and says it already", "proposed": "is waiting for a decision about it", "rejected": "was rejected, and this is all the evidence it has seen"}
         raise LearningError(f"rule {blocker['id']} {said.get(blocker['state'], 'stands in the way')}: a new rule about {defect!r} in {_scope_text(scopes[0])} would say nothing new.")
-    made = rules.add(project, text=text, scope=scopes[0], acts=acts[0], defect=_tidy(defect), origin=origin, evidence=refs, state="proposed")
+    else:
+        made = rules.add(project, text=text, scope=scopes[0], acts=acts[0], defect=_tidy(defect), origin=origin, evidence=refs, state="proposed")
     told = _write_proposal(project, made["id"], document["guess"], scopes, acts, refs, contradicts, taste, made)
     if marked is not None:
         round_name, index = marked
@@ -824,7 +840,7 @@ def _write_proposal(project: Path, identifier: str, guess: str, scopes: list, ac
     stored: dict = {"id": identifier, "guess": guess, "state": "waiting", "created": _now(), "scopes": scopes, "acts": acts, "evidence": evidence, "contradicts": contradicts, "taste": taste}
     if rule is not None:
         stored["rule"] = identifier
-    path = project / "keepcool" / "proposals" / f"{identifier}.json"
+    path = _proposal_path(project, identifier)
     formats.write(path, "proposal", stored)
     return {"proposal": identifier, "file": str(path), "rule": rule}
 
@@ -1187,7 +1203,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         ("defects", "counts the images rejected for the same defect, by family and by style"),
         ("due", "says what deserves a rule now, and which rules see their defect again"),
         ("propose", "proposes a rule and changes of taste to a person"),
-        ("answer", "applies what the person decided about a proposal"),
+        ("retire", "takes an active rule out of use, after the person has said yes"),
         ("effect", "says, for each active rule, whether its defect is rejected less"),
         ("subjects", "lists the subjects judged for some rounds with nothing approved"),
         ("history", "everything liked and rejected, by family and subject"),
@@ -1196,9 +1212,10 @@ def main(arguments: "list[str] | None" = None) -> int:
         one.add_argument("--project", default=".", help="the folder of the project")
         if action in ("show", "record"):
             one.add_argument("--round", required=True, help="the round, such as potions-02")
-        if action == "answer":
-            one.add_argument("--id", required=True, help="the proposal, such as r-007")
-        if action in ("record", "propose", "answer"):
+        if action == "retire":
+            one.add_argument("--id", required=True, help="the rule, such as r-007")
+            one.add_argument("--why", required=True, help="why it is taken out of use")
+        if action in ("record", "propose"):
             one.add_argument("--file", required=True, help="the JSON document, or - to read it from the standard input")
         if action == "defects":
             one.add_argument("--family", help="only this family")
@@ -1216,8 +1233,8 @@ def main(arguments: "list[str] | None" = None) -> int:
             told = due(options.project)
         elif options.action == "propose":
             told = propose(options.project, _document(options.file))
-        elif options.action == "answer":
-            told = answer(options.project, options.id, _document(options.file))
+        elif options.action == "retire":
+            told = {"rule": rules.decide(options.project, options.id, "retired", options.why)}
         elif options.action == "effect":
             told = effect(options.project)
         elif options.action == "subjects":

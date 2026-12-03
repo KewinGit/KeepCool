@@ -1,0 +1,69 @@
+---
+name: kc-learn
+description: Use after the answers of a page have been collected, to sort the note, guess why pictures were rejected, and propose a rule when the same defect comes back; also when the person asks to look back over all the votes, asks what was learned, asks for a rule or for a change of taste, or says that a proposal has been answered.
+---
+
+# kc-learn: from what was chosen and rejected to rules
+
+Speak with the person in their own language. Every command prints JSON for you to read, or one line that starts with "keepcool:" when it fails: tell the person what that line says. Run the commands from the project folder; use `python3` where `python` is missing. Documents that you write for the commands go in a temporary folder, outside the project.
+
+## After every collected round
+
+Do this by yourself, without asking anything: it changes nothing that the person sees.
+
+1. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn show --round <round>` gives the note, what was rejected with its thumbnails, what was liked, and the rules that hold.
+2. Look at the thumbnails of the rejects, one by one. Group them by defect: one short name for each ("two objects"), the same name that earlier rounds and the rules use for the same thing.
+3. Sort the note. Each part is a list of short texts, and a part with nothing in it is left out: "verdict" (what they think of the round), "reasons" (why some were rejected: `{"items": [ids], "text": ...}`), "rules" (a rule the note dictates: `{"text": ..., "defect": ...}`), "taste" (a direction, such as "more colourful"), "other" (a decision that is not about the pictures: do it or pass it on as it is), "page" (a wish about the page).
+4. Write down both: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn record --round <round> --file <document>` with
+
+   ```
+   {"hypotheses": [{"defect": "two objects", "text": "there is a second flower behind", "items": ["red-2", "red-5"]}],
+    "sorted": {"verdict": ["too dark"], "rules": [{"text": "One flower per picture.", "defect": "two objects"}], "taste": ["more colourful"]}}
+   ```
+
+   A hypothesis is only a guess. Never act on one: it does not change a prompt, a check or a round.
+5. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn due` says whether something deserves a rule now. If nothing does, and the note has no taste, stop here and say nothing about rules.
+   - "returning" names active rules whose defect came back in the latest round: say it in one line.
+
+## Proposing a rule, or a change of taste
+
+For each defect or note that is due, and for each direction of taste:
+
+1. Write the proposal. Say what must be true of the pictures, in one sentence the person would say. Offer only the scopes and the ways to act that make sense, the best first.
+
+   ```
+   {"text": "One flower per picture.", "defect": "two objects", "origin": "rejects",
+    "guess": "In all three rounds a second flower appears behind the first.",
+    "scopes": [{"level": "family", "name": "flowers"}, {"level": "project"}],
+    "acts": [{"as": "guidance"}, {"as": "prompt", "prompt": "a single flower", "negative": "two flowers"}],
+    "evidence": [{"round": "flowers-01", "item": "red-2"}],
+    "contradicts": [{"rule": "r-002", "text": "it asks for bunches"}],
+    "taste": []}
+   ```
+
+   - "origin" is "rejects", "note" (a note dictated it: add `"note": {"round": ..., "index": ...}`, the place of the line in the sorted rules) or "history".
+   - Prompt words are in English. Use "prompt" only if a generator draws those pictures; a check needs a command of the project.
+   - Read the active rules first: if the new one contradicts one of them, name it in "contradicts".
+   - A direction of taste is never a rule: it is a change to one text in a file of `keepcool/styles` or `keepcool/recipes`: `{"id": "t1", "file": "styles/icons.json", "field": "prompt", "before": <its exact text now>, "after": ...}`. It may go alone, with "guess" and "taste" only. If the project has no such file, say it in words instead.
+2. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn propose --file <document>` gives the id of the proposal.
+3. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" proposal open --id <id>` opens its page. Give the person the address in one line, and go on with the rest of the work: a proposal never holds up anything else.
+
+When the person says they have answered, or a session starts with a note about it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" proposal collect`. Say in one line what was decided. If they said the defect is another one, look at the pictures again with those words in mind.
+
+A rejected rule is not proposed again without new evidence: the commands refuse it, and you do not look for a way around.
+
+## Looking back, when the person asks
+
+`python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn history` gives everything that was liked and rejected, with prompts, seeds and notes. Look at the thumbnails and say, in a few lines:
+
+- defects that come back and have no rule yet: propose them as above, with "origin": "history" and the rejected pictures as evidence;
+- what the liked pictures have in common: this is never a rule by itself. Say it as an observation, or propose it as a change of taste;
+- `learn effect`: rules that are not helping. Say which, and offer to change or to drop each. After a yes: `learn retire --id <rule> --why "..."`, and for a change propose the new rule after that;
+- `learn subjects`: subjects with nothing approved for several rounds. Offer another way: another prompt, another method, a drawing by hand, or leaving the subject for later.
+
+## Never
+
+- Never write in `keepcool/rules.json`, `keepcool/votes` or `keepcool/proposals` yourself: only the commands do.
+- Never answer a proposal for the person, in its page or in any other way. A yes in the chat is not an answer: the page is.
+- Never make a rule out of what is liked alone.
+- Never open a window or a browser.
