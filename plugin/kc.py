@@ -1,0 +1,38 @@
+"""The one door to KeepCool's commands: python kc.py <command> [...], from any folder and without installing.
+
+The skills call this file with the path of the plugin in front. "python kc.py" alone lists the commands.
+"""
+
+import importlib
+import sys
+
+COMMANDS = {
+    "setup": "prepare a project and this machine, see what the rounds weigh, clean them",
+    "round": "make a round of things to judge",
+    "trust": "list the commands of a project, or open the page where they are approved",
+    "review": "open the page of a round, collect what was answered",
+    "approve": "keep what was approved, carry it into the product",
+}
+
+MODULES = {"round": "rounds", "approve": "approvals"}
+
+
+def main(arguments: "list[str]") -> int:
+    if not arguments or arguments[0] not in COMMANDS:
+        print("usage: python kc.py <command> [...]\n", file=sys.stderr)
+        for name, words in COMMANDS.items():
+            print(f"  {name:8} {words}", file=sys.stderr)
+        return 2
+    name = arguments[0]
+    try:
+        module = importlib.import_module(f"keepcool.{MODULES.get(name, name)}")
+    except ModuleNotFoundError as error:
+        if error.name != f"keepcool.{MODULES.get(name, name)}":
+            raise
+        print(f"keepcool: this version has no {name} command yet.", file=sys.stderr)
+        return 2
+    return module.main(arguments[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
