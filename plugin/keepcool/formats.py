@@ -471,6 +471,177 @@ def _starter_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+#: What a person may say of an item of a round.
+VOTE_CHOICES = ("like", "reject", "almost")
+
+#: The parts into which Claude sorts the note of a round, and the longest text one of them may hold.
+SORTED_PARTS = ("verdict", "reasons", "rules", "taste", "other", "page")
+LONGEST_SORTED = 2000
+
+#: Who wrote a hypothesis: Claude, or a person who put it in their own words.
+HYPOTHESIS_AUTHORS = ("claude", "person")
+
+#: waiting: the page has not been answered. answered: what the person decided has been applied.
+PROPOSAL_STATES = ("waiting", "answered")
+
+_PROPOSAL_ID = re.compile(r"[rt]-[0-9]{3,}\Z")
+
+
+def _short_text(value: Any) -> bool:
+    return _has_text(value) and len(value) <= LONGEST_SORTED
+
+
+def _item_problems(position: int, item: dict) -> list[str]:
+    where = f'"items"[{position}]'
+    problems = []
+    if not isinstance(item.get("id"), str):
+        problems.append(f'{where} needs an "id", a text')
+    if "choice" in item and item["choice"] not in VOTE_CHOICES:
+        problems.append(f'{where}: "choice" is {_show(item["choice"])}, expected one of: {", ".join(VOTE_CHOICES)}')
+    if "reasons" in item and not (isinstance(item["reasons"], list) and all(isinstance(reason, str) for reason in item["reasons"])):
+        problems.append(f'{where}: "reasons" must be a list of texts, found {_show(item["reasons"])}')
+    if "origin" in item and not isinstance(item["origin"], dict):
+        problems.append(f'{where}: "origin" must be an object, found {_spell(item["origin"])}')
+    return problems
+
+
+def _hypothesis_problems(position: int, hypothesis: dict) -> list[str]:
+    where = f'"hypotheses"[{position}]'
+    problems = []
+    if not _short_text(hypothesis.get("text")):
+        problems.append(f'{where}: field "text" must be a text with something in it, at most {LONGEST_SORTED} characters')
+    if type(hypothesis.get("confirmed")) is not bool:
+        problems.append(f'{where}: field "confirmed" must be true or false, found {_show(hypothesis.get("confirmed"))}')
+    if "defect" in hypothesis and not _has_text(hypothesis["defect"]):
+        problems.append(f'{where}: field "defect" must be a text with something in it, found {_show(hypothesis["defect"])}')
+    if "items" in hypothesis:
+        items = hypothesis["items"]
+        if not (isinstance(items, list) and all(_has_text(item) for item in items)):
+            problems.append(f'{where}: field "items" must be a list of item ids, found {_show(items)}')
+        elif len(set(items)) != len(items):
+            problems.append(f'{where}: field "items" has an id twice')
+    if "at" in hypothesis and not _is_timestamp(hypothesis["at"]):
+        problems.append(f'{where}: field "at" must be {_spell_type("timestamp")}, found {_show(hypothesis["at"])}')
+    if "by" in hypothesis and hypothesis["by"] not in HYPOTHESIS_AUTHORS:
+        problems.append(f'{where}: field "by" is {_show(hypothesis["by"])}, expected one of: {", ".join(HYPOTHESIS_AUTHORS)}')
+    return problems
+
+
+def _sorted_problems(parts: dict) -> list[str]:
+    """What is wrong with the way Claude sorted the note of a round: six optional parts, each made of short texts."""
+    problems = [f'field "sorted" has "{name}", which is not one of its parts: {", ".join(SORTED_PARTS)}' for name in parts if name not in SORTED_PARTS]
+    for name in SORTED_PARTS:
+        if name not in parts:
+            continue
+        where = f'field "sorted": "{name}"'
+        pieces = parts[name]
+        if not isinstance(pieces, list):
+            problems.append(f"{where} must be an array, found {_spell(pieces)}")
+            continue
+        for position, piece in enumerate(pieces):
+            place = f"{where}[{position}]"
+            if name in ("reasons", "rules"):
+                if not isinstance(piece, dict):
+                    problems.append(f"{place} must be an object, found {_spell(piece)}")
+                    continue
+                if not _short_text(piece.get("text")):
+                    problems.append(f'{place} needs a "text", a text with something in it, at most {LONGEST_SORTED} characters')
+                if name == "reasons" and not (isinstance(piece.get("items"), list) and all(_has_text(item) for item in piece["items"])):
+                    problems.append(f'{place} needs "items", a list of item ids')
+                if name == "rules":
+                    if "defect" in piece and not _has_text(piece["defect"]):
+                        problems.append(f'{place}: "defect" must be a text with something in it, found {_show(piece["defect"])}')
+                    if "proposed" in piece and not _has_text(piece["proposed"]):
+                        problems.append(f'{place}: "proposed" must be the id of a rule, found {_show(piece["proposed"])}')
+            elif not _short_text(piece):
+                problems.append(f"{place} must be a text with something in it, at most {LONGEST_SORTED} characters, found {_show(piece)[:40]}")
+    return problems
+
+
+def votes_problem(document: dict) -> "str | None":
+    """Each item has an id and says a real choice, each hypothesis is whole, and what Claude sorted has its six parts."""
+    problems, seen = [], {}
+    for position, item in enumerate(document["items"]):
+        problems += _item_problems(position, item)
+        if isinstance(item.get("id"), str):
+            seen[item["id"]] = seen.get(item["id"], 0) + 1
+    problems += [f"item id {_show(name)} is used twice" if number == 2 else f"item id {_show(name)} is used {number} times" for name, number in seen.items() if number > 1]
+    for position, hypothesis in enumerate(document.get("hypotheses", [])):
+        problems += _hypothesis_problems(position, hypothesis)
+    if "sorted" in document:
+        problems += _sorted_problems(document["sorted"])
+    return "; ".join(problems) or None
+
+
+def _config_problem(document: dict) -> "str | None":
+    """The counts of rounds, which are asked for as a whole number of at least one."""
+    problems = [
+        f'field "{name}" must be at least 1, found {document[name]}' for name in ("rule_after", "rounds_without_approval") if name in document and document[name] < 1
+    ]
+    return "; ".join(problems) or None
+
+
+def _once(entries: "list[Any]", where: str) -> list[str]:
+    """What is wrong with a list in which no entry may come twice."""
+    seen, problems = set(), []
+    for entry in entries:
+        key = json.dumps(entry, sort_keys=True, default=repr)
+        if key in seen:
+            problems.append(f'field "{where}" has {_show(entry)} twice')
+        seen.add(key)
+    return problems
+
+
+def proposal_problem(document: dict) -> "str | None":
+    """A proposal is whole: a rule or taste to propose, the scopes and ways to act on offer, and the evidence behind it."""
+    problems = []
+    identifier = document["id"]
+    if not _PROPOSAL_ID.match(identifier):
+        problems.append(f'field "id" must be "r-" or "t-" and at least three digits, like "r-007", found {_show(identifier)}')
+    elif "rule" in document and not identifier.startswith("r-"):
+        problems.append('field "rule" is there but the id is not a rule id: a proposal of taste alone has no "rule"')
+    elif "rule" in document and document["rule"] != identifier:
+        problems.append(f'field "rule" must be the id of the proposal, "{identifier}", found {_show(document["rule"])}')
+    elif "rule" not in document and identifier.startswith("r-"):
+        problems.append(f'field "rule" is missing: "{identifier}" is the id of a rule')
+    if not _has_text(document["guess"]):
+        problems.append('field "guess" must be a text with something in it')
+    if "rule" in document:
+        for name in ("scopes", "acts"):
+            if not document[name]:
+                problems.append(f'field "{name}" needs at least one: the first is the one the rule has')
+    elif not document["taste"]:
+        problems.append('a proposal without a "rule" needs something in "taste"')
+    for position, scope in enumerate(document["scopes"]):
+        problems += [f'"scopes"[{position}]: {problem}' for problem in scope_problems(scope)]
+    for position, acts in enumerate(document["acts"]):
+        problems += [f'"acts"[{position}]: {problem}' for problem in acts_problems(acts)]
+    problems += _once(document["scopes"], "scopes")
+    problems += _once(document["acts"], "acts")
+    problems += _evidence_problems(document["evidence"])
+    for position, line in enumerate(document["contradicts"]):
+        problems += [f'"contradicts"[{position}]: field "{name}" must be a text with something in it' for name in ("rule", "text") if not _has_text(line.get(name))]
+    names: "dict[str, int]" = {}
+    for position, entry in enumerate(document["taste"]):
+        where = f'"taste"[{position}]'
+        if not _has_text(entry.get("id")):
+            problems.append(f'{where}: field "id" must be a text with something in it')
+        else:
+            names[entry["id"]] = names.get(entry["id"], 0) + 1
+        if not is_project_path(entry.get("file")):
+            problems.append(f'{where}: field "file" must be a path inside the project, found {_show(entry.get("file"))}')
+        if not _has_text(entry.get("field")):
+            problems.append(f'{where}: field "field" must be a text with something in it')
+        if not isinstance(entry.get("before"), str):
+            problems.append(f'{where}: field "before" must be a text, found {_show(entry.get("before"))}')
+        if not _has_text(entry.get("after")):
+            problems.append(f'{where}: field "after" must be a text with something in it')
+    problems += [f'field "taste": the id {_show(name)} is used twice' for name, number in names.items() if number > 1]
+    if document["state"] == "answered" and "answer" not in document:
+        problems.append('field "answer" is missing: an answered proposal says what was decided')
+    return "; ".join(problems) or None
+
+
 KINDS: dict[str, Kind] = {
     kind.name: kind
     for kind in (
@@ -488,8 +659,10 @@ KINDS: dict[str, Kind] = {
                 "pages": "object",
                 "thumbnails": "boolean",
                 "rounds_without_approval": "integer",
+                "rule_after": "integer",
                 "hook": "string",
             },
+            check=_config_problem,
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
         Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array"}, object_lists=("projects",)),
@@ -558,9 +731,31 @@ KINDS: dict[str, Kind] = {
             "votes",
             1,
             required={"round": "string", "kind": "string", "items": "array"},
-            optional={"family": "string", "note": "string", "sent": "timestamp", "hypotheses": "array"},
+            optional={"family": "string", "note": "string", "sent": "timestamp", "hypotheses": "array", "sorted": "object"},
             choices={"kind": ROUND_KINDS},
             object_lists=("items", "hypotheses"),
+            check=votes_problem,
+        ),
+        # keepcool/proposals/<rule id>.json in the project: what is offered to a person for a rule (and for the taste of a
+        # style or recipe), with the evidence, and later what the person decided. A proposal of taste alone is "t-001", ...
+        Kind(
+            "proposal",
+            1,
+            required={
+                "id": "string",
+                "guess": "string",
+                "state": "string",
+                "created": "timestamp",
+                "scopes": "array",
+                "acts": "array",
+                "evidence": "array",
+                "contradicts": "array",
+                "taste": "array",
+            },
+            optional={"rule": "string", "pending": "object", "answer": "object", "answered": "timestamp"},
+            choices={"state": PROPOSAL_STATES},
+            object_lists=("scopes", "acts", "evidence", "contradicts", "taste"),
+            check=proposal_problem,
         ),
         # keepcool/registry.json in the project: the approved images, where they come from, where they ended up.
         Kind("registry", 1, required={"approved": "array"}, object_lists=("approved",), check=registry_problem),

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from keepcool import checks, formats, review, rounds, rules, votes
+from keepcool import checks, formats, pages, review, rounds, rules, votes
 from keepcool.review import ReviewError
 
 from .pictures_for_tests import BLUE, GREEN, RED, png
@@ -193,7 +193,7 @@ class Opening(Case):
 
     def test_a_round_without_a_page_yet_is_refused(self) -> None:
         folder = rounds.create(self.project, kind="explore", source={"folder": "art"}, family="more")
-        with self.assertRaisesRegex(rounds.RoundError, "no page yet"):
+        with mock.patch.object(pages, "KINDS", ("choose",)), self.assertRaisesRegex(rounds.RoundError, "no page yet"):
             review.open_page(self.project, rounds.read(folder)["round"], title="t", home=self.home)
 
     def test_a_server_that_ends_at_once_is_told_with_what_it_wrote(self) -> None:

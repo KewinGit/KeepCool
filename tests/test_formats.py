@@ -26,6 +26,7 @@ SAMPLES = {
         "pages": {"language": "en"},
         "thumbnails": True,
         "rounds_without_approval": 3,
+        "rule_after": 3,
         "hook": "carry-to-game",
     },
     "machine": {
@@ -111,7 +112,17 @@ SAMPLES = {
         "note": "",
         "sent": "2026-01-31T09:30:00Z",
         "items": [{"id": "red-potion-1", "choice": "reject", "reasons": ["style"], "note": "too dark"}],
-        "hypotheses": [{"text": "outline too thick", "confirmed": False}],
+        "hypotheses": [
+            {"defect": "thick outline", "text": "outline too thick", "items": ["red-potion-1"], "confirmed": False, "at": "2026-01-31T10:00:00Z", "by": "claude"}
+        ],
+        "sorted": {
+            "verdict": ["The set is too dark."],
+            "reasons": [{"items": ["red-potion-1"], "text": "The outline is heavy."}],
+            "rules": [{"text": "Always a thin outline.", "defect": "thick outline", "proposed": "r-001"}],
+            "taste": ["Prefers flat colours."],
+            "other": ["Asks for a second round."],
+            "page": ["The enlarged view is cut off."],
+        },
     },
     "registry": {
         "approved": [
@@ -166,6 +177,21 @@ SAMPLES = {
         "page": "p-20260101-120000-abc123",
         "sent": "2026-01-31T09:30:00Z",
         "answers": {"red-potion-1": "reject"},
+    },
+    "proposal": {
+        "id": "r-001",
+        "rule": "r-001",
+        "guess": "The outline is thick in all three.",
+        "state": "waiting",
+        "created": "2026-01-31T10:00:00Z",
+        "scopes": [{"level": "family", "name": "potions"}, {"level": "style", "name": "icons-16"}],
+        "acts": [{"as": "prompt", "prompt": "thin outline"}, {"as": "guidance"}],
+        "evidence": [{"round": "potions-02", "item": "red-potion-1"}],
+        "contradicts": [{"rule": "r-002", "text": "It asks for a heavy outline."}],
+        "taste": [{"id": "k1", "file": "keepcool/styles/icons-16.json", "field": "look.outline", "before": "bold", "after": "thin"}],
+        "pending": {"rule": {"decision": "none"}},
+        "answer": {"rule": {"decision": "none"}, "problems": []},
+        "answered": "2026-01-31T11:00:00Z",
     },
     "sources": {
         "items": [
@@ -847,6 +873,138 @@ class OlderVersions(Case):
     def test_what_an_upgrade_produces_is_checked_like_any_file(self) -> None:
         self.put({"format": "keepcool/notes", "version": 2, "notes": "first"})
         self.refused(self.kind(upgrades={2: lambda d: d}), '"notes"', "an array")
+
+
+class VotesKind(Case):
+    def refuses_with(self, changes: dict, *words: str) -> None:
+        self.put(self.stored("votes", **changes))
+        self.refused("votes", *words)
+
+    def test_the_sample_with_hypotheses_and_sorting_is_read_back(self) -> None:
+        formats.write(self.path, "votes", SAMPLES["votes"])
+        read = formats.read(self.path, "votes")
+        self.assertEqual((read["hypotheses"], read["sorted"]), (SAMPLES["votes"]["hypotheses"], SAMPLES["votes"]["sorted"]))
+
+    def test_an_old_hypothesis_with_only_its_text_is_still_read(self) -> None:
+        self.put(self.stored("votes", hypotheses=[{"text": "outline too thick", "confirmed": False}]))
+        self.assertEqual(formats.read(self.path, "votes")["hypotheses"][0]["text"], "outline too thick")
+
+    def test_a_hypothesis_that_is_not_written_as_it_should_is_refused(self) -> None:
+        good = SAMPLES["votes"]["hypotheses"][0]
+        for change, words in (
+            ({"text": 3}, '"text"'),
+            ({"text": " "}, '"text"'),
+            ({"text": "x" * 2001}, '"text"'),
+            ({"confirmed": "no"}, '"confirmed"'),
+            ({"defect": " "}, '"defect"'),
+            ({"defect": 3}, '"defect"'),
+            ({"items": "red-potion-1"}, '"items"'),
+            ({"items": [3]}, '"items"'),
+            ({"items": ["a", "a"]}, "twice"),
+            ({"at": "yesterday"}, '"at"'),
+            ({"by": "nobody"}, '"by"'),
+        ):
+            with self.subTest(change=list(change)):
+                self.refuses_with({"hypotheses": [{**good, **change}]}, '"hypotheses"[0]', words)
+        for name in ("text", "confirmed"):
+            with self.subTest(missing=name):
+                self.refuses_with({"hypotheses": [{key: value for key, value in good.items() if key != name}]}, '"hypotheses"[0]', f'"{name}"')
+
+    def test_the_sorting_has_only_its_six_parts_each_made_of_texts(self) -> None:
+        good = SAMPLES["votes"]["sorted"]
+        for change, *words in (
+            ({"mood": ["x"]}, '"mood"'),
+            ({"verdict": "dark"}, '"verdict"'),
+            ({"verdict": [3]}, '"verdict"'),
+            ({"verdict": [""]}, '"verdict"'),
+            ({"page": ["x" * 2001]}, '"page"'),
+            ({"taste": [None]}, '"taste"'),
+            ({"reasons": [{"items": ["a"]}]}, '"reasons"[0]', '"text"'),
+            ({"reasons": [{"text": "x", "items": "a"}]}, '"items"'),
+            ({"reasons": [{"text": "x", "items": [1]}]}, '"items"'),
+            ({"reasons": ["x"]}, '"reasons"[0]'),
+            ({"rules": [{"defect": "d"}]}, '"rules"[0]', '"text"'),
+            ({"rules": [{"text": "x", "defect": ""}]}, '"defect"'),
+            ({"rules": [{"text": "x", "proposed": 3}]}, '"proposed"'),
+        ):
+            with self.subTest(change=list(change)):
+                self.refuses_with({"sorted": {**good, **change}}, '"sorted"', *words)
+        self.refuses_with({"sorted": ["x"]}, '"sorted"', "an array")
+
+    def test_an_item_must_have_an_id_and_say_a_real_choice(self) -> None:
+        for items, *words in (
+            ([{"choice": "like"}], '"items"[0]', '"id"'),
+            ([{"id": "a", "choice": "love"}], '"choice"'),
+            ([{"id": "a", "reasons": "style"}], '"reasons"'),
+            ([{"id": "a", "reasons": [3]}], '"reasons"'),
+            ([{"id": "a", "origin": "here"}], '"origin"'),
+            ([{"id": "a"}, {"id": "a"}], "twice"),
+        ):
+            with self.subTest(items=items):
+                self.refuses_with({"items": items}, *words)
+
+    def test_an_item_with_no_choice_is_fine(self) -> None:
+        self.put(self.stored("votes", items=[{"id": "a"}, {"id": "b", "choice": "almost", "reasons": []}]))
+        self.assertEqual(len(formats.read(self.path, "votes")["items"]), 2)
+
+
+class ProposalKind(Case):
+    def refuses_with(self, changes: dict, *words: str) -> None:
+        self.put(self.stored("proposal", **changes))
+        self.refused("proposal", *words)
+
+    def test_the_sample_is_read_back_as_it_was_written(self) -> None:
+        formats.write(self.path, "proposal", SAMPLES["proposal"])
+        self.assertEqual(formats.read(self.path, "proposal"), self.stored("proposal"))
+
+    def test_a_proposal_of_taste_alone_has_no_rule(self) -> None:
+        taste = SAMPLES["proposal"]["taste"]
+        formats.write(self.path, "proposal", {"id": "t-001", "guess": "g", "state": "waiting", "created": "2026-01-31T10:00:00Z", "scopes": [], "acts": [], "evidence": [], "contradicts": [], "taste": taste})
+        self.assertEqual(formats.read(self.path, "proposal")["id"], "t-001")
+
+    def test_what_is_not_written_as_it_should_is_refused(self) -> None:
+        sample = SAMPLES["proposal"]
+        for changes, *words in (
+            ({"id": "x-1"}, '"id"'),
+            ({"id": "t-001"}, '"rule"', "taste"),
+            ({"rule": "r-002"}, '"rule"', "r-001"),
+            ({"guess": " "}, '"guess"'),
+            ({"state": "done"}, '"state"'),
+            ({"scopes": []}, '"scopes"'),
+            ({"scopes": [{"level": "world"}]}, '"scopes"[0]'),
+            ({"scopes": [{"level": "project"}, {"level": "project"}]}, '"scopes"', "twice"),
+            ({"acts": []}, '"acts"'),
+            ({"acts": [{"as": "magic"}]}, '"acts"[0]'),
+            ({"evidence": [{"round": "a"}]}, '"evidence"'),
+            ({"contradicts": [{"rule": "r-002"}]}, '"contradicts"[0]', '"text"'),
+            ({"contradicts": [{"rule": "", "text": "x"}]}, '"contradicts"[0]', '"rule"'),
+            ({"taste": [{**sample["taste"][0], "file": "../x.json"}]}, '"taste"[0]', '"file"'),
+            ({"taste": [{**sample["taste"][0], "field": ""}]}, '"field"'),
+            ({"taste": [{**sample["taste"][0], "before": 3}]}, '"before"'),
+            ({"taste": [{**sample["taste"][0], "after": " "}]}, '"after"'),
+            ({"taste": [sample["taste"][0], sample["taste"][0]]}, '"taste"', "twice"),
+            ({"state": "answered", "answer": None}, '"answer"'),
+        ):
+            with self.subTest(changes=list(changes)):
+                if changes.get("answer", 1) is None:
+                    self.put({k: v for k, v in self.stored("proposal", **changes).items() if k != "answer"})
+                    self.refused("proposal", *words)
+                else:
+                    self.refuses_with(changes, *words)
+
+
+class ConfigRuleAfter(Case):
+    def test_it_is_a_whole_number_of_at_least_one(self) -> None:
+        for value in (0, -2):
+            with self.subTest(value=value):
+                self.put(self.stored("config", rule_after=value))
+                self.refused("config", '"rule_after"', "at least 1")
+        self.put(self.stored("config", rule_after=1))
+        self.assertEqual(formats.read(self.path, "config")["rule_after"], 1)
+
+    def test_the_count_of_rounds_without_approval_is_held_to_the_same(self) -> None:
+        self.put(self.stored("config", rounds_without_approval=0))
+        self.refused("config", '"rounds_without_approval"', "at least 1")
 
 
 if __name__ == "__main__":
