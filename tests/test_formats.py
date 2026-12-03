@@ -20,8 +20,10 @@ SAMPLES = {
         "parts": {"generation": False, "pixel_art": False},
         "folders": {"rounds": "keepcool/rounds"},
         "models": [],
-        "commands": {},
+        "commands": {"draw": {"run": ["python", "tools/draw.py", "{out}"]}},
+        "sources": {"potions": {"folder": "art/potions", "family": "potions"}},
         "pages": {"language": "en"},
+        "thumbnails": True,
         "rounds_without_approval": 3,
     },
     "machine": {
@@ -30,6 +32,17 @@ SAMPLES = {
         "projects": [{"path": "/work/game", "models": []}],
     },
     "rules": {"rules": [{"id": "r-001", "text": "One subject per image.", "state": "active"}]},
+    "round": {
+        "round": "potions-02",
+        "kind": "choose",
+        "family": "potions",
+        "number": 2,
+        "label": "after the new palette",
+        "created": "2026-01-31T09:00:00Z",
+        "source": {"from": "folder", "path": "art/potions"},
+        "uncommitted": [],
+        "items": [{"id": "red-potion-1", "type": "image", "subject": "red-potion", "file": "images/red-potion-1.png"}],
+    },
     "votes": {
         "round": "potions-02",
         "kind": "choose",
@@ -77,7 +90,7 @@ SAMPLES = {
 
 
 #: For each type a field may declare, a value that is not of that type.
-WRONG = {"string": 7, "integer": "7", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
+WRONG = {"string": 7, "integer": "7", "boolean": "yes", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
 
 
 class Case(unittest.TestCase):

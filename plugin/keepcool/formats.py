@@ -141,7 +141,9 @@ KINDS: dict[str, Kind] = {
                 "folders": "object",
                 "models": "array",
                 "commands": "object",
+                "sources": "object",
                 "pages": "object",
+                "thumbnails": "boolean",
                 "rounds_without_approval": "integer",
             },
         ),
@@ -149,6 +151,15 @@ KINDS: dict[str, Kind] = {
         Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array"}, object_lists=("projects",)),
         # keepcool/rules.json in the project: the only source of the rules.
         Kind("rules", 1, required={"rules": "array"}, object_lists=("rules",)),
+        # keepcool/rounds/<round>/round.json in the project, outside git: what is shown and where each item comes from.
+        Kind(
+            "round",
+            1,
+            required={"round": "string", "kind": "string", "family": "string", "number": "integer", "created": "timestamp", "items": "array"},
+            optional={"label": "string", "source": "object", "uncommitted": "array"},
+            choices={"kind": ROUND_KINDS},
+            object_lists=("items",),
+        ),
         # keepcool/votes/<round>.json in the project: what the person chose, and the unconfirmed hypotheses on the rejects.
         Kind(
             "votes",
