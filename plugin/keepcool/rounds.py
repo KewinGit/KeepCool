@@ -18,7 +18,10 @@ field of the project's own, which is kept. Without sources.json the names speak:
 
 - "red-potion-2.png" is another try at the subject "red-potion";
 - a file in a subfolder belongs to the subject named like the subfolder;
-- a subfolder whose pictures are named with a number only, or "frame" and a number, is an animation.
+- a subfolder whose pictures are named with a number only, or "frame" and a number, is an animation,
+  and the sounds or other files next to them are items of that subject;
+- the subject of a file in nested subfolders is the path of its folder, with spaces: "knight walk" for
+  knight/walk.
 
 An animation ends up as separate frames with their milliseconds, wherever it comes from: a list of
 files, a sheet cut into pieces, or a GIF taken apart.
@@ -26,7 +29,14 @@ files, a sheet cut into pieces, or a GIF taken apart.
 A round is a folder, keepcool/rounds/<family>-<number>, with round.json and copies of the files, so
 that it stays the same when the project moves on. Every item carries its origin: the command or the
 folder, and the commit of the project. For what a command draws, the round also lists the changes not
-committed yet. Git is only read.
+committed yet, as git saw them before the command ran; if git cannot say, the round says that it
+cannot ("uncommitted_unknown") instead of listing nothing. Git is only read.
+
+Only files that really are in the source folder are taken: a link, or a Windows junction, that leads
+out of it or back up to a folder above is not followed, and neither are hidden folders, node_modules
+and the keepcool folder of the project. A command runs without a shell (a Windows script that needs one is given
+plain arguments only), and a program is looked for only in the folders of the PATH (see find_program()),
+never in the folder the command runs in.
 
 Standard library only.
 """
@@ -37,12 +47,17 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -65,6 +80,29 @@ DEFAULT_MS = 100
 LONGEST_MS = 60_000
 COMMAND_TIMEOUT_S = 900
 THUMBNAIL_SIDE = 256
+
+#: A folder left by an attempt that was never finished is cleared away when it is older than this.
+OLD_WORK_S = 24 * 3600
+
+#: How many bytes of a file are looked at to know what it is: enough for pictures.kind_of() to see into a drawing.
+_LOOK = 2100
+
+_ON_WINDOWS = os.name == "nt"
+
+#: What the Windows command shell reads as its own when it runs a .cmd or .bat file, whatever the program asks for.
+_SHELL_CHARACTERS = '%^&|<>!"\r\n'
+
+#: The variables with which git is told where a repository is. Passed on, they would make it ask about another one.
+_GIT_REPOSITORY_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
 
 _TRY = re.compile(r"(?:[-_ .](?:v|s|seed)?\d+|\(\d+\)|\d+)$", re.IGNORECASE)
 _RESERVED = re.compile(r"con|prn|aux|nul|(?:com|lpt)\d")  # Windows keeps these names for its devices
@@ -96,13 +134,23 @@ class Item:
 # Where a round comes from
 
 
-def read_folder(folder: "str | Path", family: "str | None" = None) -> "list[Item]":
-    """What a folder offers: the items of its sources.json or, without one, what the names say."""
-    folder = Path(folder).resolve()
+def read_folder(folder: "str | Path", family: "str | None" = None, skip: "str | Path | None" = None) -> "list[Item]":
+    """What a folder offers: the items of its sources.json or, without one, what the names say.
+
+    skip is a folder that is not walked into when there is no list, such as the keepcool folder of the project.
+    """
+    try:
+        folder = Path(folder).resolve()
+        skipped = Path(skip).resolve() if skip is not None else None
+    except (OSError, RuntimeError, ValueError):
+        raise RoundError(f"{folder}: there is no such folder.") from None
     if not folder.is_dir():
         raise RoundError(f"{folder}: there is no such folder.")
     listed = folder / "sources.json"
-    items = _listed(folder, formats.read(listed, "sources")["items"]) if listed.is_file() else _named(folder)
+    try:
+        items = _listed(folder, formats.read(listed, "sources")["items"]) if listed.is_file() else _named(folder, skipped)
+    except formats.FormatError as error:
+        raise RoundError(str(error)) from None
     if not items:
         raise RoundError(f"{folder}: nothing to show. The files taken are: {', '.join(sorted(FILES))}.")
     for item in items:
@@ -110,22 +158,52 @@ def read_folder(folder: "str | Path", family: "str | None" = None) -> "list[Item
     return items
 
 
-def _named(folder: Path) -> "list[Item]":
+def _named(folder: Path, skipped: "Path | None") -> "list[Item]":
     """The items of a folder without a list."""
     items: "list[Item]" = []
     for here, subfolders, names in os.walk(folder):
-        subfolders[:] = sorted(name for name in subfolders if not name.startswith("."))
         place = Path(here)
-        files = [place / name for name in sorted(names, key=_natural) if not name.startswith(".") and Path(name).suffix.lower() in FILES]
-        numbered = [_FRAME.match(path.stem) for path in files]
-        if place != folder and len(files) > 1 and all(numbered) and all(FILES[path.suffix.lower()][1] == "image" for path in files):
-            in_order = sorted(files, key=lambda path: int(_FRAME.match(path.stem).group(1)))  # type: ignore[union-attr]
-            items.append(Item(subject=place.name, family=None, type="animation", frames=[(_checked(path), DEFAULT_MS) for path in in_order]))
+        place_now = _resolved(place)
+        if place_now is None:
             continue
+        subfolders[:] = sorted(name for name in subfolders if _worth_walking(place / name, folder, place_now, skipped))
+        files = [place / name for name in sorted(names, key=_natural) if not name.startswith(".") and Path(name).suffix.lower() in FILES and _regular(place / name, folder)]
+        subject = " ".join(place.relative_to(folder).parts)
+        pictures_here = [path for path in files if FILES[path.suffix.lower()][1] == "image"]
+        if place != folder and len(pictures_here) > 1 and all(_FRAME.match(path.stem) for path in pictures_here):
+            in_order = sorted(pictures_here, key=lambda path: int(_FRAME.match(path.stem).group(1)))  # type: ignore[union-attr]
+            items.append(Item(subject=subject, family=None, type="animation", frames=[(_checked(path), DEFAULT_MS) for path in in_order]))
+            files = [path for path in files if path not in pictures_here]
         for path in files:
-            subject = place.name if place != folder else _TRY.sub("", path.stem) or path.stem
-            items.append(Item(subject=subject, family=None, type=FILES[path.suffix.lower()][1], file=_checked(path)))
+            items.append(Item(subject=subject if place != folder else _TRY.sub("", path.stem) or path.stem, family=None, type=FILES[path.suffix.lower()][1], file=_checked(path)))
     return items
+
+
+def _resolved(path: Path) -> "Path | None":
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):  # a link that leads round in circles
+        return None
+
+
+def _worth_walking(path: Path, root: Path, parent: Path, skipped: "Path | None") -> bool:
+    """Whether to go into a subfolder: not hidden, not node_modules, not the folder to skip, and really inside the root.
+
+    A link (or junction) that leads outside, or to the folder it is in or one above, is not followed:
+    that would show other people's files, or never end.
+    """
+    if path.name.startswith(".") or path.name.lower() == "node_modules":
+        return False
+    real = _resolved(path)
+    if real is None or not real.is_relative_to(root) or parent.is_relative_to(real):
+        return False
+    return skipped is None or real != skipped
+
+
+def _regular(path: Path, root: Path) -> bool:
+    """Whether a file found while walking is a regular file that really lies inside the root (not a link to elsewhere)."""
+    real = _resolved(path)
+    return real is not None and real.is_relative_to(root) and real.is_file()
 
 
 def _listed(folder: Path, entries: "list[dict]") -> "list[Item]":
@@ -136,6 +214,13 @@ def _listed(folder: Path, entries: "list[dict]") -> "list[Item]":
             items.append(_entry(folder, entry))
         except RoundError as error:
             problems.append(f"item {position}: {error}")
+    ids: "dict[str, int]" = {}
+    for position, item in enumerate(items):
+        if item.id is not None:
+            name = slug(item.id) or item.id  # two ids that end up as the same name are the same id
+            if name in ids:
+                problems.append(f'item {position}: the id "{item.id}" is already the id of item {ids[name]}, and an id is for one item only')
+            ids.setdefault(name, position)
     if problems:
         raise RoundError(f"{folder / 'sources.json'}: " + "; ".join(problems))
     return items
@@ -147,8 +232,8 @@ _KNOWN = ("id", "subject", "family", "file", "frames", "sheet", "ms", "type")
 def _entry(folder: Path, entry: dict) -> Item:
     """One item of a sources.json."""
     for name in ("id", "subject", "family", "title", "scene"):
-        if name in entry and (not isinstance(entry[name], str) or not entry[name].strip()):
-            raise RoundError(f'"{name}" must be a text that is not empty')
+        if name in entry and (not isinstance(entry[name], str) or not entry[name].strip() or "\0" in entry[name]):
+            raise RoundError(f'"{name}" must be a text that is not empty and has no NUL character in it')
     given = [name for name in ("file", "frames", "sheet") if name in entry]
     if len(given) != 1:
         raise RoundError('one of "file", "frames" and "sheet" is needed, and only one')
@@ -182,6 +267,8 @@ def _sheet(folder: Path, sheet: Any, ms: Any) -> dict:
     count = sheet.get("frames", columns * rows)
     if type(count) is not int or not 1 <= count <= columns * rows:
         raise RoundError(f'"frames" of the sheet must be a whole number from 1 to {columns * rows}')
+    if count > pictures.MAX_PIECES:
+        raise RoundError(f"a sheet is cut into {pictures.MAX_PIECES} pieces at most, and this one into {count}")
     if isinstance(ms, list):
         if len(ms) != count:
             raise RoundError(f'"ms" has {len(ms)} values for {count} frames')
@@ -200,12 +287,22 @@ def _ms(value: Any) -> int:
     return round(value)
 
 
+def _relative(name: str) -> None:
+    """Refuses a name that is not a relative path: a drive letter, a ':' anywhere, a leading slash or backslash, a NUL.
+
+    It looks at the text only, so that nothing is asked of the file system before the name is known to be fit.
+    """
+    if "\0" in name or ":" in name or name.startswith(("/", "\\")):
+        raise RoundError(f"{name!r}: a file is named by a relative path inside the folder of the list: no drive, no ':', no slash or backslash at the start")
+
+
 def _inside(folder: Path, name: Any, image: bool = False) -> Path:
     """A file named in a list: it must be there, and stay inside the folder of the list."""
     if not isinstance(name, str) or not name.strip():
         raise RoundError('"file" must be the name of a file')
-    path = (folder / name.replace("\\", "/")).resolve()
-    if not path.is_relative_to(folder):
+    _relative(name)
+    path = _resolved(folder / name.replace("\\", "/"))
+    if path is None or not path.is_relative_to(folder):
         raise RoundError(f"{name}: outside the folder of the list")
     if not path.is_file():
         raise RoundError(f"{name}: there is no such file")
@@ -219,14 +316,49 @@ def _inside(folder: Path, name: Any, image: bool = False) -> Path:
 def _checked(path: Path) -> Path:
     """The same path, if the file inside is what its name says."""
     with open(path, "rb") as opened:
-        found = pictures.kind_of(opened.read(64))
+        found = pictures.kind_of(opened.read(_LOOK))
     expected = FILES[path.suffix.lower()][0]
     if found != expected:
         raise RoundError(f"{path.name}: the name says {expected}, the content does not")
     return path
 
 
-# Commands of the project
+# Programs and commands of the project
+
+
+def find_program(name: str, where: "str | Path") -> "str | None":
+    """The program a command names, as a full path, or None if there is none.
+
+    A name with a separator ("tools/draw") is relative to where, the folder the command runs in, and must
+    exist there. A bare name ("python", "git") is looked for only in the absolute folders of the PATH, with
+    the extensions of PATHEXT on Windows: never in the current folder, nor in where, which Windows would
+    otherwise search first, so that a file dropped into a project cannot take the place of a tool.
+    """
+    if not isinstance(name, str) or not name or "\0" in name:
+        return None
+    extensions = [extension.lower() for extension in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if extension] if _ON_WINDOWS else []
+    if any(separator and separator in name for separator in (os.sep, os.altsep)):
+        return _program_at(Path(where) / name, extensions, needs_to_run=False)
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if folder and Path(folder).is_absolute():
+            found = _program_at(Path(folder) / name, extensions, needs_to_run=True)
+            if found:
+                return found
+    return None
+
+
+def _program_at(path: Path, extensions: "list[str]", needs_to_run: bool) -> "str | None":
+    """path as a program: itself or, on Windows, with an extension of PATHEXT; it must be a file, and on a system with permissions, one that can be run."""
+    candidates = [path] if not extensions or path.suffix.lower() in extensions else []
+    candidates += [path.with_name(path.name + extension) for extension in extensions]
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and (not needs_to_run or _ON_WINDOWS or os.access(candidate, os.X_OK)):
+                return os.path.normpath(os.path.abspath(candidate))
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def run_command(command: dict, project: "str | Path", out: Path, allowed: "Callable[[dict], bool]") -> None:
@@ -234,35 +366,79 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
 
     A command is {"run": ["python", "tools/draw.py", "{out}"], "cwd": "tools"}: the program and its
     arguments one by one, with no shell in between, and the folder to run in if it is not the root of
-    the project. "{out}" becomes the folder to write into, which is also in KEEPCOOL_OUT.
+    the project. "{out}" becomes the folder to write into, which is also in KEEPCOOL_OUT. The program is
+    found by find_program(). On Windows a .cmd or .bat file is run by the command shell whatever is
+    done, so it is given no argument that the shell would read as something of its own.
+
+    The command has no input, and it is stopped, with everything it started, if it is still running after
+    COMMAND_TIMEOUT_S seconds. What it leaves running after it has ended is not chased: it is the
+    command's own business.
     """
     check_command(command)
     project = Path(project).resolve()
     if not allowed(command):
         raise NotAllowed(f"this command has not been approved on this machine: {json.dumps(command['run'])}")
-    where = (project / command.get("cwd", ".")).resolve()
-    if not where.is_relative_to(project) or not where.is_dir():
+    where = _resolved(project / command.get("cwd", "."))
+    if where is None or not where.is_relative_to(project) or not where.is_dir():
         raise RoundError(f'"cwd" must be a folder of the project, found {json.dumps(command.get("cwd"))}')
     arguments = [part.replace("{out}", str(out)) for part in command["run"]]
-    program = shutil.which(arguments[0], path=None) or arguments[0]  # on Windows, finds also what ends in .cmd
+    program = find_program(arguments[0], where)
+    if program is None:
+        raise RoundError(f"the command could not start: there is no program {json.dumps(arguments[0])} (a name without a folder is looked for in the PATH only)")
+    if _ON_WINDOWS and program.lower().endswith((".cmd", ".bat")):
+        for argument in arguments[1:]:
+            if any(character in argument for character in _SHELL_CHARACTERS):
+                raise RoundError(
+                    f"{Path(program).name} is a script that Windows runs through its command shell, which would read part of the argument {json.dumps(argument)} "
+                    f"as its own commands (the characters % ^ & | < > ! \" and line breaks are such). Run a program instead, or leave these characters out."
+                )
+    group: "dict[str, Any]" = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if _ON_WINDOWS else {"start_new_session": True}
+    with tempfile.TemporaryFile() as said:  # a file and not a pipe: a child that outlives the command would hold a pipe open
+        try:
+            process = subprocess.Popen(
+                [program, *arguments[1:]],
+                cwd=where,
+                env={**os.environ, "KEEPCOOL_OUT": str(out)},
+                stdin=subprocess.DEVNULL,
+                stdout=said,
+                stderr=subprocess.STDOUT,
+                **group,
+            )
+        except (OSError, ValueError) as error:
+            raise RoundError(f"the command could not start: {error}") from None
+        try:
+            code = process.wait(timeout=COMMAND_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            _stop(process)
+            raise RoundError(f"the command was still running after {COMMAND_TIMEOUT_S} seconds and was stopped") from None
+        except BaseException:
+            _stop(process)
+            raise
+        if code:
+            said.seek(0, os.SEEK_END)
+            said.seek(max(0, said.tell() - 8000))
+            told = said.read().decode("utf-8", "replace").strip()[-2000:]
+            raise RoundError(f"the command ended with {code}." + (f" It said:\n{told}" if told else " It said nothing."))
+
+
+def _stop(process: "subprocess.Popen[bytes]") -> None:
+    """Stops a command and everything it started: the whole tree on Windows, the whole process group elsewhere."""
+    if _ON_WINDOWS:
+        taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
+        try:
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)  # it leads a session of its own (see run_command)
+        except OSError:
+            pass
     try:
-        done = subprocess.run(
-            [program, *arguments[1:]],
-            cwd=where,
-            env={**os.environ, "KEEPCOOL_OUT": str(out)},
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=COMMAND_TIMEOUT_S,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except OSError as error:
-        raise RoundError(f"the command could not start: {error}") from None
-    except subprocess.TimeoutExpired:
-        raise RoundError(f"the command was still running after {COMMAND_TIMEOUT_S} seconds and was stopped") from None
-    if done.returncode:
-        said = done.stdout.decode("utf-8", "replace").strip()[-2000:]
-        raise RoundError(f"the command ended with {done.returncode}." + (f" It said:\n{said}" if said else " It said nothing."))
+        process.kill()
+    except OSError:
+        pass
+    process.wait()
 
 
 def check_command(command: Any) -> None:
@@ -272,8 +448,9 @@ def check_command(command: Any) -> None:
     run = command.get("run")
     if not isinstance(run, list) or not run or not all(isinstance(part, str) and "\0" not in part for part in run) or not run[0].strip():
         raise RoundError('"run" must be a list of texts: the program, then its arguments one by one')
-    if not isinstance(command.get("cwd", ""), str):
-        raise RoundError('"cwd" must be a folder of the project')
+    cwd = command.get("cwd", "")
+    if not isinstance(cwd, str) or "\0" in cwd or ":" in cwd or cwd.startswith(("/", "\\")):
+        raise RoundError('"cwd" must be a folder of the project, written as a relative path')
 
 
 # Making a round
@@ -293,27 +470,42 @@ def create(
     source is {"folder": path, "family": ...} or {"command": {...}, "name": ..., "family": ...}. If
     the items are of several families, family says which one the round is about.
     """
-    project = Path(project).resolve()
     if kind not in formats.ROUND_KINDS:
         raise RoundError(f'"{kind}" is not a kind of round. The kinds are: {", ".join(formats.ROUND_KINDS)}.')
+    if not isinstance(source, dict) or not (isinstance(source.get("folder"), str) or isinstance(source.get("command"), dict)):
+        raise RoundError('a source is an object with a "folder" or a "command", written as text and as an object')
+    for name, value in (("family", family), ("label", label), ("family of the source", source.get("family"))):
+        if value is not None and not isinstance(value, str):
+            raise RoundError(f"the {name} must be a text")
+    try:
+        project = Path(project).resolve()
+        is_folder = project.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        is_folder = False
+    if not is_folder:
+        raise RoundError(f"{project}: there is no such folder.")
     rounds = project / "keepcool" / "rounds"
     rounds.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=".making-", dir=rounds))
+    _clear_old(rounds)
+    work = _make_work(rounds)
     try:
-        if "command" in source:
+        by_command = "command" in source
+        commit, changed, unknown = _git(project, by_command)  # before the command: what it ran against, not what it made
+        if by_command:
             made = work / "made"
             made.mkdir()
             run_command(source["command"], project, made, allowed)
-            items, root = read_folder(made, source.get("family")), made
+            items, root = read_folder(made, source.get("family"), skip=project / "keepcool"), made
             told: dict = {"from": "command", "run": source["command"]["run"]}
             if source.get("name"):
                 told["name"] = source["name"]
         else:
-            root = (project / source["folder"]).resolve()
-            items = read_folder(root, source.get("family"))
+            if "\0" in source["folder"]:
+                raise RoundError("the folder of the source has a NUL character in it")
+            root = _resolved(project / source["folder"]) or project
+            items = read_folder(root, source.get("family"), skip=project / "keepcool")
             told = {"from": "folder", "path": _shown(root, project)}
         items, family = _of_one_family(items, family)
-        commit, changed = _git(project)
         if commit:
             told["commit"] = commit
         ready = work / "ready"
@@ -322,12 +514,62 @@ def create(
         if label:
             document["label"] = label
         document["source"] = told
-        if told["from"] == "command":
+        origin = dict(told)
+        if by_command:
             document["uncommitted"] = changed
-        document["items"] = _copy(items, root, ready, {**told, **({"uncommitted": True} if changed and told["from"] == "command" else {})})
+            if unknown:
+                document["uncommitted_unknown"] = True
+                origin["uncommitted_unknown"] = True
+            if changed:
+                origin["uncommitted"] = True
+        document["items"] = _copy(items, root, ready, origin)
         return _place(project, ready, document)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        _remove_tree(work)
+
+
+def _make_work(rounds: Path) -> Path:
+    """A new folder with a random name for the round while it is made: a plain mkdir, so that it has the permissions any folder of the project has."""
+    for _ in range(10):
+        work = rounds / f".making-{secrets.token_hex(8)}"
+        try:
+            work.mkdir()
+        except FileExistsError:
+            continue
+        return work.resolve()
+    raise RoundError(f"{rounds}: no name was free for a work folder")
+
+
+def _clear_old(rounds: Path) -> None:
+    """Removes the work folders that an attempt that was stopped left behind more than a day ago."""
+    limit = time.time() - OLD_WORK_S
+    for old in rounds.glob(".making-*"):
+        try:
+            if old.is_dir() and not old.is_symlink() and old.stat().st_mtime < limit:
+                _remove_tree(old)
+        except OSError:
+            pass
+
+
+def _remove_tree(folder: Path) -> None:
+    """Removes a folder and what is in it, also what has been made read-only. What cannot be removed stays."""
+
+    def unlock(function: Callable[[str], Any], location: str, *_: Any) -> None:
+        for target in (location, os.path.dirname(location)):
+            if Path(target).is_relative_to(folder):
+                try:
+                    os.chmod(target, stat.S_IRWXU)
+                except OSError:
+                    pass
+        try:
+            function(location)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(folder, onexc=unlock)
+    else:
+        shutil.rmtree(folder, onerror=unlock)
 
 
 def _of_one_family(items: "list[Item]", family: "str | None") -> "tuple[list[Item], str]":
@@ -414,7 +656,7 @@ def _place(project: Path, ready: Path, document: dict) -> Path:
         if not target.exists():
             formats.write(ready / "round.json", "round", {"round": name, "number": number, **document})
             try:
-                os.rename(ready, target)
+                formats._patiently(partial(os.rename, ready, target))  # another program (a virus scanner, an indexer) may hold the folder for a moment
                 return target
             except OSError:
                 if not target.exists():
@@ -450,7 +692,7 @@ def _free(name: str, taken: "set[str]") -> str:
 
 def _natural(name: str) -> "list[Any]":
     """Sorts "try-10" after "try-2"."""
-    return [(1, int(part), "") if part.isdigit() else (0, 0, part.lower()) for part in re.split(r"(\d+)", name) if part]
+    return [(1, int(part), "") if part.isdecimal() else (0, 0, part.lower()) for part in re.split(r"(\d+)", name) if part]
 
 
 def _shown(path: Path, project: Path) -> str:
@@ -458,17 +700,29 @@ def _shown(path: Path, project: Path) -> str:
     return path.relative_to(project).as_posix() if path.is_relative_to(project) else path.name
 
 
-def _git(project: Path) -> "tuple[str | None, list[str]]":
-    """The commit of the project and what is not committed, outside the keepcool folder. Nothing, without git."""
+def _git(project: Path, with_changes: bool) -> "tuple[str | None, list[str], bool]":
+    """The commit of the project and, if asked, what is not committed outside its keepcool folder, and whether that is not known.
+
+    The changes are told as paths from the project, also when the project is a folder of a bigger
+    repository. They are not known when git cannot say, or when there is a repository with no commit yet:
+    then the list is empty and the third value is True. Without git, or outside a repository, there is
+    nothing to tell: (None, [], False).
+    """
+    program = find_program("git", project)
+    if program is None or program.lower().endswith((".cmd", ".bat")):
+        return None, [], False
+    environment = {name: value for name, value in os.environ.items() if name not in _GIT_REPOSITORY_VARIABLES}
+    environment["GIT_OPTIONAL_LOCKS"] = "0"  # asking must not touch the index
 
     def ask(*arguments: str) -> "str | None":
         try:
             done = subprocess.run(
-                ["git", "-C", str(project), "-c", "core.quotepath=off", *arguments],
-                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},  # asking must not touch the index
+                [program, "-C", str(project), "-c", "core.quotepath=off", "-c", "core.fsmonitor=false", *arguments],
+                env=environment,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=60,
+                check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -477,9 +731,16 @@ def _git(project: Path) -> "tuple[str | None, list[str]]":
 
     commit = ask("rev-parse", "HEAD")
     if not commit:
-        return None, []
-    status = ask("status", "--porcelain", "-z", "--no-renames", "--", ".", ":(exclude,top)keepcool", ":(exclude)keepcool") or ""
-    return commit.strip(), sorted(line[3:] for line in status.split("\0") if len(line) > 3)
+        inside = ask("rev-parse", "--is-inside-work-tree")
+        return None, [], bool(with_changes and inside and inside.strip() == "true")
+    if not with_changes:
+        return commit.strip(), [], False
+    prefix = ask("rev-parse", "--show-prefix")
+    status = ask("status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal", "--", ".", ":(exclude)keepcool")
+    if prefix is None or status is None:
+        return commit.strip(), [], True
+    prefix = prefix.rstrip("\r\n")
+    return commit.strip(), sorted(line[3:].removeprefix(prefix) for line in status.split("\0") if len(line) > 3), False
 
 
 # Afterwards
@@ -491,36 +752,67 @@ def read(folder: "str | Path") -> dict:
 
 
 def thumbnail(folder: "str | Path", item: dict, frame: int = 0) -> "bytes | None":
-    """A small PNG of an item, for the votes: of one frame, if it moves. None for what cannot be drawn here."""
-    names = [entry["file"] for entry in item.get("frames", [])] or ([item["file"]] if item.get("file") else [])
-    if not names:
+    """A small PNG of an item, for the votes: of one frame, if it moves. None for what cannot be drawn here.
+
+    The picture is always written again, also when it is small already, so that nothing else the file
+    carried (a note, a thumbnail of its own) goes into the votes. Anything not written as a round writes
+    its items gives None.
+    """
+    if not isinstance(item, dict) or type(frame) is not int:
         return None
-    path = Path(folder) / names[frame if 0 <= frame < len(names) else 0]
+    frames = item.get("frames")
+    if isinstance(frames, list) and frames:
+        names = [entry.get("file") if isinstance(entry, dict) else None for entry in frames]
+    else:
+        names = [item.get("file")]
+    name = names[frame if 0 <= frame < len(names) else 0]
+    if not isinstance(name, str) or not name or "\0" in name:
+        return None
     try:
-        data = path.read_bytes()
-        picture = pictures.read(data)
-    except (OSError, pictures.PictureError):
+        root = Path(folder).resolve()
+        path = (root / name).resolve()
+        if not path.is_relative_to(root):
+            return None
+        picture = pictures.read(path.read_bytes())
+    except (OSError, RuntimeError, ValueError, pictures.PictureError):
         return None
-    if pictures.kind_of(data[:16]) == "png" and max(picture.width, picture.height) <= THUMBNAIL_SIDE:
-        return data
     return pictures.write_png(pictures.shrink(picture, THUMBNAIL_SIDE))
 
 
 def source_of(project: "str | Path", name: str) -> dict:
     """A source declared in keepcool.json, ready for create()."""
-    config = formats.read(Path(project) / "keepcool" / "keepcool.json", "config")
+    project = Path(project)
+    config = formats.read(project / "keepcool" / "keepcool.json", "config")
     sources = config.get("sources", {})
     declared = sources.get(name)
     if not isinstance(declared, dict):
         raise RoundError(f'no source named "{name}" in keepcool.json. There are: {", ".join(sorted(sources)) or "none"}.')
     if ("folder" in declared) == ("command" in declared):
         raise RoundError(f'the source "{name}" needs a "folder" or a "command", and only one.')
+    if declared.get("family") is not None and not isinstance(declared["family"], str):
+        raise RoundError(f'the "family" of the source "{name}" must be a text.')
     if "folder" in declared:
+        folder = declared["folder"]
+        if not isinstance(folder, str) or not _stays_in(project, folder):
+            raise RoundError(f'the "folder" of the source "{name}" must be a relative path to a folder inside the project, found {json.dumps(folder)}.')
         return dict(declared)
-    command = config.get("commands", {}).get(declared["command"])
+    commands = config.get("commands", {})
+    called = declared["command"]
+    if not isinstance(called, str):
+        raise RoundError(f'the source "{name}" must name its command as a text.')
+    command = commands.get(called)
     if command is None:
-        raise RoundError(f'the source "{name}" uses the command "{declared["command"]}", which keepcool.json does not declare.')
-    return {**declared, "command": command, "name": declared["command"]}
+        raise RoundError(f'the source "{name}" uses the command "{called}", which keepcool.json does not declare.')
+    check_command(command)
+    return {**declared, "command": command, "name": called}
+
+
+def _stays_in(project: Path, folder: str) -> bool:
+    """Whether a folder written in keepcool.json is a relative path that, links followed, stays in the project."""
+    if "\0" in folder or ":" in folder or folder.startswith(("/", "\\")):
+        return False
+    real, base = _resolved(project / folder.replace("\\", "/")), _resolved(project)
+    return real is not None and base is not None and real.is_relative_to(base)
 
 
 def main(arguments: "list[str] | None" = None) -> int:
@@ -530,7 +822,7 @@ def main(arguments: "list[str] | None" = None) -> int:
     parser.add_argument("--kind", required=True, choices=formats.ROUND_KINDS)
     origin = parser.add_mutually_exclusive_group(required=True)
     origin.add_argument("--source", help="a source declared in keepcool.json")
-    origin.add_argument("--folder", help="a folder of files")
+    origin.add_argument("--folder", help="a folder of files, which may be anywhere")
     parser.add_argument("--family", help="the family of the round")
     parser.add_argument("--label", help="a few words about this round")
     options = parser.parse_args(arguments)

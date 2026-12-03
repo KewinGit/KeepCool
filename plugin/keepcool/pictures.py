@@ -11,6 +11,8 @@ dozen pictures, after the person has already answered.
 
 from __future__ import annotations
 
+import codecs
+import re
 import struct
 import zlib
 from dataclasses import dataclass
@@ -18,7 +20,18 @@ from dataclasses import dataclass
 PNG = b"\x89PNG\r\n\x1a\n"
 
 #: A picture larger than this is refused instead of filling the memory.
-MAX_PIXELS = 64 * 1024 * 1024
+MAX_PIXELS = 16 * 1024 * 1024
+
+#: The most frames a GIF may have, and the most pixels all its frames may have together (each frame is kept whole).
+MAX_FRAMES = 1000
+MAX_GIF_PIXELS = 64 * 1024 * 1024
+
+#: The most pieces a sprite sheet may be cut into.
+MAX_PIECES = 1000
+
+#: How far into a drawing its svg element may start: the part of the file that is looked at.
+_SVG_LOOK = 2000
+_BEFORE_SVG = re.compile(rb"\s*(?:<\?.*?\?>|<!--.*?-->|<!DOCTYPE\b[^\[>]*(?:\[.*?\])?\s*>)", re.DOTALL | re.IGNORECASE)
 
 #: A GIF frame that asks for less than 20 ms is shown for 100 by every browser, and judged like that.
 _FASTEST_MS = 20
@@ -39,7 +52,9 @@ class Picture:
 
 
 def kind_of(start: bytes) -> "str | None":
-    """What a file is, from its first bytes (at least 16): png, gif, jpeg, webp, svg, wav, ogg, mp3, or None."""
+    """What a file is, from its first bytes: png, gif, jpeg, webp, svg, wav, ogg, mp3, or None.
+
+    Sixteen bytes tell everything but a drawing, which needs a look at the first 2100 or so."""
     if start.startswith(PNG):
         return "png"
     if start[:6] in (b"GIF87a", b"GIF89a"):
@@ -52,11 +67,38 @@ def kind_of(start: bytes) -> "str | None":
         return "wav"
     if start.startswith(b"OggS"):
         return "ogg"
-    if start.startswith(b"ID3") or (len(start) > 1 and start[0] == 0xFF and start[1] & 0xE0 == 0xE0):
+    if start.startswith(b"ID3") or _mp3_frame(start):
         return "mp3"
-    if start.removeprefix(b"\xef\xbb\xbf").lstrip().startswith((b"<svg", b"<?xml", b"<!--", b"<!DOCTYPE svg")):
+    if _is_svg(start):
         return "svg"
     return None
+
+
+def _mp3_frame(start: bytes) -> bool:
+    """Whether the bytes begin like the header of an MP3 frame: sync bits, and version, layer, bitrate and sample rate that exist."""
+    if len(start) < 3 or start[0] != 0xFF or start[1] & 0xE0 != 0xE0:
+        return False
+    version, layer, bitrate, rate = start[1] >> 3 & 3, start[1] >> 1 & 3, start[2] >> 4, start[2] >> 2 & 3
+    return version != 1 and layer != 0 and bitrate not in (0, 15) and rate != 3  # bitrate 0 is "free", which players do not take
+
+
+def _is_svg(start: bytes) -> bool:
+    """UTF-8 text whose svg element starts in the first 2000 bytes, after what an XML file may begin with."""
+    body = start.removeprefix(b"\xef\xbb\xbf")[: _SVG_LOOK + 4]
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(body)  # a character cut at the end is not an error
+    except UnicodeDecodeError:
+        return False
+    if "\0" in text:
+        return False
+    at = 0
+    while True:
+        found = _BEFORE_SVG.match(body, at)
+        if not found:
+            break
+        at = found.end()
+    at += len(body[at:]) - len(body[at:].lstrip())
+    return at < _SVG_LOOK and body.startswith(b"<svg", at) and body[at + 4 : at + 5] in (b" ", b"\t", b"\r", b"\n", b"/", b">")
 
 
 def read(data: bytes) -> Picture:
@@ -262,18 +304,22 @@ def _read_gif(data: bytes) -> "list[tuple[Picture, int]]":
         at += count * 3
     canvas = bytearray(width * height * 4)
     frames: "list[tuple[Picture, int]]" = []
-    wait, clear, disposal = 0, -1, 0
+    wait, clear, disposal, promised = 0, -1, 0, False
     while True:
+        if at >= len(data) and frames and not promised:  # a file that lacks only its end byte
+            break
         block = data[at]
         at += 1
         if block == 0x3B:  # the end
             break
+        if block == 0:  # stray padding between blocks
+            continue
         if block == 0x21:  # an extension: only the one about the next frame matters
             label = data[at]
             at += 1
             if label == 0xF9 and data[at] >= 4:
                 packed, wait, index = struct.unpack("<BHB", data[at + 1 : at + 5])
-                disposal, clear = (packed >> 2) & 7, index if packed & 1 else -1
+                disposal, clear, promised = (packed >> 2) & 7, index if packed & 1 else -1, True
             while data[at]:
                 at += 1 + data[at]
             at += 1
@@ -283,6 +329,10 @@ def _read_gif(data: bytes) -> "list[tuple[Picture, int]]":
         left, top, columns, rows, local = struct.unpack("<HHHHB", data[at : at + 9])
         at += 9
         _check_size(columns, rows)
+        if len(frames) >= MAX_FRAMES:
+            raise PictureError("the GIF file has too many frames")
+        if (len(frames) + 1) * width * height > MAX_GIF_PIXELS:
+            raise PictureError("the frames of the GIF file together are too large")
         colours = shared
         if local & 0x80:
             count = 2 << (local & 7)
@@ -314,15 +364,13 @@ def _read_gif(data: bytes) -> "list[tuple[Picture, int]]":
                 canvas[place : place + 4] = colours[index]
         milliseconds = wait * 10
         frames.append((Picture(width, height, bytes(canvas)), milliseconds if milliseconds >= _FASTEST_MS else _DEFAULT_MS))
-        if len(frames) * width * height > MAX_PIXELS:
-            raise PictureError("the GIF file has too many frames")
         if disposal == 2:
             for y in range(top, min(top + rows, height)):
                 place, span = (y * width + left) * 4, max(0, min(columns, width - left)) * 4
                 canvas[place : place + span] = bytes(span)
         elif disposal == 3:
             canvas = bytearray(before)
-        wait, clear, disposal = 0, -1, 0
+        wait, clear, disposal, promised = 0, -1, 0, False
     if not frames:
         raise PictureError("the GIF file has no frames")
     return frames

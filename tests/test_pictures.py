@@ -4,11 +4,22 @@ import base64
 import struct
 import unittest
 import zlib
+from unittest import mock
 
 from keepcool import pictures
 from keepcool.pictures import Picture, PictureError
 
-from .pictures_for_tests import BLUE, CLEAR, GREEN, RED, gif, png, side_by_side, solid, wav
+from .pictures_for_tests import (
+    BLUE,
+    CLEAR,
+    GREEN,
+    RED,
+    gif,
+    png,
+    side_by_side,
+    solid,
+    wav,
+)
 
 
 def raw_png(width: int, height: int, depth: int, colour: int, rows: "list[bytes]", *, palette: bytes = b"", transparent: bytes = b"", interlaced: int = 0) -> bytes:
@@ -23,6 +34,78 @@ def raw_png(width: int, height: int, depth: int, colour: int, rows: "list[bytes]
     if transparent:
         out += chunk(b"tRNS", transparent)
     return out + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b"")
+
+
+def lzw(indexes: bytes, smallest: int) -> "tuple[bytes, int]":
+    """GIF compression with a clear code first and no other, so that a long picture fills the table. Gives the bytes and the number of codes."""
+    clear, stop = 1 << smallest, (1 << smallest) + 1
+    base = stop + 1
+    table = {bytes([i]): i for i in range(clear)}
+    following, held, held_bits, out, count = base, 0, 0, bytearray(), 0
+
+    def emit(code: int, known: int) -> None:
+        nonlocal held, held_bits, count
+        size = smallest + 1
+        while known >= 1 << size and size < 12:  # the size the reader has by then: it is one entry behind
+            size += 1
+        held |= code << held_bits
+        held_bits += size
+        count += 1
+        while held_bits >= 8:
+            out.append(held & 255)
+            held >>= 8
+            held_bits -= 8
+
+    emit(clear, base)
+    current = b""
+    for value in indexes:
+        longer = current + bytes([value])
+        if longer in table:
+            current = longer
+            continue
+        emit(table[current], max(following - 1, base))
+        if following < 4096:
+            table[longer] = following
+            following += 1
+        current = bytes([value])
+    emit(table[current], max(following - 1, base))
+    emit(stop, following)
+    if held_bits:
+        out.append(held & 255)
+    return bytes(out), count
+
+
+def blocks(data: bytes) -> bytes:
+    """Data as the sub-blocks of a GIF, with their terminator."""
+    return b"".join(bytes([len(data[i : i + 255])]) + data[i : i + 255] for i in range(0, len(data), 255)) + b"\0"
+
+
+def palette_of(colours: "list[bytes]") -> "tuple[bytes, int]":
+    """The bytes of a colour table (padded to a power of two) and its size field."""
+    size = 1
+    while 2 << size < len(colours):
+        size += 1
+    wanted = 2 << size
+    return b"".join(colour[:3] for colour in colours) + bytes(3 * (wanted - len(colours))), size
+
+
+def frame_of(indexes: bytes, columns: int, rows: int, *, left: int = 0, top: int = 0, local: "list[bytes] | None" = None, control: "tuple[int, int, int | None] | None" = None, smallest: int = 2, interlaced: bool = False) -> bytes:
+    """One GIF frame: its optional control block (disposal, hundredths of a second, clear colour), descriptor and data."""
+    out = b""
+    if control is not None:
+        disposal, wait, clear = control
+        out += b"\x21\xf9\x04" + bytes([disposal << 2 | (clear is not None)]) + struct.pack("<HBB", wait, clear or 0, 0)
+    flags, table = (0x40 if interlaced else 0), b""
+    if local is not None:
+        table, size = palette_of(local)
+        flags |= 0x80 | size
+    packed, _ = lzw(indexes, smallest)
+    return out + b"\x2c" + struct.pack("<HHHHB", left, top, columns, rows, flags) + table + bytes([smallest]) + blocks(packed)
+
+
+def gif_file(width: int, height: int, frames: "list[bytes]", colours: "list[bytes]", *, end: bytes = b"\x3b") -> bytes:
+    table, size = palette_of(colours)
+    return b"GIF89a" + struct.pack("<HHBBB", width, height, 0x80 | size, 0, 0) + table + b"".join(frames) + end
 
 
 class Png(unittest.TestCase):
@@ -76,6 +159,20 @@ class Png(unittest.TestCase):
     def test_a_picture_too_large_is_refused_before_it_is_unpacked(self) -> None:
         with self.assertRaisesRegex(PictureError, "too large"):
             pictures.read_png(raw_png(100_000, 100_000, 8, 6, [b"\0"]))
+        self.assertEqual(pictures.MAX_PIXELS, 16 * 1024 * 1024)
+        with self.assertRaisesRegex(PictureError, "too large"):
+            pictures.read_png(raw_png(4097, 4096, 8, 6, [b"\0"]))
+        with self.assertRaisesRegex(PictureError, "cut short"):  # the size is allowed, the pixels are not there
+            pictures.read_png(raw_png(4096, 4096, 8, 6, [b"\0"]))
+        with self.assertRaisesRegex(PictureError, "no pixels"):
+            pictures.read_png(raw_png(0, 5, 8, 6, [b"\0"]))
+
+    def test_a_clear_colour_that_is_too_short_is_ignored(self) -> None:
+        self.assertEqual(list(pictures.read_png(raw_png(1, 1, 8, 0, [b"\0\x09"], transparent=b"\0")).pixels), [9, 9, 9, 255])
+        self.assertEqual(list(pictures.read_png(raw_png(1, 1, 8, 2, [b"\0\1\2\3"], transparent=b"\0\1\0\2")).pixels), [1, 2, 3, 255])
+        palette = b"\1\1\1\2\2\2\3\3\3"
+        got = pictures.read_png(raw_png(3, 1, 8, 3, [b"\0\0\1\2"], palette=palette, transparent=b"\0\x80")).pixels
+        self.assertEqual([got[i] for i in (3, 7, 11)], [0, 128, 255])
 
 
 class Gif(unittest.TestCase):
@@ -118,11 +215,90 @@ class Gif(unittest.TestCase):
                 place = (y * 64 + x) * 4
                 self.assertEqual(tuple(picture.pixels[place : place + 4]), (level, level, level, 255), (x, y))
 
-    def test_a_damaged_file_is_refused_in_words(self) -> None:
-        whole = gif((0, 8), (1, 12))
-        for cut in range(len(whole) - 1):
+    def test_a_file_cut_short_is_refused_unless_it_only_lacks_its_end(self) -> None:
+        whole, first = gif((0, 8), (1, 12)), pictures.read_gif(gif((0, 8), (1, 12)))
+        after_first = len(gif((0, 8))) - 1  # where the second frame starts
+        for cut in range(after_first):
             with self.subTest(cut=cut), self.assertRaises(PictureError):
                 pictures.read_gif(whole[:cut])
+        self.assertEqual(pictures.read_gif(whole[:after_first]), first[:1])
+        for cut in range(after_first + 1, len(whole) - 1):  # inside the second frame, its control block included
+            with self.subTest(cut=cut), self.assertRaises(PictureError):
+                pictures.read_gif(whole[:cut])
+        self.assertEqual(pictures.read_gif(whole[:-1]), first)
+
+    def test_zero_bytes_between_blocks_are_skipped(self) -> None:
+        whole = gif((0, 8), (1, 12))
+        after_first = len(gif((0, 8))) - 1
+        padded = whole[:25] + b"\0\0" + whole[25:after_first] + b"\0" + whole[after_first:-1] + b"\0\0\0"  # even before an end that is not there
+        self.assertEqual(pictures.read_gif(padded), pictures.read_gif(whole))
+
+    def test_colours_that_are_clear_stay_as_they_were(self) -> None:
+        colours = [b"\xff\0\0", b"\0\xff\0"]
+        solid_red = frame_of(bytes([0, 0]), 2, 1, control=(1, 5, None))
+        holes = frame_of(bytes([0, 1]), 2, 1, control=(1, 5, 0))
+        alone = pictures.read_gif(gif_file(2, 1, [holes], colours))
+        self.assertEqual(alone[0][0].pixels, CLEAR + GREEN)
+        over = pictures.read_gif(gif_file(2, 1, [solid_red, holes], colours))
+        self.assertEqual(over[1][0].pixels, RED + GREEN)
+
+    def test_a_frame_can_have_a_palette_of_its_own(self) -> None:
+        colours = [b"\xff\0\0", b"\0\xff\0"]
+        own = frame_of(bytes([0, 1]), 2, 1, local=[b"\0\0\xff", b"\xff\xff\0"])
+        shared = frame_of(bytes([0, 1]), 2, 1)
+        frames = pictures.read_gif(gif_file(2, 1, [own, shared], colours))
+        self.assertEqual(frames[0][0].pixels, BLUE + b"\xff\xff\0\xff")
+        self.assertEqual(frames[1][0].pixels, RED + GREEN)
+
+    def test_a_piece_that_sticks_out_of_the_picture_is_cut_at_its_edge(self) -> None:
+        colours = [b"\xff\0\0", b"\0\xff\0"]
+        outside = [frame_of(bytes([1] * 9), 3, 3, left=1, top=1), frame_of(bytes([1] * 4), 2, 2, left=5, top=5, control=(2, 5, None)), frame_of(bytes([0] * 9), 3, 3, left=1, top=1, interlaced=True)]
+        frames = pictures.read_gif(gif_file(2, 2, outside, colours))
+        self.assertEqual(frames[0][0].pixels, CLEAR * 3 + GREEN)
+        self.assertEqual(frames[1][0].pixels, frames[0][0].pixels)
+        self.assertEqual(frames[2][0].pixels, CLEAR * 3 + RED)
+
+    def test_rows_that_are_interlaced_go_to_their_place(self) -> None:
+        colours = [b"\xff\0\0", b"\0\xff\0", b"\0\0\xff", b"\0\0\0"]
+        # 1 by 5 rows, stored as rows 0, 4, 2, 1, 3
+        picture = pictures.read_gif(gif_file(1, 5, [frame_of(bytes([0, 1, 2, 3, 0]), 1, 5, interlaced=True)], colours))[0][0]
+        self.assertEqual([picture.pixels[i : i + 3] for i in range(0, 20, 4)], [b"\xff\0\0", b"\0\0\0", b"\0\0\xff", b"\xff\0\0", b"\0\xff\0"])
+
+    def test_nothing_of_one_frame_is_taken_to_the_next(self) -> None:
+        colours = [b"\xff\0\0", b"\0\xff\0"]
+        first = frame_of(bytes([0, 1]), 2, 1, control=(2, 50, 1))  # slow, clears itself away, green is clear
+        second = frame_of(bytes([1, 1]), 2, 1)  # no control block: green is a colour again, nothing is cleared away
+        third = frame_of(bytes([0]), 1, 1)
+        frames = pictures.read_gif(gif_file(2, 1, [first, second, third], colours))
+        self.assertEqual([(picture.pixels, ms) for picture, ms in frames], [(RED + CLEAR, 500), (GREEN + GREEN, 100), (RED + GREEN, 100)])
+
+    def test_a_table_that_fills_up_is_read_to_the_end(self) -> None:
+        side, seed, indexes = 160, 12345, bytearray()
+        for _ in range(side * side):
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            indexes.append(seed >> 16 & 255)
+        _, count = lzw(bytes(indexes), 8)
+        self.assertGreater(count, 4096 + 2000, "the table was full for a long time")
+        colours = [bytes((i, 255 - i, i * 7 % 256)) for i in range(256)]
+        picture = pictures.read_gif(gif_file(side, side, [frame_of(bytes(indexes), side, side, smallest=8)], colours))[0][0]
+        self.assertEqual(picture.pixels, b"".join(colours[value] + b"\xff" for value in indexes))
+
+    def test_too_many_frames_or_pixels_are_refused_while_reading(self) -> None:
+        self.assertEqual(len(pictures.read_gif(gif(*[(0, 1)] * pictures.MAX_FRAMES))), 1000)
+        with self.assertRaisesRegex(PictureError, "too many frames"):
+            pictures.read_gif(gif(*[(0, 1)] * (pictures.MAX_FRAMES + 1)))
+        with mock.patch.object(pictures, "MAX_GIF_PIXELS", 12):
+            self.assertEqual(len(pictures.read_gif(gif((0, 1), (1, 1), (2, 1)))), 3)
+            with self.assertRaisesRegex(PictureError, "together"):
+                pictures.read_gif(gif((0, 1), (1, 1), (2, 1), (3, 1)))
+
+    def test_a_picture_too_large_is_refused_before_its_pixels_are_read(self) -> None:
+        screen = b"GIF89a" + struct.pack("<HHBBB", 4097, 4096, 0, 0, 0) + b"\x3b"
+        with self.assertRaisesRegex(PictureError, "too large"):
+            pictures.read_gif(screen)
+        frame = b"\x2c" + struct.pack("<HHHHB", 0, 0, 4097, 4096, 0)  # no data after it: the size alone is enough
+        with self.assertRaisesRegex(PictureError, "too large"):
+            pictures.read_gif(gif((0, 1))[:13] + b"\xff\0\0\0\xff\0\0\0\xff\0\0\0" + frame)
 
 
 class Kinds(unittest.TestCase):
@@ -146,6 +322,68 @@ class Kinds(unittest.TestCase):
                 self.assertEqual(pictures.kind_of(data[:64]), expected)
 
 
+class Sounds(unittest.TestCase):
+    def test_an_mp3_without_a_tag_needs_a_frame_header_that_could_be_one(self) -> None:
+        good = b"\xff\xfb\x90\x64"
+        self.assertEqual(pictures.kind_of(good), "mp3")
+        self.assertEqual(pictures.kind_of(b"\xff\xe3\x18\xc4"), "mp3", "MPEG 2.5, layer III")
+        bad = {
+            "no sync": b"\xff\x1b\x90\x64",
+            "reserved version": b"\xff\xeb\x90\x64",
+            "reserved layer": b"\xff\xf9\x90\x64",
+            "bitrate field of all ones": b"\xff\xfb\xf0\x64",
+            "free bitrate": b"\xff\xfb\x00\x64",
+            "reserved sample rate": b"\xff\xfb\x9c\x64",
+            "no more bytes": b"\xff\xfb",
+            "all ones": b"\xff\xff\xff\xff",
+        }
+        for name, data in bad.items():
+            with self.subTest(name):
+                self.assertIsNone(pictures.kind_of(data))
+        self.assertEqual(pictures.kind_of(b"ID3\x04\0\0\0\0\0\0"), "mp3")
+
+
+class Drawings(unittest.TestCase):
+    ROOT = b"<svg xmlns='http://www.w3.org/2000/svg' width='4'/>"
+
+    def test_what_may_come_before_the_svg(self) -> None:
+        before = (
+            b"",
+            b"\xef\xbb\xbf",
+            b"<?xml version='1.0' encoding='UTF-8'?>\n",
+            b"<!-- made by hand: <svg> -->\n<?xml version='1.0'?><!-- again -->",
+            b"<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd'>",
+            b"<!DOCTYPE svg [ <!ENTITY a 'b'> ]>\n",
+            b"\xef\xbb\xbf<?xml version='1.0'?>\r\n<!--\xc3\xa8-->\n  ",
+        )
+        for start in before:
+            with self.subTest(start=start):
+                self.assertEqual(pictures.kind_of(start + self.ROOT), "svg")
+
+    def test_what_is_not_a_drawing(self) -> None:
+        other = {
+            "only a comment": b"<!-- <svg> -->",
+            "only a declaration": b"<?xml version='1.0'?>",
+            "another root": b"<?xml version='1.0'?><html><svg/></html>",
+            "a longer name": b"<svgx/>",
+            "late": b"<!--" + b"x" * 2100 + b"--><svg/>",
+            "not text": b"<svg \xff\xfe xmlns=''/>",
+            "a zero in it": b"<svg \0 />",
+            "utf-16": "<svg/>".encode("utf-16"),
+        }
+        for name, data in other.items():
+            with self.subTest(name):
+                self.assertIsNone(pictures.kind_of(data))
+
+    def test_the_first_two_thousand_bytes_decide_and_a_cut_character_is_no_harm(self) -> None:
+        padded = b"<!--" + b"\xc3\xa8" * 900 + b"-->" + self.ROOT
+        self.assertLess(len(padded), 2000)
+        self.assertEqual(pictures.kind_of(padded + b"\xc3\xa8" * 1500), "svg")
+        self.assertIsNone(pictures.kind_of(padded + b"\xff"), "text up to the end of what is looked at")
+        edge = padded + b" " * (2003 - len(padded)) + b"\xc3\xa8"  # the character starts at the last byte looked at
+        self.assertEqual(pictures.kind_of(edge), "svg")
+
+
 class Smaller(unittest.TestCase):
     def test_a_picture_is_made_to_fit_and_never_enlarged(self) -> None:
         small = solid(RED, 10, 4)
@@ -160,6 +398,12 @@ class Smaller(unittest.TestCase):
         picture = Picture(4, 2, (RED + CLEAR + GREEN + BLUE) * 2)
         result = pictures.shrink(picture, 2)
         self.assertEqual([tuple(result.pixels[i : i + 4]) for i in (0, 4)], [(255, 0, 0, 127), (0, 127, 127, 255)])
+
+    def test_a_partly_clear_pixel_weighs_its_colour_by_how_much_of_it_there_is(self) -> None:
+        picture = Picture(4, 1, b"\xff\0\0\xff" + b"\0\0\xff\x80" + b"\0\xff\0\0" + b"\0\xff\0\x40")
+        result = pictures.shrink(picture, 2)
+        self.assertEqual((result.width, result.height), (2, 1))
+        self.assertEqual(list(result.pixels), [169, 0, 85, 191, 0, 255, 0, 32])
 
     def test_a_piece_is_cut_out(self) -> None:
         sheet = pictures.read_png(side_by_side(RED, GREEN, BLUE, width=2, height=3))

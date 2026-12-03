@@ -56,6 +56,7 @@ SAMPLES = {
         "created": "2026-01-31T09:00:00Z",
         "source": {"from": "folder", "path": "art/potions"},
         "uncommitted": [],
+        "uncommitted_unknown": False,
         "items": [{"id": "red-potion-1", "type": "image", "subject": "red-potion", "file": "images/red-potion-1.png"}],
     },
     "view": {
