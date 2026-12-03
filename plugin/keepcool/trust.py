@@ -22,18 +22,13 @@ import os
 import secrets
 import shutil
 import sys
-import time
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
-from . import formats, pages, rounds
+from . import formats, locks, pages, rounds
 from .pageserver import PageServer, run
 
 TRUST_ASSETS = pages.ASSETS / "trust"
-
-#: A list being written by somebody else is waited for this long; a lock older than this was left by a crash.
-_LOCK_WAIT_S = 10
-_LOCK_STALE_S = 60
 
 
 class NothingToAsk(ValueError):
@@ -176,37 +171,13 @@ def _record(home: Path, project: Path, shown: "dict[str, dict]", decisions: "dic
     """Adds decisions to the list, in place of older ones about the same lines."""
     path = home / "approved.json"
     home.mkdir(parents=True, exist_ok=True)
-    with _alone(path):
+    with locks.alone(path):
         decided = _decided(home)
         for key, entry in shown.items():
             line = _line(project, entry)
             state = "approved" if decisions[key] == "approve" else "rejected"
             decided[line] = {"project": str(project), "run": list(entry["run"]), "cwd": entry["cwd"], "name": entry["name"], "state": state, "at": formats.timestamp()}
         formats.write(path, "approved", {"commands": list(decided.values())})
-
-
-@contextlib.contextmanager
-def _alone(path: Path) -> Iterator[None]:
-    """One writer at a time for a file that is read, changed and written again."""
-    lock = path.with_name(path.name + ".lock")
-    deadline = time.monotonic() + _LOCK_WAIT_S
-    while True:
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except (FileExistsError, PermissionError):  # on Windows, one that is just being removed is a PermissionError
-            with contextlib.suppress(OSError):
-                if time.time() - lock.stat().st_mtime > _LOCK_STALE_S:
-                    lock.unlink()
-                    continue
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"{lock}: somebody else is writing the list, or left this file behind.") from None
-            time.sleep(0.05)
-    try:
-        yield
-    finally:
-        with contextlib.suppress(OSError):
-            lock.unlink()
 
 
 def main(arguments: "list[str] | None" = None) -> int:
