@@ -202,6 +202,8 @@ def _call(remote: Remote, arguments: "list[str]", *, stdin: "bytes | None" = Non
             server._kill_tree(process.pid)
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                 process.communicate(timeout=2)  # the pipes are left to the threads that read them, which end with the program that holds them
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                process.wait(timeout=2)  # the ssh process itself is ended: it is collected, not left for the garbage collector to find still "running"
             raise RemoteError(f"ssh to {remote.host} did not answer within {timeout:g} seconds.") from None
         done = subprocess.CompletedProcess(line, process.returncode, said, complained)
     except (OSError, ValueError) as error:

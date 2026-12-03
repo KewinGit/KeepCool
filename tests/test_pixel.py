@@ -1005,6 +1005,48 @@ class Hardening(Case):
         self.process([first, second])  # the picture that was written is this chain's own: it says nothing about "did not make it"
         self.assertTrue((self.out / "b.png").is_file())
 
+    def _stop_after_the_first_picture(self, files: "list[Path]") -> None:
+        made = []
+        real = formats._create
+
+        def breaks(path: Path, content: bytes) -> None:
+            if str(path).endswith(".png"):
+                made.append(path)
+                if len(made) == 2:
+                    raise OSError("the disk is full")
+            real(path, content)
+
+        with mock.patch.object(formats, "_create", breaks):
+            with self.assertRaises(OSError):
+                self.process(files)
+
+    def test_a_stop_and_then_other_pictures_do_not_block_the_folder_for_good(self) -> None:
+        first, second, third = self.picture("a.png"), self.picture("b.png"), self.picture("c.png")
+        self._stop_after_the_first_picture([first, second])
+        self.process([third])  # other pictures are asked for: the list of what was about to be written is replaced
+        self.process([first, second])  # the picture that was written before the stop is still this chain's own
+        self.assertTrue((self.out / "b.png").is_file())
+
+    def test_two_stops_in_a_row_do_not_block_the_folder_for_good(self) -> None:
+        first, second = self.picture("a.png"), self.picture("b.png")
+        self._stop_after_the_first_picture([first, second])
+        changed = self.picture("a.png", GREEN_PNG)
+        real_create, real_replace = formats._create, formats._replace
+
+        def breaks_at_once(real: "Callable[[Path, bytes], None]") -> "Callable[[Path, bytes], None]":
+            def write(path: Path, content: bytes) -> None:
+                if str(path).endswith(".png"):
+                    raise OSError("the disk is full")
+                real(path, content)
+
+            return write
+
+        with mock.patch.object(formats, "_create", breaks_at_once(real_create)), mock.patch.object(formats, "_replace", breaks_at_once(real_replace)):
+            with self.assertRaises(OSError):
+                self.process([changed, second])  # stops before the file that is there is replaced
+        self.process([first, second])
+        self.assertTrue((self.out / "b.png").is_file())
+
     def test_a_folder_of_pictures_that_is_a_link_is_not_read(self) -> None:
         real = self.root / "real"
         real.mkdir()

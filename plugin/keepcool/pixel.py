@@ -483,6 +483,21 @@ def _guard(project: Path, path: Path) -> None:
         raise PixelError(f"{path}: this is a link, and the pictures are not written through links")
 
 
+def _written_before(out: Path, planned: "dict[str, str]", project: Path) -> "dict[str, str]":
+    """The files of the list of what an earlier run was about to write (NEXT) that are in out with the hash that was planned: that run wrote them before it stopped."""
+    found: "dict[str, str]" = {}
+    for name, planned_hash in planned.items():
+        target = out / name
+        try:
+            _writable_names([name])
+            _guard(project, target)
+            if target.is_file() and _digest(target.read_bytes()) == planned_hash:
+                found[name] = planned_hash
+        except (PixelError, OSError):
+            continue
+    return found
+
+
 def _publish(out: Path, made: "dict[str, Path]", project: Path) -> None:
     """Puts the pictures that were made (name inside out -> where it is now) into out. Nothing is written over a file that this chain did not make.
 
@@ -512,6 +527,7 @@ def _publish(out: Path, made: "dict[str, Path]", project: Path) -> None:
             except formats.FormatError as error:
                 raise PixelError(f"{path}: {error} (the list of what this chain made here is damaged: use another folder)") from None
         known, planned = lists
+        known = {**known, **_written_before(out, planned, project)}  # a file that an earlier run that stopped was about to write, and wrote, is this chain's own
         contents = {name: path.read_bytes() for name, path in made.items()}
         for name in made:
             target = out / name
@@ -527,6 +543,8 @@ def _publish(out: Path, made: "dict[str, Path]", project: Path) -> None:
             elif target.parent.exists() and not target.parent.is_dir():
                 raise PixelError(f"{target.parent}: this is not a folder")
         done = dict(known)
+        if done != lists[0]:  # what the next list said is kept in the marker before that list is replaced, or a second stop would lose it
+            formats.write(marker, "pixelmade", {"files": done})
         formats.write(upcoming, "pixelmade", {"files": {name: _digest(content) for name, content in contents.items()}})
         for name, content in contents.items():
             target = out / name

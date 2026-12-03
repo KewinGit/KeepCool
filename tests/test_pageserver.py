@@ -770,15 +770,15 @@ class Sending(Case):
     def test_a_slow_download_goes_on_while_the_reader_keeps_reading(self) -> None:
         (self.page_dir / "big.wav").write_bytes(b"\0" * self.size)
         # Neither limit lasts as long as the download: only the silence between two pieces and the time to make the answer count.
-        with mock.patch.object(pageserver, "SILENT_S", 0.8), mock.patch.object(pageserver, "REQUEST_S", 1.2):
-            head, body = self.fetch("/big.wav", pause=0.1, piece=1024 * 1024)
+        with mock.patch.object(pageserver, "SILENT_S", 0.4), mock.patch.object(pageserver, "REQUEST_S", 0.6):
+            head, body = self.fetch("/big.wav", pause=0.05, piece=1024 * 1024)
         self.assertIn(b" 200 ", head.split(b"\r\n")[0])
         self.assertEqual(len(body), self.size)
 
     def test_a_download_that_nobody_reads_is_cut_after_the_silence_limit(self) -> None:
         (self.page_dir / "big.wav").write_bytes(b"\0" * self.size)
         with mock.patch.object(pageserver, "SILENT_S", 0.4):
-            _, body = self.fetch("/big.wav", pause=0, piece=1024 * 1024, first_pause=2.5)
+            _, body = self.fetch("/big.wav", pause=0, piece=1024 * 1024, first_pause=1.2)
         self.assertLess(len(body), self.size)
         for _ in range(100):
             if self.page.connections() == 0:

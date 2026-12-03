@@ -922,6 +922,57 @@ class Believing(Case):
         second = self.run_it(made)
         self.assertEqual((len(self.fake.history), second["made"]), (1, 1))
 
+    def _stopped_after_the_round(self, made: dict) -> None:
+        """The state as a run that stopped between making the round and saving the state would have left it."""
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        state = formats.read(path, "run")
+        one = state["passes"][0]
+        one.update(state="running")
+        for name in ("round", "finished"):
+            one.pop(name, None)
+        formats.write(path, "run", state)
+
+    def test_a_resumed_run_makes_a_round_in_place_of_the_one_a_stopped_run_made_without_the_failed_picture(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, first = self.drawn()
+        self.assertEqual((first["round"], first["made"], len(first["failed"])), ("potions-01", 3, 1))
+        self._stopped_after_the_round(made)
+        second = self.run_it(made)
+        self.assertEqual((second["round"], second["made"], second["replaced_round"]), ("potions-02", 4, "potions-01"))
+        self.assertEqual(self.round("potions-02")["replaces"], "potions-01")
+        self.assertEqual(len(self.round("potions-02")["items"]), 4)
+        self.assertTrue(any("potions-01" in line for line in self.said))
+        self.assertEqual(len(list((self.project / "keepcool" / "rounds").iterdir())), 2)
+        again = self.run_it(made)
+        self.assertEqual((again["round"], again["already_done"]), ("potions-02", True))
+
+    def test_a_round_that_was_replaced_is_found_again_if_the_run_stops_once_more(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, _ = self.drawn()
+        self._stopped_after_the_round(made)
+        self.run_it(made)
+        self._stopped_after_the_round(made)
+        third = self.run_it(made)
+        self.assertEqual((third["round"], len(list((self.project / "keepcool" / "rounds").iterdir()))), ("potions-02", 2))
+
+    def test_a_resumed_run_that_cannot_make_more_than_the_round_has_finishes_that_round(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error", "error"]
+        made, first = self.drawn()
+        self._stopped_after_the_round(made)
+        second = self.run_it(made)
+        self.assertEqual((second["round"], second["made"], len(self.fake.history) >= 3), ("potions-01", 3, True))
+        self.assertEqual(len(list((self.project / "keepcool" / "rounds").iterdir())), 1)
+
+    def test_a_round_that_somebody_has_seen_is_not_replaced_and_the_new_one_is_made_beside_it(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, _ = self.drawn()
+        self._stopped_after_the_round(made)
+        (self.project / "keepcool" / "rounds" / "potions-01" / "answers.json").write_text("{}", encoding="utf-8")
+        second = self.run_it(made)
+        self.assertEqual((second["round"], second.get("replaced_round")), ("potions-02", None))
+        self.assertNotIn("replaces", self.round("potions-02"))
+        self.assertTrue(any("potions-01" in line and "seen" in line for line in self.said))
+
     def test_a_plan_whose_state_was_deleted_makes_a_round_of_the_new_pictures(self) -> None:
         made, first = self.drawn()
         folder = self.project / "keepcool" / "generated" / made["id"]
@@ -989,6 +1040,55 @@ class TheServer(Case):
         later = self.run_it(made, keep_server=False)
         self.assertEqual((later["server"]["stopped"], self.stopped), (False, []))
         self.assertIn("left alone", later["server"]["why"])
+
+    def _far_away(self, started_there: "list[bool]", status_there: dict) -> "contextlib.ExitStack":
+        """A ComfyUI on another machine: remote.start says whether it started one and its pid there, and remote.status what that machine says now."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch("keepcool.generate.remote.in_use", return_value=True))
+        stack.enter_context(mock.patch("keepcool.generate.remote.start", side_effect=lambda home: {"address": self.fake.address, "started": started_there[0], "pid": 777 if started_there[0] else None}))
+        stack.enter_context(mock.patch("keepcool.generate.remote.status", side_effect=lambda home: {"kc": {"ok": True, "comfy": status_there}}))
+        stack.enter_context(mock.patch("keepcool.generate.remote.stop", side_effect=lambda home: self.stopped.append(home) or {"server": {"stopped": True}}))
+        return stack
+
+    def test_a_remote_server_is_stopped_by_a_resumed_run_only_if_the_other_machine_says_it_is_the_one_that_was_started(self) -> None:
+        made = self.plan()
+
+        def say(line: str) -> None:
+            if "1 of 4" in line:
+                raise KeyboardInterrupt
+
+        started_there = [True]
+        there = {"started_by_keepcool": True, "pid": 777}
+        with self._far_away(started_there, there):
+            first = self.run_it(made, say=say, keep_server=False)
+            self.assertTrue(first["stopped"])
+            self.assertEqual(self.state(made)["passes"][0]["server"]["remote_pid"], 777)
+            started_there[0] = False  # days later: the server is running, and this run did not start it
+            there["pid"] = 888  # the other machine has started another one since
+            other = self.run_it(made, keep_server=False)
+        self.assertEqual((other["server"]["stopped"], self.stopped), (False, []))
+        self.assertIn("left alone", other["server"]["why"])
+
+    def test_a_remote_server_that_the_other_machine_confirms_is_stopped_by_the_resumed_run(self) -> None:
+        made = self.plan()
+
+        def say(line: str) -> None:
+            if "1 of 4" in line:
+                raise KeyboardInterrupt
+
+        started_there = [True]
+        with self._far_away(started_there, {"started_by_keepcool": True, "pid": 777}):
+            self.assertTrue(self.run_it(made, say=say, keep_server=False)["stopped"])
+            started_there[0] = False
+            later = self.run_it(made, keep_server=False)
+        self.assertEqual((later["server"]["started_by_this_run"], later["server"]["stopped"], len(self.stopped)), (True, True, 1))
+
+    def test_a_remote_server_whose_pid_was_not_told_is_left_alone_and_so_is_one_that_was_not_started_by_keepcool(self) -> None:
+        for started_pid, there in ((None, {"started_by_keepcool": True, "pid": 777}), (777, {"started_by_keepcool": False, "pid": 777})):
+            made = self.plan(subjects=["red potion"]) if started_pid is None else self.plan(subjects=["blue potion"])
+            with self._far_away([True], there), mock.patch("keepcool.generate.remote.start", side_effect=lambda home: {"address": self.fake.address, "started": True, "pid": started_pid}):
+                result = self.run_it(made, keep_server=False)
+            self.assertEqual((result["server"]["stopped"], self.stopped), (False, []))
 
     def test_a_state_that_says_a_server_was_started_without_saying_which_is_not_believed(self) -> None:
         made = self.plan()

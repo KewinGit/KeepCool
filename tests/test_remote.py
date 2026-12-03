@@ -129,6 +129,9 @@ class Case(unittest.TestCase):
         for child in list(server._children):
             with contextlib.suppress(OSError):
                 server._kill_tree(child.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                child.wait(timeout=10)  # a process that was ended and not waited for is still "running" for Python, which warns when the object is thrown away
+        server._children[:] = [child for child in server._children if child.poll() is None]
 
 
 class Settings(Case):
@@ -261,7 +264,7 @@ class Tunnel(Case):
         real = remote._read_record(self.home)
         server._kill_tree(real["pid"])
         bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-        self.addCleanup(bystander.kill)
+        self.addCleanup(lambda: (bystander.kill(), bystander.wait(timeout=10)))
         formats.write(self.home / remote.RECORD, "tunnel", {**real, "pid": bystander.pid, "began": "not the moment it began"})
         with contextlib.suppress(remote.RemoteError):
             remote.stop(self.home)

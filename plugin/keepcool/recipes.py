@@ -463,7 +463,12 @@ def _seeds(seeds: Any) -> "list[int]":
 
 def _item_id(subject: str, seed: int) -> str:
     tail = f"-{seed}"
-    return rounds.slug(subject)[: 60 - len(tail)].strip("-") + tail  # an id is kept whole by rounds.slug, which stops at 60: the seed must not be what is cut
+    name = rounds.slug(subject)
+    if len(name) + len(tail) <= 60:
+        return name + tail
+    # An id is kept whole by rounds.slug, which stops at 60, so the seed must not be what is cut. Two long names that differ only after the cut would get the same id: a short hash of the whole slug tells them apart.
+    mark = hashlib.sha256(name.encode("utf-8")).hexdigest()[:6]
+    return name[: 60 - len(tail) - len(mark) - 1].strip("-") + "-" + mark + tail
 
 
 class _Work:

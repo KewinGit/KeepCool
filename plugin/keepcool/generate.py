@@ -752,17 +752,26 @@ def _make_pass(state: dict, document: dict, action: str, jobs: "list[dict]", ext
     return one
 
 
-def _server(home: "str | Path | None", say: "Callable[[str], None]", recipe: str, root: Path) -> "tuple[comfy.Comfy, bool]":
-    """The server, started if there was none, and what the models say: GenerateError if the server lacks something that the recipe needs."""
+def _server(home: "str | Path | None", say: "Callable[[str], None]", recipe: str, root: Path) -> "tuple[comfy.Comfy, bool, int | None]":
+    """The server, started if there was none, whether it was started by this call, and, for a server on another machine that was started now, its pid over there.
+
+    GenerateError if the server lacks something that the recipe needs.
+    """
+    pid_there: "int | None" = None
     try:
-        client, started = (remote.ensure if remote.in_use(home) else server.ensure)(home)
+        if remote.in_use(home):
+            began = remote.start(home)
+            client, started = comfy.Comfy(began["address"]), bool(began["started"])
+            pid_there = began.get("pid") if started and type(began.get("pid")) is int else None
+        else:
+            client, started = server.ensure(home)
     except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError) as error:
         raise GenerateError(str(error)) from None
     say("ComfyUI was not running: it was started for this run" if started else "ComfyUI is running already: it is used as it is")
     problems = recipes.check(root, recipe, client.address)
     if not problems["ok"]:
         raise GenerateError(f'ComfyUI at {client.address} cannot draw the recipe "{recipe}": ' + " | ".join(problems["problems"]))
-    return client, started
+    return client, started, pid_there
 
 
 def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable[[str], None]", token: "str | None" = None) -> dict:
@@ -773,7 +782,15 @@ def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable
     if keep:
         return {"started_by_this_run": True, "stopped": False, "why": "kept for the redoing; stop it with the comfy stop command when the round is done"}
     mine = one.get("server", {})
-    if mine.get("pid") is None and mine.get("by") != token:  # which server it was is not known (a remote one, or a state from elsewhere), and this is not the run that started it
+    if "remote_pid" in mine:  # a server on another machine: the one that this run started is the one that the other machine says has this pid, and was started by KeepCool
+        try:
+            there = remote.status(home)["kc"] or {}
+        except (server.ServerError, formats.FormatError, OSError):
+            there = {}
+        comfy_there = there.get("comfy") if there.get("ok") else None
+        if mine["remote_pid"] is None or not isinstance(comfy_there, dict) or not comfy_there.get("started_by_keepcool") or comfy_there.get("pid") != mine["remote_pid"]:
+            return {"started_by_this_run": True, "stopped": False, "why": "the other machine does not say that the server there is the one that this run started, so it was left alone"}
+    elif mine.get("pid") is None and mine.get("by") != token:  # which server it was is not known (a remote one, or a state from elsewhere), and this is not the run that started it
         return {"started_by_this_run": True, "stopped": False, "why": "it is not known which server this run started, so it was left alone"}
     if mine.get("pid") is not None:
         now = server.read_record(server._home(home)) or {}
@@ -798,7 +815,19 @@ def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Paint
         return None
     _put(root, folder / "sources.json", "sources", {"items": entries, "plan": document["id"], "created": formats.timestamp()})
     try:
-        made_round = (_round_made(root, document, one) if resumed else None) or rounds.create(root, kind=document["kind"], source={"folder": str(folder), "family": document["family"]}, family=document["family"], label=document.get("label"), home=home, **create)
+        made_round = _round_made(root, document, one) if resumed else None
+        if made_round is None:
+            source = {"folder": str(folder), "family": document["family"]}
+            before = _round_of_less(root, document, one) if resumed else None
+            if before is not None:
+                try:
+                    made_round = rounds.create(root, kind=document["kind"], source=source, family=document["family"], label=document.get("label"), home=home, replaces=before.name, **create)
+                    one["replaced_round"] = before.name
+                    painter.say(f"a run that stopped had made the round {before.name} without the pictures that were made since: the new round takes its place")
+                except rounds.RoundError:  # somebody has seen it: it stays, and the new one is made beside it
+                    painter.say(f"the round {before.name}, made by a run that stopped, has been seen, so it stays as it is and the new round with all the pictures is made beside it")
+            if made_round is None:
+                made_round = rounds.create(root, kind=document["kind"], source=source, family=document["family"], label=document.get("label"), home=home, **create)
     except (rounds.RoundError, formats.FormatError, OSError) as error:
         one["state"] = "stopped"
         painter.save()
@@ -811,25 +840,40 @@ def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Paint
 
 def _round_made(root: Path, document: dict, one: dict) -> "Path | None":
     """The round of this pass, if an earlier run made it and stopped before the state said so: it is not made a second time."""
-    place = root / "keepcool" / "rounds"
     done = {each["item"] for each in one["items"] if each["state"] == "done"}
-    try:
-        names = sorted(entry for entry in place.iterdir() if (entry / "round.json").is_file())
-    except OSError:
-        return None
-    for entry in names:
-        try:
-            made = rounds.read(entry)
-        except (formats.FormatError, OSError):
-            continue
-        origins = {item["id"]: item.get("origin") for item in made["items"] if isinstance(item.get("origin"), dict)}
+    for entry, made, origins in _rounds_with_origins(root):
         if one["action"] == "run":
-            same = not made.get("replaces") and set(origins) == done and all(origin.get("plan") == document["id"] and "pass" not in origin for origin in origins.values())
+            same = set(origins) == done and all(origin.get("plan") == document["id"] and "pass" not in origin for origin in origins.values())
         else:
             same = made.get("replaces") == one.get("of") and done <= set(origins) and all(origins[name].get("plan") == document["id"] and origins[name].get("pass") == one["number"] for name in done)
         if same:
             return entry
     return None
+
+
+def _round_of_less(root: Path, document: dict, one: dict) -> "Path | None":
+    """The round of a run (not of a redo) that an earlier run made with only some of the pictures that are done now, and stopped before the state said so; None if there is none."""
+    if one["action"] != "run":
+        return None
+    done = {each["item"] for each in one["items"] if each["state"] == "done"}
+    for entry, made, origins in _rounds_with_origins(root):
+        if origins and set(origins) < done and not made.get("replaces") and all(origin.get("plan") == document["id"] and "pass" not in origin for origin in origins.values()):
+            return entry
+    return None
+
+
+def _rounds_with_origins(root: Path) -> "Iterator[tuple[Path, dict, dict[str, dict]]]":
+    """Every round of the project that can be read, as (its folder, its document, the origin of each item that has one)."""
+    try:
+        names = sorted(entry for entry in (root / "keepcool" / "rounds").iterdir() if (entry / "round.json").is_file())
+    except OSError:
+        return
+    for entry in names:
+        try:
+            made = rounds.read(entry)
+        except (formats.FormatError, OSError):
+            continue
+        yield entry, made, {item["id"]: item.get("origin") for item in made["items"] if isinstance(item.get("origin"), dict)}
 
 
 def _server_left(one: dict, why: str) -> dict:
@@ -878,6 +922,7 @@ def _drawn(one: dict, name: "str | None", extra: dict) -> dict:
         "failed": [{"item": each["item"], "reason": each.get("reason", "")} for each in one["items"] if each["state"] == "failed"],
         "seconds": round(sum(each.get("seconds", 0) for each in one["items"]), 2),
         **({"pixel": _pixel_told(one)} if "pixel" in one else {}),
+        **({"replaced_round": one["replaced_round"]} if one.get("replaced_round") else {}),
         **extra,
     }
 
@@ -926,8 +971,10 @@ def _go(
         with server.drawing(home), _terminating():
             painter = None
             try:
-                client, started = _server(home, say, document["recipe"], root)
-                if started:
+                client, started, pid_there = _server(home, say, document["recipe"], root)
+                if started and remote.in_use(home):
+                    one.setdefault("server", {}).update(started=True, remote_pid=pid_there, by=state["runner"]["token"])  # the pid is the one over there: it is checked with the other machine at the end
+                elif started:
                     record = server.read_record(server._home(home)) or {}
                     one.setdefault("server", {}).update(started=True, pid=record.get("pid"), began=record.get("began"), by=state["runner"]["token"])  # which server it was: another one that is there days later is not this run's to stop
                 client.client = _client_name(document["id"])

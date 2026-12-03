@@ -262,6 +262,17 @@ class Jobs(Case):
         self.assertEqual([item.rsplit("-", 1)[1] for item in items], ["1", "2"])
         self.assertEqual([rounds.slug(item) for item in items], items, "an id is its own slug, so a round keeps it as it is")
 
+    def test_two_long_subjects_that_start_alike_get_different_ids_and_a_short_one_keeps_its_id(self) -> None:
+        self.style()
+        start = "a tall glass bottle with a red healing potion and a cork "  # 57 letters as an id: only what comes after is told apart, and the seed takes some of it
+        names = [start + "oak stopper", start + "ash stopper", "red potion"]
+        self.recipe(subjects=[{"name": name, "prompt": "a bottle"} for name in names], seeds=[22, 333])
+        items = [each["item"] for each in self.plan()]
+        self.assertEqual(len(set(items)), 6, items)
+        self.assertTrue(all(len(item) <= 60 and rounds.slug(item) == item for item in items), items)
+        self.assertEqual(items[4:], ["red-potion-22", "red-potion-333"])
+        self.assertEqual(items, [each["item"] for each in self.plan()], "the same names make the same ids")
+
     def test_a_workflow_that_is_too_big_is_refused_without_reading_it(self) -> None:
         path = self.workflow("text-to-image", {})
         with path.open("wb") as handle:

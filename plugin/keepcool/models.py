@@ -39,6 +39,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -290,8 +291,32 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
     if unknown_size:
         notes.append(f"{unknown_size} missing model(s) have no declared size, so the total to download is more than it says.")
     _remember(home, remembered)
+    notes += _old_partials(folder, models)
     notes += _note_in_machine(home, root, [model.key for model in models if model.key])
     return {"project": str(root), "models_folder": str(folder), "models": found, "to_download_bytes": total, "notes": notes}
+
+
+def _old_partials(folder: Path, models: "list[_Model]") -> "list[str]":
+    """One note for each partial download that an earlier version left next to a model of this project: <name>.part or <name>.<8 digits>.part.
+
+    They are not resumed any more (the name of a partial file now has the whole fingerprint), so they only take room. They are told, with their size, so that the person can delete them; KeepCool never does.
+    """
+    notes, seen = [], set()
+    for model in models:
+        if model.file is None:
+            continue
+        place = model.place(folder)
+        old = re.compile(re.escape(place.name) + r"(\.\d{8})?\.part")
+        try:
+            names = sorted(path for path in place.parent.iterdir() if old.fullmatch(path.name))
+        except OSError:
+            continue
+        for path in names:
+            if path in seen or path == _part_of(place, model.sha256) or not path.is_file() or inside.is_link(path):
+                continue
+            seen.add(path)
+            notes.append(f"{path} ({_size(path.stat().st_size)}) is a partial download left by an earlier version of KeepCool. It is not resumed any more, and KeepCool does not delete it: delete it if you do not need it.")
+    return notes
 
 
 def _license_warnings(license: "dict | None") -> "list[str]":

@@ -299,6 +299,24 @@ class Listing(Case):
         self.assertEqual(found["to_download_bytes"], 10000)
         self.assertTrue(any("no declared size" in note for note in found["notes"]))
 
+    def test_partial_downloads_of_earlier_versions_are_told_with_their_size_and_never_deleted(self) -> None:
+        self.want(self.model())
+        place = self.place()
+        place.parent.mkdir(parents=True, exist_ok=True)
+        old = {place.with_name(place.name + ".part"): 1234, place.with_name(place.name + ".12345678.part"): 5678}
+        for path, size in old.items():
+            path.write_bytes(b"x" * size)
+        other = [place.with_name(place.name + ".abcdef12.part"), place.with_name(place.name + ".123456789.part"), place.with_name("another.safetensors.part")]
+        for path in other:
+            path.write_bytes(b"y")
+        notes = self.report()["notes"]
+        for path, size in old.items():
+            (said,) = [note for note in notes if path.name in note]
+            self.assertIn(models._size(size), said)
+        for path in other:
+            self.assertFalse(any(path.name in note for note in notes), path.name)
+        self.assertTrue(all(path.is_file() for path in [*old, *other]))
+
     def test_a_folder_where_a_model_should_be_is_a_problem_not_a_model(self) -> None:
         self.want(self.model())
         self.place().mkdir(parents=True)
