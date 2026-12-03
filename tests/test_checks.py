@@ -341,7 +341,7 @@ class ForThePage(Case):
         self.run_checks()
         self.assertEqual(
             checks.for_page(self.project, self.round),
-            {"rose": [{"text": "One flower.: two flowers"}], "sway": [{"text": "One flower.: it jumps", "frame": 1}]},
+            {"rose": [{"text": "One flower: two flowers"}], "sway": [{"text": "One flower: it jumps", "frame": 1}]},
         )
 
     def test_an_item_that_two_rules_mark_has_both_in_the_order_of_the_rules(self) -> None:
@@ -350,7 +350,7 @@ class ForThePage(Case):
         self.rule("look", text="First.")
         self.rule("other", text="Second.")
         self.run_checks()
-        self.assertEqual([mark["text"] for mark in checks.for_page(self.project, self.round)["rose"]], ["First.: x", "Second.: y"])
+        self.assertEqual([mark["text"] for mark in checks.for_page(self.project, self.round)["rose"]], ["First: x", "Second: y"])
 
     def test_a_rule_that_is_no_longer_active_is_left_out(self) -> None:
         self.command("look", writes({"rose": "x"}))
@@ -380,7 +380,7 @@ class ForThePage(Case):
         from keepcool import pages
 
         pages.build(self.project, self.folder, title="Plants", checks=checks.for_page(self.project, self.round))
-        self.assertEqual(formats.read(self.folder / "data.json", "view")["checks"], {"rose": [{"text": "One flower.: x"}]})
+        self.assertEqual(formats.read(self.folder / "data.json", "view")["checks"], {"rose": [{"text": "One flower: x"}]})
 
 
 class Holding(Case):

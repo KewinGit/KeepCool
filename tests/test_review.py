@@ -517,14 +517,14 @@ class BeforeTheEyes(Case):
         outcome = checks.run(self.project, first, yes)
         self.assertEqual([(entry["state"], sorted(entry["items"])) for entry in outcome["checks"]], [("done", ["flower", "stump"])])
         said = checks.for_page(self.project, first)["flower"][0]["text"]
-        self.assertEqual(said, "Flowers are not red.: red")
+        self.assertEqual(said, "Flowers are not red: red")
         (self.project / "tools" / "colour.txt").write_text("green", encoding="utf-8")  # the project's drawing is corrected
         folder = rounds.create(self.project, kind="choose", source=source, allowed=yes, replaces=first, redone={"flower": {"why": said, "how": "painted green"}}, home=self.home)
         second = rounds.read(folder)["round"]
         checks.run(self.project, second, yes)
         self.open(round_name=second)
         data = self.data(second)
-        self.assertEqual(data["checks"], {"stump": [{"text": "Flowers are not red.: still too small"}]})
+        self.assertEqual(data["checks"], {"stump": [{"text": "Flowers are not red: still too small"}]})
         self.assertEqual([(entry["id"], entry["why"], entry["how"], entry["pass"], entry["file"]) for entry in data["redone"]], [("flower", said, "painted green", 1, "redone/1/flower.png")])
         self.assertEqual((folder / "redone" / "1" / "flower.png").read_bytes(), (self.project / "tools" / "red.png").read_bytes())  # the old version is kept
         self.assertEqual((folder / "images" / "flower.png").read_bytes(), (self.project / "tools" / "green.png").read_bytes())  # and the new one is shown

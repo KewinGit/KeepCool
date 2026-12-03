@@ -1201,6 +1201,13 @@ class Effect(Case):
         self.set_rules(make_rule("r-001", scope=FAMILY, since="2026-02-10T00:00:00Z"))
         self.assertEqual(self.one()["verdict"], "not helping")
 
+    def test_a_defect_that_was_never_rejected_says_nothing_about_the_rule(self) -> None:
+        self.rounds_of("two objects", [("2026-02-01T09:00:00Z", 4, 0), ("2026-02-11T09:00:00Z", 4, 0), ("2026-02-12T09:00:00Z", 4, 0)])
+        self.set_rules(make_rule("r-001", scope=FAMILY, since="2026-02-10T00:00:00Z"))
+        self.assertEqual(self.one()["verdict"], "never rejected")
+        self.rounds_of("two objects", [("2026-02-01T09:00:00Z", 4, 0), ("2026-02-11T09:00:00Z", 4, 1), ("2026-02-12T09:00:00Z", 4, 0)])
+        self.assertEqual(self.one()["verdict"], "not helping")
+
     def test_less_than_two_later_rounds_is_too_early(self) -> None:
         self.rounds_of("two objects", [("2026-02-01T09:00:00Z", 4, 4), ("2026-02-11T09:00:00Z", 4, 0)])
         self.set_rules(make_rule("r-001", scope=FAMILY, since="2026-02-10T00:00:00Z"))

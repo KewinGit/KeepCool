@@ -1092,7 +1092,8 @@ def effect(project: "str | Path") -> dict:
     a round is before if it was answered before the rule became active, else after. For each period: the rounds, how
     many items of the scope were judged, how many were rejected for this defect, and the share. The verdict is "helping"
     if there are at least two later rounds and the share fell, "not helping" if there are at least two and it did not go
-    down, "too early" otherwise (also when nothing was judged before).
+    down, "too early" otherwise (also when nothing was judged before). A defect that was not rejected before or after
+    says nothing about the rule, which may come from a guide or from a note: the verdict is "never rejected".
     """
     project = Path(project).resolve()
     voted, problems = _read_all(project)
@@ -1110,6 +1111,8 @@ def effect(project: "str | Path") -> dict:
         before, after = _share(periods["before"]), _share(periods["after"])
         if len(periods["after"]) < 2 or before["share"] is None:
             verdict = "too early"
+        elif not before["rejected"] and not after["rejected"]:
+            verdict = "never rejected"
         else:
             verdict = "helping" if after["rejected"] / after["judged"] < before["rejected"] / before["judged"] else "not helping"
         found.append({"rule": rule["id"], "defect": rule["defect"], "scope": rule["scope"], "active_since": since, "before": before, "after": after, "verdict": verdict})

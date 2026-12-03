@@ -212,7 +212,7 @@ def for_page(project: "str | Path", round_name: str) -> "dict[str, list[dict]]":
             continue
         for identifier, marks in entry["items"].items():
             for mark in marks:
-                told.setdefault(identifier, []).append({"text": f"{rule['text']}: {mark['text']}", **({"frame": mark["frame"]} if "frame" in mark else {})})
+                told.setdefault(identifier, []).append({"text": f"{rule['text'].rstrip(' .')}: {mark['text']}", **({"frame": mark["frame"]} if "frame" in mark else {})})
     return told
 
 
