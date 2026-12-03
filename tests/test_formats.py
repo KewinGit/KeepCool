@@ -193,6 +193,22 @@ SAMPLES = {
         "answer": {"rule": {"decision": "none"}, "problems": []},
         "answered": "2026-01-31T11:00:00Z",
     },
+    "style": {
+        "prompt": "flat colours, thick outline",
+        "negative": "photo, blurry",
+        "parameters": {"cfg": 6.5, "steps": 25},
+        "palette": ["#c0392b", "#f5e6c8"],
+    },
+    "recipe": {
+        "family": "potions",
+        "style": "flat",
+        "workflow": "text-to-image",
+        "subjects": [{"name": "red potion", "prompt": "a red potion in a glass bottle", "negative": "label", "style": "flat", "seeds": [4, 5], "parameters": {"steps": 40}}],
+        "seeds": {"from": 1, "count": 8},
+        "parameters": {"width": 1024, "height": 1024, "sampler": "dpmpp_2m", "scheduler": "karras", "denoise": 1, "checkpoint": "base.safetensors", "lora_strength": 0.8},
+        "nodes": {"lora_strength": {"title": "style lora", "input": "strength_model"}},
+        "models": ["flat-lora.safetensors"],
+    },
     "sources": {
         "items": [
             {
@@ -207,7 +223,7 @@ SAMPLES = {
 
 
 #: For each type a field may declare, a value that is not of that type.
-WRONG = {"string": 7, "integer": "7", "number": "7", "boolean": "yes", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
+WRONG = {"array or object": 7, "string": 7, "integer": "7", "number": "7", "boolean": "yes", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
 
 
 class Case(unittest.TestCase):
@@ -1005,6 +1021,113 @@ class ConfigRuleAfter(Case):
     def test_the_count_of_rounds_without_approval_is_held_to_the_same(self) -> None:
         self.put(self.stored("config", rounds_without_approval=0))
         self.refused("config", '"rounds_without_approval"', "at least 1")
+
+
+class StyleKind(Case):
+    def refuses_with(self, changes: dict, *words: str) -> None:
+        self.put(self.stored("style", **changes))
+        self.refused("style", *words)
+
+    def test_only_the_prompt_is_required(self) -> None:
+        self.put({"format": "keepcool/style", "version": 1, "prompt": "flat colours"})
+        self.assertEqual(formats.read(self.path, "style")["prompt"], "flat colours")
+
+    def test_the_parameters_are_held_to_what_each_may_be(self) -> None:
+        self.refuses_with({"parameters": {"steps": 0}}, '"steps"', "1 to 10000")
+        self.refuses_with({"parameters": {"width": 1000 + 1}}, '"width"', "multiple of 8")
+        self.refuses_with({"parameters": {"cfg": "high"}}, '"cfg"', "a number")
+        self.refuses_with({"parameters": {"denoise": 1.5}}, '"denoise"', "0 to 1")
+
+    def test_a_name_that_is_not_a_parameter_is_kept_when_its_value_is_one_value(self) -> None:
+        # The recipe that uses the style says which node it goes to; the style cannot know.
+        self.put(self.stored("style", parameters={"lora_strength": 0.8}))
+        self.assertEqual(formats.read(self.path, "style")["parameters"], {"lora_strength": 0.8})
+        self.refuses_with({"parameters": {"lora_strength": [1]}}, '"lora_strength"', "a text, a number or true or false")
+
+    def test_a_palette_is_a_list_of_colours_written_as_texts(self) -> None:
+        self.refuses_with({"palette": ["#fff", 3]}, '"palette"')
+        self.refuses_with({"palette": [""]}, '"palette"')
+
+
+class RecipeKind(Case):
+    def refuses_with(self, changes: dict, *words: str) -> str:
+        self.put(self.stored("recipe", **changes))
+        return self.refused("recipe", *words)
+
+    def subject(self, **changes: object) -> dict:
+        return {**SAMPLES["recipe"]["subjects"][0], **changes}
+
+    def test_seeds_may_be_a_list_or_a_first_and_a_count(self) -> None:
+        for seeds in ([0, 7, 2**64 - 1], {"from": 5, "count": 3}, {"from": 2**64 - 1, "count": 1}):
+            with self.subTest(seeds=seeds):
+                self.put(self.stored("recipe", seeds=seeds))
+                self.assertEqual(formats.read(self.path, "recipe")["seeds"], seeds)
+
+    def test_seeds_that_are_not_sound_are_refused(self) -> None:
+        for seeds, words in (
+            ([], "at least one seed"),
+            ([1, 1], "a seed twice"),
+            ([-1], "0 to"),
+            ([2**64], "0 to"),
+            ([1.5], "whole numbers"),
+            ([True], "whole numbers"),
+            (["1"], "whole numbers"),
+            ({"from": 1}, '"count"'),
+            ({"count": 2}, '"from"'),
+            ({"from": 1, "count": 0}, '"count"'),
+            ({"from": 1, "count": 1001}, '"count"'),
+            ({"from": -1, "count": 2}, '"from"'),
+            ({"from": 1, "count": 2, "to": 9}, '"to"'),
+            ({"from": 2**64 - 1, "count": 2}, "past the largest seed"),
+            (list(range(1001)), "at most 1000"),
+        ):
+            with self.subTest(seeds=seeds):
+                self.refuses_with({"seeds": seeds}, 'field "seeds"', words)
+
+    def test_a_subject_needs_a_name_and_a_prompt(self) -> None:
+        for change, words in (({"name": " "}, '"name"'), ({"prompt": ""}, '"prompt"'), ({"name": 4}, '"name"')):
+            with self.subTest(change=change):
+                self.refuses_with({"subjects": [self.subject(**change)]}, '"subjects"[0]', words)
+
+    def test_the_exceptions_of_a_subject_are_held_to_the_same_rules(self) -> None:
+        self.refuses_with({"subjects": [self.subject(negative=3)]}, '"negative"')
+        self.refuses_with({"subjects": [self.subject(style="")]}, '"style"')
+        self.refuses_with({"subjects": [self.subject(seeds=[])]}, '"subjects"[0]', "at least one seed")
+        self.refuses_with({"subjects": [self.subject(parameters={"steps": 99999})]}, '"subjects"[0]', '"steps"')
+        self.refuses_with({"subjects": [self.subject(parameters={"mystery": 1})]}, '"subjects"[0]', '"mystery"', "no node of the recipe is linked")
+
+    def test_a_subject_with_no_seeds_of_its_own_needs_those_of_the_recipe(self) -> None:
+        document = self.stored("recipe", subjects=[self.subject(), {k: v for k, v in self.subject(name="blue potion").items() if k != "seeds"}])
+        del document["seeds"]
+        self.put(document)
+        self.refused("recipe", '"subjects"[1]', "no seeds")
+
+    def test_no_subjects_or_the_same_name_twice_is_refused(self) -> None:
+        self.refuses_with({"subjects": []}, "at least one subject")
+        message = self.refuses_with({"subjects": [self.subject(), self.subject(name=" Red Potion ")]}, "used twice", '"subjects"[0] and "subjects"[1]')
+        self.assertIn("red potion", message)
+
+    def test_the_parameters_of_the_recipe_may_name_only_the_nodes_it_links(self) -> None:
+        self.refuses_with({"parameters": {"mystery": 1}}, '"mystery"', "no node of the recipe is linked")
+        self.refuses_with({"parameters": {"width": 100}}, '"width"')
+
+    def test_a_linked_node_has_a_title_and_an_input(self) -> None:
+        for link in ({"title": "x"}, {"input": "y"}, {"title": "", "input": "y"}, "x", {"title": "x", "input": 3}):
+            with self.subTest(link=link):
+                self.refuses_with({"nodes": {"lora_strength": link}}, 'field "nodes"', '"lora_strength"')
+
+    def test_the_family_and_the_workflow_are_names(self) -> None:
+        self.refuses_with({"family": " "}, '"family"')
+        self.refuses_with({"workflow": ""}, '"workflow"')
+        self.refuses_with({"style": ""}, '"style"')
+
+    def test_the_models_are_file_names(self) -> None:
+        self.refuses_with({"models": ["a.safetensors", 3]}, '"models"')
+
+    def test_a_recipe_without_the_optional_fields_is_read(self) -> None:
+        document = {"format": "keepcool/recipe", "version": 1, "family": "potions", "workflow": "text-to-image", "seeds": [1], "subjects": [{"name": "x", "prompt": "y"}]}
+        self.put(document)
+        self.assertEqual(formats.read(self.path, "recipe")["subjects"], [{"name": "x", "prompt": "y"}])
 
 
 if __name__ == "__main__":

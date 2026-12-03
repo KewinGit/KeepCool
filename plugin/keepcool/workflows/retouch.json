@@ -1,0 +1,149 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "sd_xl_base_1.0.safetensors"
+    },
+    "_meta": {
+      "title": "checkpoint"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "a picture",
+      "clip": [
+        "1",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "prompt"
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "",
+      "clip": [
+        "1",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "negative"
+    }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "retouch-input.png"
+    },
+    "_meta": {
+      "title": "image"
+    }
+  },
+  "5": {
+    "class_type": "LoadImageMask",
+    "inputs": {
+      "image": "retouch-input.png",
+      "channel": "alpha"
+    },
+    "_meta": {
+      "title": "mask",
+      "note": "The white part of the mask, or for the alpha channel the part that was erased, is what is drawn again. Give 'image' and 'mask' the same file to use the erased part of the picture itself, or another file and 'channel' red, green or blue for a black and white mask."
+    }
+  },
+  "6": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": [
+        "4",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    },
+    "_meta": {
+      "title": "encode"
+    }
+  },
+  "7": {
+    "class_type": "SetLatentNoiseMask",
+    "inputs": {
+      "samples": [
+        "6",
+        0
+      ],
+      "mask": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "noise-mask",
+      "note": "SetLatentNoiseMask and not VAEEncodeForInpaint: the second blanks the masked part before it is encoded, so the picture keeps nothing there and denoise must stay at 1. This one starts from the picture as it is and lets denoise say how far the masked part may move from it, which is what a retouch is. The cost: with a low denoise the result stays close to the old colours, and a part to replace entirely needs a denoise near 1."
+    }
+  },
+  "8": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "seed": 0,
+      "steps": 30,
+      "cfg": 7,
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "positive": [
+        "2",
+        0
+      ],
+      "negative": [
+        "3",
+        0
+      ],
+      "latent_image": [
+        "7",
+        0
+      ],
+      "denoise": 0.6
+    },
+    "_meta": {
+      "title": "sampler"
+    }
+  },
+  "9": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "8",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    },
+    "_meta": {
+      "title": "decode"
+    }
+  },
+  "10": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "9",
+        0
+      ],
+      "filename_prefix": "keepcool"
+    },
+    "_meta": {
+      "title": "save"
+    }
+  }
+}

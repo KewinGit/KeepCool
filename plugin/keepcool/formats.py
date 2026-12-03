@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -71,9 +72,10 @@ _TYPES: dict[str, Callable[[Any], bool]] = {
     "array": lambda v: isinstance(v, list),
     "null": lambda v: v is None,
     "timestamp": _is_timestamp,  # after "string": a value is named by the first type that fits it
+    "array or object": lambda v: isinstance(v, (list, dict)),  # last: a list or an object is named by its own type
 }
 
-_EXPECTED = {"timestamp": "a UTC time like 2026-01-31T09:30:00Z"}
+_EXPECTED = {"timestamp": "a UTC time like 2026-01-31T09:30:00Z", "array or object": "an array or an object"}
 
 
 class FormatError(ValueError):
@@ -642,6 +644,154 @@ def proposal_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+# Styles and recipes
+
+#: The parameters of a picture that a style, a recipe or a subject may set by name, and the sizes that are taken for sane.
+PARAMETER_NAMES = ("width", "height", "steps", "cfg", "sampler", "scheduler", "denoise", "checkpoint", "image", "mask")
+SMALLEST_SIDE, LARGEST_SIDE, SIDE_MULTIPLE = 64, 8192, 8
+MOST_STEPS = 10_000
+MOST_CFG = 100
+LARGEST_SEED = 2**64 - 1
+MOST_SEEDS = 1000
+
+
+def _number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def parameter_problem(name: str, value: Any) -> "str | None":
+    """What is wrong with the value of one parameter, in words, or None. A name that is not in PARAMETER_NAMES names an input of a node
+    that the recipe links, and takes any single value: a text, a number or true or false."""
+    seen = f'"{name}" must be %s, found {_show(value)}'
+    if name in ("width", "height"):
+        if type(value) is not int or not SMALLEST_SIDE <= value <= LARGEST_SIDE or value % SIDE_MULTIPLE:
+            return seen % f"a whole number of pixels from {SMALLEST_SIDE} to {LARGEST_SIDE}, a multiple of {SIDE_MULTIPLE}"
+    elif name == "steps":
+        if type(value) is not int or not 1 <= value <= MOST_STEPS:
+            return seen % f"a whole number from 1 to {MOST_STEPS}"
+    elif name == "cfg":
+        if not _number(value) or not 0 <= value <= MOST_CFG:
+            return seen % f"a number from 0 to {MOST_CFG}"
+    elif name == "denoise":
+        if not _number(value) or not 0 <= value <= 1:
+            return seen % "a number from 0 to 1"
+    elif name in PARAMETER_NAMES:
+        if not _has_text(value):
+            return seen % "a text with something in it"
+    elif not (_number(value) or isinstance(value, (str, bool))):
+        return seen % "a text, a number or true or false"
+    return None
+
+
+def parameters_problems(parameters: Any, where: str, nodes: "dict | None" = None) -> list[str]:
+    """What is wrong with the parameters of a style, a recipe or a subject: an object of names with sound values.
+
+    Where the nodes that the recipe links are known (nodes is given), a name that is neither a parameter nor one of them is a problem.
+    """
+    if not isinstance(parameters, dict):
+        return [f"{where} must be an object, found {_spell(parameters)}"]
+    problems = []
+    for name, value in parameters.items():
+        if nodes is not None and name not in PARAMETER_NAMES and name not in nodes:
+            problems.append(f'{where}: "{name}" is not a parameter ({", ".join(PARAMETER_NAMES)}) and no node of the recipe is linked under that name in "nodes"')
+            continue
+        problem = parameter_problem(name, value)
+        if problem:
+            problems.append(f"{where}: {problem}")
+    return problems
+
+
+def seeds_problems(seeds: Any, where: str) -> list[str]:
+    """Seeds are a list of whole numbers, none twice, or {"from": first, "count": how many}."""
+    if isinstance(seeds, list):
+        if not seeds:
+            return [f"{where} must have at least one seed"]
+        if len(seeds) > MOST_SEEDS:
+            return [f"{where} has {len(seeds)} seeds, at most {MOST_SEEDS}"]
+        bad = [seed for seed in seeds if type(seed) is not int or not 0 <= seed <= LARGEST_SEED]
+        if bad:
+            return [f"{where} must be whole numbers from 0 to {LARGEST_SEED}, found {_show(bad[0])}"]
+        if len(set(seeds)) != len(seeds):
+            return [f"{where} has a seed twice"]
+        return []
+    if not isinstance(seeds, dict):
+        return [f'{where} must be a list of seeds or {{"from": 1, "count": 8}}, found {_spell(seeds)}']
+    problems = [f'{where} has "{name}", which is not "from" or "count"' for name in seeds if name not in ("from", "count")]
+    first, count = seeds.get("from"), seeds.get("count")
+    if type(first) is not int or not 0 <= first <= LARGEST_SEED:
+        problems.append(f'{where} needs a "from": the first seed, a whole number from 0 to {LARGEST_SEED}, found {_show(first)}')
+    if type(count) is not int or not 1 <= count <= MOST_SEEDS:
+        problems.append(f'{where} needs a "count": how many seeds, a whole number from 1 to {MOST_SEEDS}, found {_show(count)}')
+    if not problems and first + count - 1 > LARGEST_SEED:
+        problems.append(f"{where} goes past the largest seed, {LARGEST_SEED}")
+    return problems
+
+
+def _linked_problems(nodes: Any) -> list[str]:
+    """The nodes a recipe links by title: each name has the title of a node and the input of it that the name sets."""
+    if not isinstance(nodes, dict):
+        return [f'field "nodes" must be an object, found {_spell(nodes)}']
+    problems = []
+    for name, link in nodes.items():
+        if not isinstance(link, dict) or not _has_text(link.get("title")) or not _has_text(link.get("input")):
+            problems.append(f'field "nodes": "{name}" must be {{"title": the title of a node, "input": the name of an input of it}}, found {_show(link)}')
+    return problems
+
+
+def style_problem(document: dict) -> "str | None":
+    """A style has the words it adds to a prompt, and may add words to the negative, parameters and a palette."""
+    problems = parameters_problems(document["parameters"], 'field "parameters"') if "parameters" in document else []
+    if "palette" in document and not all(_has_text(colour) for colour in document["palette"]):
+        problems.append(f'field "palette" must be a list of colours written as texts, found {_show(document["palette"])}')
+    return "; ".join(problems) or None
+
+
+def _subject_problems(position: int, subject: dict, nodes: dict) -> list[str]:
+    where = f'"subjects"[{position}]'
+    problems = [f'{where}: field "{name}" is missing or is not a text with something in it' for name in ("name", "prompt") if not _has_text(subject.get(name))]
+    if "negative" in subject and not isinstance(subject["negative"], str):
+        problems.append(f'{where}: field "negative" must be a text, found {_spell(subject["negative"])}')
+    if "style" in subject and not _has_text(subject["style"]):
+        problems.append(f'{where}: field "style" must be the name of a style, found {_show(subject["style"])}')
+    if "seeds" in subject:
+        problems += seeds_problems(subject["seeds"], f'{where}: field "seeds"')
+    if "parameters" in subject:
+        problems += parameters_problems(subject["parameters"], f'{where}: field "parameters"', nodes)
+    return problems
+
+
+def recipe_problem(document: dict) -> "str | None":
+    """A recipe says its family and workflow, and has subjects that are whole, no name twice, and seeds for each of them."""
+    problems = [f'field "{name}" must be a text with something in it' for name in ("family", "workflow") if not _has_text(document[name])]
+    if "style" in document and not _has_text(document["style"]):
+        problems.append(f'field "style" must be the name of a style, found {_show(document["style"])}')
+    nodes = document.get("nodes", {})
+    if "nodes" in document:
+        problems += _linked_problems(nodes)
+        nodes = nodes if isinstance(nodes, dict) else {}
+    if "parameters" in document:
+        problems += parameters_problems(document["parameters"], 'field "parameters"', nodes)
+    if "seeds" in document:
+        problems += seeds_problems(document["seeds"], 'field "seeds"')
+    if "models" in document and not all(_has_text(name) for name in document["models"]):
+        problems.append(f'field "models" must be a list of file names, found {_show(document["models"])}')
+    if not document["subjects"]:
+        problems.append('field "subjects" needs at least one subject')
+    names: "dict[Any, list[int]]" = {}
+    for position, subject in enumerate(document["subjects"]):
+        problems += _subject_problems(position, subject, nodes)
+        if _has_text(subject.get("name")):
+            names.setdefault(subject["name"].strip().casefold(), []).append(position)
+        if "seeds" not in subject and "seeds" not in document:
+            problems.append(f'"subjects"[{position}]: no seeds: the subject or the recipe needs "seeds"')
+    problems += [
+        f'subject {_show(document["subjects"][places[0]]["name"])} is used {"twice" if len(places) == 2 else f"{len(places)} times"}, in ' + " and ".join(f'"subjects"[{place}]' for place in places)
+        for places in names.values()
+        if len(places) > 1
+    ]
+    return "; ".join(problems) or None
+
+
 KINDS: dict[str, Kind] = {
     kind.name: kind
     for kind in (
@@ -776,6 +926,18 @@ KINDS: dict[str, Kind] = {
             optional={"created": "timestamp", "updated": "timestamp", "expires": "timestamp"},
             choices={"state": PAGE_STATES},
             check=_local_address,
+        ),
+        # keepcool/styles/<name>.json in the project: the words, the negative words, the parameters and the palette of a style.
+        Kind("style", 1, required={"prompt": "string"}, optional={"negative": "string", "parameters": "object", "palette": "array"}, check=style_problem),
+        # keepcool/recipes/<name>.json in the project: what to draw. The family, the style and the workflow it uses, the subjects
+        # (each may differ from the recipe), the seeds, the parameters, the nodes of the workflow it links by title, the models.
+        Kind(
+            "recipe",
+            1,
+            required={"family": "string", "workflow": "string", "subjects": "array"},
+            optional={"style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array"},
+            object_lists=("subjects",),
+            check=recipe_problem,
         ),
         # The list a project command may write next to its images: subject, family, frames with their durations, scene.
         Kind("sources", 1, required={"items": "array"}, object_lists=("items",)),
