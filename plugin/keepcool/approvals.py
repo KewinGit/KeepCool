@@ -49,7 +49,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import formats, rounds, trust
+from . import formats, locks, rounds, trust
 
 #: A product.json larger than this is not read.
 _LONGEST_PRODUCT = 1_000_000
@@ -164,7 +164,7 @@ def store(project: "str | Path", round_name: str) -> dict:
         raise ApprovalError(f'{folder / "round.json"} is the round "{document["round"]}", not "{round_name}".')
     registry = _registry_path(project)
     registry.parent.mkdir(parents=True, exist_ok=True)
-    with trust._alone(registry):
+    with locks.alone(registry):
         _clear_stages(root)
         found = _load(project)
         done = {(entry["round"], entry["item"]): entry["id"] for entry in found["approved"]}
@@ -383,7 +383,7 @@ def carry(project: "str | Path", ids: "list[str]", allowed: "Callable[[dict], bo
             answer["problems"].append({"id": identifier, "problem": str(error)})
     if products:
         registry = _registry_path(project)
-        with trust._alone(registry):
+        with locks.alone(registry):
             found = _load(project)
             for entry in found["approved"]:
                 if entry["id"] in products:

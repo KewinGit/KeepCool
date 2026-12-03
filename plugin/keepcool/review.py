@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import formats, pages, rounds, scenes, trust, votes
+from . import formats, locks, pages, rounds, scenes, trust, votes
 from .votes import VotesError
 
 #: How long open_page waits for the server to say where the page is, before it gives up and stops it.
@@ -253,7 +253,7 @@ def collect(project: "str | Path", home: "str | Path | None" = None) -> dict:
     for entry in waiting(project, home):
         path = home / "pages" / f"{entry['page']}.json"
         try:
-            with trust._alone(path):
+            with locks.alone(path):
                 document = formats.read(path, "page")
                 if document["state"] != "sent":
                     continue  # another collector has been here
