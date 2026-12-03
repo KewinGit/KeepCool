@@ -190,7 +190,8 @@ class Building(Case):
                 _, notes = self.build()
                 shown = self.view()["evidence"][2]
                 self.assertEqual((shown["kept"], "file" in shown), ("none", False))
-                self.assertTrue(any("plants-02/blue-flower-1" in note for note in notes), notes)
+                if os.name == "nt" or "\\" not in name:  # elsewhere a backslash is a letter like the others, and that name is one of a file that is not there
+                    self.assertTrue(any("plants-02/blue-flower-1" in note for note in notes), notes)
                 self.assertEqual([path for path in (self.page_folder / "evidence").rglob("*") if path.is_file() and path.read_bytes() == secret.read_bytes()], [])
 
     def test_frames_that_leave_their_folder_or_have_no_sound_duration_are_left_out_and_told(self) -> None:

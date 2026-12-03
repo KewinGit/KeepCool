@@ -707,6 +707,8 @@ def stop(home: "str | Path | None" = None) -> dict:
         time.sleep(0.1)
     if process_began(record["pid"]) == record["began"]:
         raise ServerError(f"The server (process {record['pid']}) is still there {STOP_WAIT_S:g} seconds after it was told to end.")
+    while _listening(comfy) and time.monotonic() < end:  # its last threads may hold the port a moment longer, and a start right after would take it for a server that answers
+        time.sleep(0.1)
     _forget(home, record["pid"])
     return {"stopped": True, "pid": record["pid"], "address": record["address"]}
 
