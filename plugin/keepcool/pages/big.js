@@ -2,7 +2,8 @@
 what is almost right. It opens over the page and goes from one item to the next. */
 
 import { chipRow, h, icon, justLongPressed } from './kit.js';
-import { durationsOf, Player, Screen, soundButton } from './motion.js';
+import { Player, Screen, soundButton } from './motion.js';
+import { PlaceScreen } from './place.js';
 
 /**
  * Opens the large view.
@@ -99,19 +100,18 @@ export function openBig({ items, index, frame = 0, draw = false, page }) {
 
   function placeView() {
     const place = page.places[item().id];
-    const shown = place.frames ? motionView('place', { ...item(), file: place.file, frames: place.frames }) : stillView('place', { ...item(), file: place.file, frames: null });
-    if (place.text) shown.controls.unshift(h('p', { class: 'mut small' }, place.text));
-    return shown;
+    const screen = new PlaceScreen(item(), place);
+    const frames = PlaceScreen.framesOf(item(), place);
+    return frames.length > 1 ? motionView('place', screen, frames) : stillView('place', screen);
   }
 
-  function stillView(name, what = item()) {
-    const screen = new Screen(what);
+  function stillView(name, screen = new Screen(item())) {
     const text = h('p', { class: 'mut small' });
     return {
-      element: screen.element, controls: name === 'place' ? [] : [text], ready: screen.ready,
+      element: screen.element, controls: [text], ready: screen.ready,
       fit(x, y) {
         screen.fit(...(name === 'real' ? [screen.width, screen.height, 1] : [x, y]));
-        text.textContent = name === 'real' ? words.sizeReal(screen.width, screen.height) : words.sizeBig(screen.width, screen.height, screen.scale);
+        text.textContent = name === 'place' ? words.sizePlace(screen.scale) : name === 'real' ? words.sizeReal(screen.width, screen.height) : words.sizeBig(screen.width, screen.height, screen.scale);
       },
       pause() {}, end() {}, frame: () => null,
     };
@@ -129,9 +129,8 @@ export function openBig({ items, index, frame = 0, draw = false, page }) {
   }
 
   /** Frames that play, with the buttons to stop them, slow them down and go through them. */
-  function motionView(name, what = item()) {
-    const screen = new Screen(what);
-    const durations = durationsOf(what);
+  function motionView(name, screen = new Screen(item()), frames = item().frames) {
+    const durations = frames.map(({ ms }) => ms);
     const sides = name === 'big' && durations.length > 1 ? [-1, 0, 1].map(() => new Screen(item())) : [];
     const captions = sides.map(() => h('figcaption', {}));
     const trio = h('div', { class: 'trio' }, sides.map((side, i) => h('figure', { class: i === 1 ? 'cur' : '' }, side.element, captions[i])));
@@ -156,13 +155,18 @@ export function openBig({ items, index, frame = 0, draw = false, page }) {
       page.setFlag(item().id, player.index, page.flags(item().id)[player.index] === undefined ? '' : undefined);
       player.show(player.index);
     });
-    const playButton = h('button', { type: 'button', class: 'btn', onclick: () => { if (player.playing) player.pause(); else player.play(); paintPlay(); } });
+    let wanted = !drawing;  // playing is what it does by itself, until somebody stops it, even before the frames are there
+    const playButton = h('button', { type: 'button', class: 'btn', onclick: () => {
+      wanted = !wanted;
+      if (wanted) player.play(); else player.pause();
+      paintPlay();
+    } });
     const paintPlay = () => {
-      playButton.replaceChildren(icon(player.playing ? 'pause' : 'play'));
-      playButton.setAttribute('aria-label', player.playing ? words.pause : words.play);
+      playButton.replaceChildren(icon(wanted ? 'pause' : 'play'));
+      playButton.setAttribute('aria-label', wanted ? words.pause : words.play);
       paint();
     };
-    const step = (by) => () => { player.step(by); paintPlay(); };
+    const step = (by) => () => { wanted = false; player.step(by); paintPlay(); };
     const speeds = [[1, '1×'], [0.5, '½'], [0.25, '¼']].map(([speed, name2]) => h('button', {
       type: 'button', class: 'btn', 'aria-pressed': String(speed === 1),
       onclick: (event) => { player.speed = speed; for (const other of speeds) other.setAttribute('aria-pressed', String(other === event.currentTarget)); },
@@ -171,17 +175,17 @@ export function openBig({ items, index, frame = 0, draw = false, page }) {
       h('button', { type: 'button', class: 'btn', 'aria-label': words.previous, onclick: step(-1) }, icon('previous')), playButton,
       h('button', { type: 'button', class: 'btn', 'aria-label': words.next, onclick: step(1) }, icon('next')), speeds);
     return {
-      element: screen.element, controls: [bar, info, sides.length ? trio : '', page.setFlag ? flag : ''].filter(Boolean),
+      element: screen.element, controls: [bar, info, sides.length ? trio : '', name === 'place' ? '' : flag].filter(Boolean),
       ready: Promise.all([screen.ready, ...sides.map((side) => side.ready)]).then(() => {
         player.seek(player.index);
-        if (!drawing) player.play();
+        if (wanted) player.play();
         paintPlay();
       }),
       fit(x, y) {
         screen.fit(...(name === 'real' ? [screen.width, screen.height, 1] : [x, y]));
         for (const side of sides) side.fit(Math.min(110, stage.clientWidth / 4), 90, 2);
       },
-      pause() { player.pause(); paintPlay(); },
+      pause() { wanted = false; player.pause(); paintPlay(); },
       end() { player.pause(); },
       frame: () => player.index,
     };

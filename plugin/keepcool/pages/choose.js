@@ -1,8 +1,9 @@
 /* The "choose" round, in two steps: first what is liked and what is not, then the approved ones among the liked. */
 
 import { chipRow, h, icon, longPress } from './kit.js';
-import { durationsOf, Player, Screen, soundButton } from './motion.js';
+import { Player, Screen, soundButton } from './motion.js';
 import { checksOf, noteField, redoneSection } from './page.js';
+import { PlaceScreen } from './place.js';
 
 /** One tap likes, two reject, three nothing. A tap on an "almost" starts again from like. */
 const NEXT = { like: 'reject', reject: null };
@@ -120,7 +121,7 @@ export function buildChoose(page, main) {
       h('div', { class: 'pcap' }, h('span', {}, h('b', {}, item.name), item.variant ? ` · ${item.variant}` : ''), state));
     const place = (page.data.places || {})[item.id];
     if (place) {
-      const shown = pictureOf({ ...item, file: place.file, frames: place.frames || null, type: place.frames ? 'animation' : 'image' });
+      const shown = moving(new PlaceScreen(item, place), PlaceScreen.framesOf(item, place));
       tile.append(h('div', { class: 'lbl' }, words.place), h('div', { class: 'strip' }, shown.element));
       pickers.push({ picture: shown, box: tile.querySelector('.strip') });
     }
@@ -143,9 +144,13 @@ export function buildChoose(page, main) {
       // The button that plays lies over the tile, not inside it: a button cannot hold another one.
       return { element: '', over: h('span', { class: 'soundin' }, soundButton(item, words)), fit() {}, end() {} };
     }
-    const screen = new Screen(item);
-    if (!item.frames) return { element: screen.element, fit: (x, y) => screen.fit(x, y), end() {} };
-    const player = new Player(durationsOf(item), (i) => screen.show(i));
+    return moving(new Screen(item), item.frames || []);
+  }
+
+  /** The same, for a screen that may have frames to play while it can be seen. */
+  function moving(screen, frames) {
+    if (frames.length < 2) return { element: screen.element, fit: (x, y) => screen.fit(x, y), end() {} };
+    const player = new Player(frames.map(({ ms }) => ms), (i) => screen.show(i));
     const seen = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) player.play(); else player.pause(); }, { rootMargin: '100px' });
     seen.observe(screen.element);
     return { element: screen.element, fit: (x, y) => screen.fit(x, y), end() { seen.disconnect(); player.pause(); } };

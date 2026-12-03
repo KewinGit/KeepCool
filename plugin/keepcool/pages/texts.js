@@ -13,6 +13,7 @@ const ENGLISH = {
   tries: (n) => n === 1 ? '1 try' : `${n} tries`, seed: (n) => `seed ${n}`, try: (n) => `try ${n}`,
   of: (i, n) => `${i} of ${n}`,
   sizeBig: (w, h, k) => k > 1 ? `${w} × ${h} px, enlarged ${k} times without blur.` : `${w} × ${h} px.`,
+  sizePlace: (k) => k > 1 ? `Next to what exists already, enlarged ${k} times without blur.` : 'Next to what exists already, as large as it really is.',
   sizeReal: (w, h) => `Real size: ${w} × ${h} px. This is how it is seen.`,
   before: 'before', now: 'now', after: 'after',
   roundDetails: 'About this round', reset: 'Clear my choices', resetAsk: 'Clear every choice made on this page?', resetYes: 'Clear', cancel: 'Cancel',
@@ -48,6 +49,11 @@ const ENGLISH = {
   cancelledTitle: 'This page was closed', cancelledLead: 'It no longer takes answers. Ask Claude for a new one.',
   noServer: 'This page cannot reach its server. Check that it is still running and reload.',
   sendFailed: 'It could not be sent. Nothing is lost: try again.', reload: 'Reload',
+  trustTitle: 'Commands to approve', trustLead: 'This project asks to run these commands on your machine. Read each one whole.',
+  trustFolder: 'Project folder', trustLimit: 'A yes is for the line you see. It does not cover what the scripts it starts contain: if the project is not yours, read them first.',
+  trustApprove: 'Approve', trustReject: 'Reject', trustRunsIn: 'Runs in', trustUsedBy: 'Used by',
+  trustCount: (yes, no, left) => `${yes} approved · ${no} rejected · ${left} to decide`, trustAsk: 'Send these decisions?',
+  trustSent: 'Sent. The decisions are kept on this machine.', trustApproved: 'Approved', trustRejected: 'Rejected: it will not run', trustUndecided: 'Not decided: it will not run',
 };
 
 const ITALIAN = {
@@ -63,6 +69,7 @@ const ITALIAN = {
   tries: (n) => n === 1 ? '1 variante' : `${n} varianti`, seed: (n) => `seme ${n}`, try: (n) => `variante ${n}`,
   of: (i, n) => `${i} di ${n}`,
   sizeBig: (w, h, k) => k > 1 ? `${w} × ${h} px, ingrandita ${k} volte senza sfocatura.` : `${w} × ${h} px.`,
+  sizePlace: (k) => k > 1 ? `Accanto a quello che esiste già, ingrandita ${k} volte senza sfocatura.` : 'Accanto a quello che esiste già, a grandezza reale.',
   sizeReal: (w, h) => `Dimensione reale: ${w} × ${h} px. Così la si vede.`,
   before: 'prima', now: 'ora', after: 'dopo',
   roundDetails: 'Dettagli del giro', reset: 'Azzera', resetAsk: 'Azzerare tutte le scelte fatte in questa pagina?', resetYes: 'Azzera', cancel: 'Annulla',
@@ -98,6 +105,11 @@ const ITALIAN = {
   cancelledTitle: 'Questa pagina è stata chiusa', cancelledLead: 'Non accetta più risposte. Chiedine una nuova a Claude.',
   noServer: 'Questa pagina non raggiunge il suo server. Controlla che sia ancora acceso e ricarica.',
   sendFailed: 'L\'invio non è riuscito. Non si è perso niente: riprova.', reload: 'Ricarica',
+  trustTitle: 'Comandi da approvare', trustLead: 'Questo progetto chiede di lanciare questi comandi sulla tua macchina. Leggili per intero.',
+  trustFolder: 'Cartella del progetto', trustLimit: 'Il sì vale per la riga che vedi. Non copre il contenuto degli script che lancia: se il progetto non è tuo, leggili prima.',
+  trustApprove: 'Approva', trustReject: 'Rifiuta', trustRunsIn: 'Parte da', trustUsedBy: 'Lo usa',
+  trustCount: (yes, no, left) => `${yes} ${yes === 1 ? 'approvato' : 'approvati'} · ${no} ${no === 1 ? 'rifiutato' : 'rifiutati'} · ${left} da decidere`, trustAsk: 'Inviare queste decisioni?',
+  trustSent: 'Inviato. Le decisioni restano su questa macchina.', trustApproved: 'Approvato', trustRejected: 'Rifiutato: non parte', trustUndecided: 'Non deciso: non parte',
 };
 
 export const TEXTS = { en: ENGLISH, it: ITALIAN };

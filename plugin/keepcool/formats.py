@@ -106,6 +106,11 @@ class Kind:
 
 ROUND_KINDS = ("explore", "choose", "verdict")
 
+#: image: a still picture with a point and a scale. row: between pictures that exist already. command: drawn by
+#: a command of the project.
+SCENE_TYPES = ("image", "row", "command")
+SCENE_ANCHORS = ("bottom", "center", "top-left")
+
 #: open: waiting for the person. sent: answered, the answers are waiting to be collected.
 #: collected: the answers went into the project. expired and cancelled: closed with no answer.
 PAGE_STATES = ("open", "sent", "collected", "expired", "cancelled")
@@ -142,6 +147,7 @@ KINDS: dict[str, Kind] = {
                 "models": "array",
                 "commands": "object",
                 "sources": "object",
+                "scenes": "object",
                 "pages": "object",
                 "thumbnails": "boolean",
                 "rounds_without_approval": "integer",
@@ -149,8 +155,35 @@ KINDS: dict[str, Kind] = {
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
         Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array"}, object_lists=("projects",)),
+        # approved.json in the user's .keepcool folder: the commands of projects that a person has said yes or no to.
+        Kind("approved", 1, required={"commands": "array"}, object_lists=("commands",)),
+        # data.json next to the page where commands are approved: the commands, with what each is for.
+        Kind(
+            "trustview",
+            1,
+            required={"title": "string", "project": "string", "folder": "string", "language": "string", "commands": "array"},
+            object_lists=("commands",),
+        ),
         # keepcool/rules.json in the project: the only source of the rules.
         Kind("rules", 1, required={"rules": "array"}, object_lists=("rules",)),
+        # keepcool/scenes/<name>.json in the project: where an item is seen next to the graphics that exist already.
+        Kind(
+            "scene",
+            1,
+            required={"type": "string"},
+            optional={
+                "file": "string",
+                "x": "number",
+                "y": "number",
+                "scale": "number",
+                "anchor": "string",
+                "files": "array",
+                "position": "integer",
+                "gap": "integer",
+                "command": "string",
+            },
+            choices={"type": SCENE_TYPES, "anchor": SCENE_ANCHORS},
+        ),
         # keepcool/rounds/<round>/round.json in the project, outside git: what is shown and where each item comes from.
         Kind(
             "round",

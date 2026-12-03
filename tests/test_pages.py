@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from keepcool import formats, pages, rounds, votes
+from keepcool import formats, pages, rounds, scenes, votes
 from keepcool.pageserver import PageServer
 
 from .pictures_for_tests import BLUE, GREEN, RED, png, wav
@@ -296,6 +296,75 @@ class Choose(Case):
         page = self.open()
         self.assertEqual(page.locator("h1").text_content(), document["title"])
         self.assertNotEqual(page.title(), "broken")
+
+
+class InPlace(Case):
+    """Three forms of scene: a point in a picture, a row, and something the project drew."""
+
+    def configure(self) -> None:
+        (self.project / "art2").mkdir()
+        (self.project / "art2" / "meadow.png").write_bytes(png(GREEN, 1200, 700))
+        (self.project / "art2" / "ring.png").write_bytes(png(BLUE, 10, 10))
+        formats.write(self.project / "keepcool" / "scenes" / "meadow.json", "scene", {"type": "image", "file": "art2/meadow.png", "x": 1000, "y": 600, "scale": 2})
+        formats.write(self.project / "keepcool" / "scenes" / "belt.json", "scene", {"type": "row", "files": ["art2/ring.png", "art2/ring.png"], "position": 1, "gap": 2})
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"scenes": {"plants": "belt"}})
+
+    def build(self) -> None:
+        document = rounds.read(self.folder)
+        for item in document["items"]:
+            if item["id"] in ("red-flower-1", "sway"):
+                item["scene"] = "meadow"
+        formats.write(self.folder / "round.json", "round", document)
+        (self.folder / "drawn.png").write_bytes(png(BLUE, 40, 30))
+        places = scenes.places(self.project, self.folder)
+        places["red-flower-3"] = {"type": "drawn", "file": "drawn.png"}
+        pages.build(self.project, self.folder, title="Garden plants", places=places)
+
+    def colours(self, page: Any) -> "list[str]":
+        """The colours along the middle of what the large view shows, one after the other."""
+        page.locator(".stage canvas.px").wait_for()
+        page.wait_for_timeout(100)
+        return page.locator(".stage .screen").evaluate(
+            """e => { const row = e.getContext('2d').getImageData(0, e.height - 4, e.width, 1).data, seen = [];
+                for (let i = 0; i < row.length; i += 4) { const c = row.slice(i, i + 4).join(); if (seen[seen.length - 1] !== c) seen.push(c); }
+                return seen; }"""
+        )
+
+    def test_the_three_forms_at_their_real_size(self) -> None:
+        red, blue, clear = "255,0,0,255", "0,0,255,255", "0,0,0,0"
+        for name, size in SIZES:
+            with self.subTest(name):
+                page = self.open(size)
+                page.locator('.tile[data-id="red-flower-1"] .exp').click()
+                page.locator(".tabs button", has_text="In its place").click()
+                width, height, shown = page.locator(".stage .screen").evaluate("e => [e.width, e.height, e.offsetWidth]")
+                self.assertLess(max(width - size["viewport"]["width"], height - size["viewport"]["height"]), 0)
+                self.assertEqual(width, shown, "as large as it really is: a part of the scene, not the whole made small")
+                self.assertIn("as large as it really is", page.locator(".ctrls").text_content())
+                middle = page.locator(".stage .screen").evaluate("e => { const d = e.getContext('2d').getImageData(0, 0, e.width, e.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] === 255) n++; return n; }")
+                self.assertEqual(middle, 32 * 32, "sixteen pixels drawn twice as large, all inside what is seen")
+                page.keyboard.press("ArrowRight")
+                self.assertEqual(self.colours(page), [blue, clear, red, clear, blue])
+                page.keyboard.press("ArrowRight")
+                self.assertEqual(self.colours(page), [blue])
+                page.keyboard.press("Escape")
+                page.locator('.tile[data-id="sway"] .exp').click()
+                page.locator(".tabs button", has_text="In its place").click()
+                page.locator(".pb .btn").nth(1).click()
+                seen = set()
+                for _ in range(3):
+                    page.locator(".pb .btn").nth(2).click()
+                    seen.add(page.locator(".stage .screen").evaluate("e => { const d = e.getContext('2d').getImageData(0, 0, e.width, e.height).data; return [d.some((v, i) => i % 4 === 0 && v === 255), d.some((v, i) => i % 4 === 2 && v === 255)].join(); }"))
+                self.assertEqual(seen, {"true,false", "false,false", "false,true"}, "red, green and blue, each in the meadow")
+                page.keyboard.press("Escape")
+
+    def test_the_second_step_shows_it_in_its_place(self) -> None:
+        page = self.open(PHONE)
+        page.locator('.tile[data-id="red-flower-2"] .pic').click()
+        page.locator('.tile[data-id="rustle"] .pic').click(position={"x": 10, "y": 60})
+        page.locator(".bar-actions .primary").click()
+        self.assertEqual(page.locator(".strip canvas.px").count(), 1)
+        self.no_sideways_scroll(page)
 
 
 class Italian(Case):

@@ -22,6 +22,7 @@ SAMPLES = {
         "models": [],
         "commands": {"draw": {"run": ["python", "tools/draw.py", "{out}"]}},
         "sources": {"potions": {"folder": "art/potions", "family": "potions"}},
+        "scenes": {"potions": "belt"},
         "pages": {"language": "en"},
         "thumbnails": True,
         "rounds_without_approval": 3,
@@ -31,7 +32,21 @@ SAMPLES = {
         "load": {"wait_above_gpu_percent": 60},
         "projects": [{"path": "/work/game", "models": []}],
     },
+    "approved": {"commands": [{"project": "/work/game", "run": ["python", "draw.py"], "cwd": ".", "state": "approved", "at": "2026-01-31T09:30:00Z"}]},
+    "trustview": {"title": "Commands to approve", "project": "game", "folder": "/work/game", "language": "en", "commands": [{"key": "c1", "run": ["python", "draw.py"]}]},
     "rules": {"rules": [{"id": "r-001", "text": "One subject per image.", "state": "active"}]},
+    "scene": {
+        "type": "image",
+        "file": "art/meadow.png",
+        "x": 120,
+        "y": 90.5,
+        "scale": 1,
+        "anchor": "bottom",
+        "files": ["art/ring.png"],
+        "position": 1,
+        "gap": 4,
+        "command": "draw-in-meadow",
+    },
     "round": {
         "round": "potions-02",
         "kind": "choose",
@@ -101,7 +116,7 @@ SAMPLES = {
 
 
 #: For each type a field may declare, a value that is not of that type.
-WRONG = {"string": 7, "integer": "7", "boolean": "yes", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
+WRONG = {"string": 7, "integer": "7", "number": "7", "boolean": "yes", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
 
 
 class Case(unittest.TestCase):

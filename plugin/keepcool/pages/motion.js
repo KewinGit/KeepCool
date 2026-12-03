@@ -59,7 +59,7 @@ export class Player {
 
 const loaded = new Map();
 
-function loadPicture(address) {
+export function loadPicture(address) {
   if (!loaded.has(address)) {
     loaded.set(address, new Promise((resolve, reject) => {
       const picture = new Image();
@@ -78,7 +78,7 @@ export function picturesOf(item) {
 }
 
 /** The natural size of a picture. A drawing without one of its own gets a square. */
-function sizeOf(picture) {
+export function sizeOf(picture) {
   return [picture.naturalWidth || 256, picture.naturalHeight || 256];
 }
 
