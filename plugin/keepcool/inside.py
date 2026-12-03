@@ -61,6 +61,8 @@ def place(project: "str | os.PathLike[str]", path: "str | os.PathLike[str]") -> 
         raise Outside(f"{path}: not inside the project {root.name}, so nothing is written there.")
     here = root
     for name in below.parts:
+        if os.name == "nt" and ":" in name:  # "file:stream" is a hidden part of another file on Windows, and no name KeepCool writes has a colon
+            raise Outside(f"{here / name}: a name with a colon in it is not written in a project (on Windows it names a stream of another file).")
         here = here / name
         if is_link(here):
             raise Outside(f"{here}: this is a link, and nothing in a project is written or deleted through one. Put a real file or folder in its place.")

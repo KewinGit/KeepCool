@@ -16,7 +16,7 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_PIXELS = 24_000_000
 MAX_SIDE = 12_000
 MAX_FRAMES = 300
-MAX_TOTAL_PIXELS = 96_000_000
+MAX_TOTAL_PIXELS = 24_000_000  # the frames are held at once, each with copies (the grid method and the steps make several): about 100 bytes a pixel
 
 #: What may be opened. Pillow knows many more kinds of file, some of which are risky and none of which a generator makes.
 FORMATS = ("PNG", "JPEG", "WEBP")

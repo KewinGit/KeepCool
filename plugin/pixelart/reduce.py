@@ -10,7 +10,7 @@ just large enough with the margins: "size" is then only a limit, and there is a 
 The three methods all take (picture, size, settings, learned) and give (picture, numbers); the picture is RGBA with straight alpha.
 Their settings are the ones of the "reduce" step: alpha_threshold (128: a pixel is opaque if its alpha reaches it; null keeps the alpha
 that comes out of the method), colours (dominant: how many clusters of colour are looked for in an area, 3), min_coverage (dominant and
-grid: how much of an area must be opaque for its pixel to be, 0.5), min_cell, max_cell, min_confidence (grid: 3, 64, 0.5).
+grid: how much of an area must be opaque for its pixel to be, 0.5), min_cell, max_cell, min_confidence (grid: 3, 64, 0.2: measured on real pictures, those drawn in squares give 0.22 to 0.44 and those that are not give 0.12 at most).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from .errors import ChainError, Refused
 
 _BOX_ALPHA = 8
 _LARGEST_RESULT = 2048
-DEFAULTS = {"method": "average", "alpha_threshold": 128, "colours": 3, "min_coverage": 0.5, "min_cell": 3.0, "max_cell": 64.0, "min_confidence": 0.5}
+DEFAULTS = {"method": "average", "alpha_threshold": 128, "colours": 3, "min_coverage": 0.5, "min_cell": 3.0, "max_cell": 64.0, "min_confidence": 0.2}
 
 
 def apply(frames: "list[np.ndarray]", settings: dict, context: dict) -> "tuple[list[np.ndarray], dict, list[str]]":

@@ -232,6 +232,14 @@ class Words(Case):
     def test_nothing_at_all_is_an_empty_text(self) -> None:
         self.assertEqual(recipes.build_words(None, "", [], "negative"), ("", []))
 
+    def test_the_work_grows_with_the_number_of_phrases_and_not_with_its_square(self) -> None:
+        calls = []
+        real = recipes._same
+        with mock.patch.object(recipes, "_same", lambda phrase: calls.append(1) or real(phrase)):
+            prompt, _ = recipes.build_words(None, ", ".join(f"word {number}" for number in range(2000)) + ", WORD 5", [], "prompt")
+        self.assertEqual(prompt.count(","), 1999)
+        self.assertLess(len(calls), 20 * 2000)
+
 
 class Jobs(Case):
     def test_there_is_a_job_for_each_subject_and_seed_with_a_stable_id(self) -> None:
@@ -243,6 +251,23 @@ class Jobs(Case):
         first = jobs[0]
         self.assertEqual((first["subject"], first["seed"], first["style"], first["family"]), ("red potion", 1, "flat", "potions"))
         self.assertEqual((first["prompt"], first["negative"]), ("flat colours, a red potion", "photo"))
+
+    def test_the_id_of_an_item_keeps_the_seed_even_when_the_name_of_the_subject_is_long(self) -> None:
+        self.style()
+        name = "a tall glass bottle with a red healing potion and a cork stopper"
+        self.recipe(subjects=[{"name": name, "prompt": "a bottle"}], seeds=[1, 2])
+        items = [each["item"] for each in self.plan()]
+        self.assertEqual(len(set(items)), 2)
+        self.assertTrue(all(len(item) <= 60 for item in items), items)
+        self.assertEqual([item.rsplit("-", 1)[1] for item in items], ["1", "2"])
+        self.assertEqual([rounds.slug(item) for item in items], items, "an id is its own slug, so a round keeps it as it is")
+
+    def test_a_workflow_that_is_too_big_is_refused_without_reading_it(self) -> None:
+        path = self.workflow("text-to-image", {})
+        with path.open("wb") as handle:
+            handle.truncate(recipes.comfy.MAX_WORKFLOW + 1)
+        with mock.patch.object(recipes, "_read", side_effect=AssertionError("the file was read")), self.refused("more than a workflow can be"):
+            recipes.load_workflow(self.project, "text-to-image")
 
     def test_the_job_says_which_workflow_and_which_recipe_by_the_hash_of_their_files(self) -> None:
         self.style()
@@ -516,6 +541,28 @@ class Describing(Case):
             self.assertIn("subjects: red potion, blue potion", str(error))
         else:
             self.fail("a RecipeError was expected")
+
+    def test_a_recipe_cannot_send_a_batch_size_to_a_node_because_one_job_is_one_picture(self) -> None:
+        self.style()
+        self.recipe(nodes={"batch_size": {"title": "latent", "input": "batch_size"}})
+        with self.refused("batch_size", "one picture"):
+            self.plan()
+
+    def test_a_workflow_that_makes_more_pictures_in_another_place_is_warned_about_in_the_notes(self) -> None:
+        self.style()
+        self.recipe()
+        quiet = recipes.describe(self.project, "potions")
+        self.assertEqual(quiet["notes"], [])
+        workflow = bundled("text-to-image")
+        workflow["90"] = {"class_type": "RepeatLatentBatch", "inputs": {"samples": ["4", 0], "amount": 64}, "_meta": {"title": "more"}}
+        workflow["91"] = {"class_type": "SomeLatent", "inputs": {"batch_size": 8}}
+        workflow["92"] = {"class_type": "RepeatLatentBatch", "inputs": {"samples": ["4", 0], "amount": 1}}
+        self.workflow("text-to-image", workflow)
+        found = recipes.describe(self.project, "potions")
+        self.assertEqual(len(found["notes"]), 2, found["notes"])
+        self.assertTrue(any("node 90" in note and '"amount"' in note and "64" in note for note in found["notes"]), found["notes"])
+        self.assertTrue(any("node 91" in note and '"batch_size"' in note for note in found["notes"]), found["notes"])
+        self.assertEqual(len(found["jobs"]), 4, "a warning does not stop the plan")
 
     def test_a_subject_not_asked_for_does_not_stop_the_others_but_is_noted(self) -> None:
         self.style()

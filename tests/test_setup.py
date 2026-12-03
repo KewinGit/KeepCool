@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from keepcool import approvals, formats, locks, rules, setup, votes
+from keepcool import approvals, formats, locks, rounds, rules, setup, votes
 
 from .links_for_tests import junction
 from .pictures_for_tests import RED, png
@@ -838,6 +838,17 @@ class Clean(Case):
         before = snapshot(self.project)
         self.assertEqual(setup.clean(self.project, [], home=self.home, now=NOW)["leftovers"], 1)
         self.assertEqual(snapshot(self.project), before)
+
+    def test_a_new_round_does_not_take_the_number_of_one_that_a_stopped_clean_left_aside(self) -> None:
+        self.set_up()
+        (self.rounds / ".aside-abc" / "potions-01").mkdir(parents=True)  # the votes of it are not here: another branch, say
+        pictures = self.root / "pictures"
+        pictures.mkdir()
+        (pictures / "a.png").write_bytes(png(RED))
+        made = rounds.create(self.project, kind="choose", source={"folder": str(pictures), "family": "potions"}, family="potions", home=self.home)
+        self.assertEqual(made.name, "potions-02")
+        self.assertEqual(setup.clean(self.project, [], home=self.home, now=NOW)["leftovers"], 0)
+        self.assertTrue((self.rounds / "potions-01").is_dir())
 
     def test_the_rounds_are_all_condemned_in_one_step(self) -> None:
         self.done("potions-01", "potions-02")

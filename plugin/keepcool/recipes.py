@@ -31,7 +31,8 @@ because the origin of an image records it.
 A workflow is filled by the titles of its nodes (the title is _meta.title). Fixed roles, each a node with that title:
 
 - prompt, negative: the text (text, or text_g and text_l in one node).
-- latent: width, height, and batch_size, which is always 1: one job is one picture, and its id says which.
+- latent: width, height, and batch_size, which is always 1: one job is one picture, and its id says which. A recipe cannot link
+  batch_size under "nodes", and a plan notes any other input batch_size or amount above 1 that the workflow has.
 - sampler: the seed (seed or noise_seed), steps, cfg, sampler_name, scheduler, denoise.
 - save: filename_prefix, which is "keepcool-" and the id of the item.
 - image, mask: the input "image" of each, a file that ComfyUI has in its input folder.
@@ -206,6 +207,12 @@ def check_workflow(workflow: Any, where: str = "the workflow") -> None:
 def load_workflow(project: "str | Path", name: str) -> "tuple[dict, dict]":
     """A workflow by name, and what says which one it was: {"name", "sha256", "source"}, the hash of the file as it is on disk."""
     path, source = workflow_path(project, name)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0  # _read tells what is wrong
+    if size > comfy.MAX_WORKFLOW:  # looked at before the file is read: it is the project's, and may be of any size
+        raise RecipeError(f"{path}: this file is {size} bytes, more than a workflow can be ({comfy.MAX_WORKFLOW}).")
     data = _read(path)
     if len(data) > comfy.MAX_WORKFLOW:
         raise RecipeError(f"{path}: this file is {len(data)} bytes, more than a workflow can be ({comfy.MAX_WORKFLOW}).")
@@ -246,8 +253,10 @@ def _same(phrase: str) -> str:
 def _added(words: "list[str]", text: str) -> "list[str]":
     """The phrases of text that words does not have yet; they are added to words."""
     new = []
+    have = {_same(each) for each in words}
     for phrase in _phrases(text):
-        if _same(phrase) not in {_same(each) for each in words}:
+        if _same(phrase) not in have:
+            have.add(_same(phrase))
             words.append(phrase)
             new.append(phrase)
     return new
@@ -320,6 +329,8 @@ def _check_job(job: Any) -> None:
         problems.append(f'"negative" must be a text, found {formats._show(job["negative"])}')
     nodes = job.get("nodes", {})
     problems += formats._linked_problems(nodes) if nodes else []
+    if isinstance(nodes, dict) and "batch_size" in nodes:
+        problems.append('"batch_size" cannot be sent to a node: one job is one picture, and its batch_size is always 1')
     problems += formats.parameters_problems(job["parameters"], '"parameters"', nodes if isinstance(nodes, dict) else {})
     if problems:
         raise RecipeError("; ".join(problems) + ".")
@@ -451,7 +462,8 @@ def _seeds(seeds: Any) -> "list[int]":
 
 
 def _item_id(subject: str, seed: int) -> str:
-    return f"{rounds.slug(subject)}-{seed}"
+    tail = f"-{seed}"
+    return rounds.slug(subject)[: 60 - len(tail)].strip("-") + tail  # an id is kept whole by rounds.slug, which stops at 60: the seed must not be what is cut
 
 
 class _Work:
@@ -462,6 +474,7 @@ class _Work:
         self.name = name
         self.document, self.sha = load_recipe(self.project, name)
         self.problems: "list[tuple[str | None, str]]" = []
+        self.notes: "list[str]" = []
         self.workflow: "dict | None" = None
         self.workflow_info: "dict | None" = None
         try:
@@ -600,9 +613,26 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     if work.workflow is not None:
         filled = fill(work.workflow, jobs[0])  # all seeds fill the same way: the first shows what is wrong
         models = models_needed(filled, document)
+        for note in _more_pictures(filled, work.workflow_info["name"]):
+            if note not in work.notes:
+                work.notes.append(note)
         for job in jobs:
             job["models"] = list(models)
     return jobs
+
+
+def _more_pictures(filled: dict, name: str) -> "list[str]":
+    """Where a filled workflow still asks for more than one picture at a time (an input batch_size or amount above 1, written by hand).
+
+    The latent of the recipe is set to 1 by fill(); a job saves its first picture only, so the others would be drawn for nothing.
+    """
+    found = []
+    for node_id, node in filled.items():
+        for input_name in ("batch_size", "amount"):
+            value = node["inputs"].get(input_name)
+            if type(value) in (int, float) and value > 1:
+                found.append(f'workflow "{name}": {_describe(filled, node_id)} has "{input_name}" {value}, so a job may draw several pictures, and only the first one it saves is kept')
+    return found
 
 
 def _subject_ids(document: dict) -> "list[str]":
@@ -686,7 +716,7 @@ def describe(project: "str | Path", recipe: str, subjects: "list[str] | None" = 
         "jobs": jobs,
         "missing": {"count": len(absent), "subjects": absent},
         "changes": changes,
-        "notes": [*notes, *unreadable],
+        "notes": [*notes, *work.notes, *unreadable],
     }
 
 

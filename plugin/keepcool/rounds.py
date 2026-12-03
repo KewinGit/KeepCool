@@ -1082,10 +1082,13 @@ def _place(project: Path, ready: Path, document: dict) -> Path:
 
 
 def _last_number(project: Path, stem: str) -> int:
-    """The highest number a family has got to, in the rounds and in the votes, which stay when a round is cleaned away."""
+    """The highest number a family has got to, in the rounds and in the votes, which stay when a round is cleaned away.
+
+    A round that a clean() that stopped left in a hidden ".aside-" folder counts too: it goes back to its place by the next clean(), and a new round must not have taken its name.
+    """
     numbers = [0]
-    for folder in ("rounds", "votes"):
-        for path in (project / "keepcool" / folder).glob(f"{stem}-*"):
+    for pattern in ("rounds/" + f"{stem}-*", "votes/" + f"{stem}-*", "rounds/.aside-*/" + f"{stem}-*"):
+        for path in (project / "keepcool").glob(pattern):
             match = re.fullmatch(re.escape(stem) + r"-(\d+)(?:\.json)?", path.name)
             if match:
                 numbers.append(int(match.group(1)))

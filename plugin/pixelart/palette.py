@@ -26,6 +26,12 @@ from . import colour
 from .components import box_sums
 from .errors import ChainError
 
+#: A palette has at most this many colours (and "count" asks for at most this many): more is not pixel art, and the groups of materials are held in an array that grows with their number.
+MAX_COLOURS = 256
+
+#: The most numbers that the votes of the zones of the materials may hold at once (height by width by materials), 8 bytes each.
+MAX_VOTES = 64_000_000
+
 _BAYER = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]) + 0.5) / 16
 
 
@@ -38,9 +44,13 @@ def apply(frames: "list[np.ndarray]", settings: dict, context: dict) -> "tuple[l
         count = int(settings["count"])
         if count < 1:
             raise ChainError('palette: "count" must be at least 1')
+        if count > MAX_COLOURS:
+            raise ChainError(f'palette: "count" is at most {MAX_COLOURS}')
         chosen = _reduced(frames, count)
         groups = None
     elif given[0] == "colours":
+        if isinstance(settings["colours"], list) and len(settings["colours"]) > MAX_COLOURS:
+            raise ChainError(f'palette: "colours" has {len(settings["colours"])} colours, and {MAX_COLOURS} are the most')
         chosen = np.array([colour.parse_hex(text, 'palette: a colour of "colours"') for text in settings["colours"]], np.uint8)
         groups = None
     else:
@@ -95,9 +105,13 @@ def _material_colours(materials: dict) -> "tuple[np.ndarray, np.ndarray]":
     if not isinstance(materials, dict) or not materials:
         raise ChainError('palette: "materials" must say each material and its colours')
     colours, groups = [], []
+    if len(materials) > MAX_COLOURS:
+        raise ChainError(f'palette: there are {len(materials)} materials, and {MAX_COLOURS} are the most')
     for number, (name, hexes) in enumerate(materials.items()):
         if not isinstance(hexes, list) or not hexes:
             raise ChainError(f'palette: the material "{name}" needs a list of colours')
+        if len(colours) + len(hexes) > MAX_COLOURS:
+            raise ChainError(f'palette: the materials have more than {MAX_COLOURS} colours together, and {MAX_COLOURS} are the most')
         for text in hexes:
             colours.append(colour.parse_hex(text, f'palette: a colour of the material "{name}"'))
             groups.append(number)
@@ -150,6 +164,8 @@ def _choose(lab: np.ndarray, palette_lab: np.ndarray, thresholds: "np.ndarray | 
 def _zones(solid: np.ndarray, group_of_pixel: np.ndarray, groups: int, radius: "int | None", height: int, width: int) -> np.ndarray:
     """For each opaque pixel (in the order of np.nonzero) the group that most opaque pixels in the square around it have."""
     reach = max(1, round(min(height, width) / 8)) if radius is None else int(radius)
+    if height * width * groups > MAX_VOTES:
+        raise ChainError(f"palette: too many materials for a picture of {width} by {height}: reduce the picture first, or give fewer materials")
     votes = np.zeros((height, width, groups))
     places = np.argwhere(solid)
     votes[places[:, 0], places[:, 1], group_of_pixel] = 1.0

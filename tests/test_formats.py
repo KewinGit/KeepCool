@@ -276,7 +276,7 @@ SAMPLES = {
         "plan": "plan-20260131093000-0a1b",
         "client": "g0a1b2c3d4e5f",
         "passes": [
-            {"number": 1, "action": "run", "state": "done", "items": [{"item": "red-potion-1", "state": "done", "file": "pass-1/a.png", "seed": 1, "job": "j1"}], "round": "potions-01", "started": "2026-01-31T09:31:00Z", "finished": "2026-01-31T09:32:00Z", "label": "first try"}
+            {"number": 1, "action": "run", "state": "done", "items": [{"item": "red-potion-1", "state": "done", "file": "pass-1/a.png", "seed": 1, "job": "j1"}], "jobs": [{"item": "red-potion-1", "seed": 1}], "round": "potions-01", "started": "2026-01-31T09:31:00Z", "finished": "2026-01-31T09:32:00Z", "label": "first try"}
         ],
         "runner": {"pid": 4242, "began": "133800000000000000", "token": "abc"},
     },
@@ -1274,6 +1274,14 @@ class PlanKind(Case):
         self.refuses_with({"images": 0, "jobs": []}, "at least 1")
         self.refuses_with({"at_most": 1}, '"at_most" is 1')
 
+    def test_the_ceiling_is_the_images_times_the_passes_a_plan_allows_and_no_other_number(self) -> None:
+        self.refuses_with({"at_most": 999999}, '"at_most" is 999999', "2 images times 3")
+        self.refuses_with({"at_most": 7}, '"at_most" is 7')
+        self.assertIsNone(formats.plan_problem({**SAMPLES["plan"], "images": 2, "at_most": 6}))
+        from keepcool import generate
+
+        self.assertEqual(formats.PLAN_PASSES, generate.PASSES_ALLOWED)
+
     def test_an_item_is_there_once_and_has_a_seed(self) -> None:
         self.refuses_with({"jobs": [{"item": "a", "seed": 1}, {"item": "a", "seed": 2}]}, "the item", "2 times")
         self.refuses_with({"jobs": [{"item": "a", "seed": "1"}, {"item": "b", "seed": 2}]}, '"jobs"[0]', "seed")
@@ -1304,6 +1312,13 @@ class RunKind(Case):
         self.refuses_with({"passes": [{**one, "number": 2}]}, '"passes"[0]', '"number" must be 1')
         self.refuses_with({"passes": [{**one, "action": "dance"}]}, '"action"', "run, redo")
         self.refuses_with({"passes": [{**one, "state": "lost"}]}, '"state"', "running, stopped, done, abandoned")
+
+    def test_a_pass_says_its_jobs_because_a_run_that_goes_on_reads_them(self) -> None:
+        one = SAMPLES["run"]["passes"][0]
+        without = {name: value for name, value in one.items() if name != "jobs"}
+        self.refuses_with({"passes": [without]}, '"passes"[0]', '"jobs"')
+        self.refuses_with({"passes": [{**one, "jobs": {}}]}, '"jobs"')
+        self.refuses_with({"passes": [{**one, "jobs": [{"seed": 1}]}]}, '"jobs"', '"item"')
 
     def test_an_item_has_a_state_and_one_that_is_done_says_where_its_file_is(self) -> None:
         one = SAMPLES["run"]["passes"][0]

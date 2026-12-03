@@ -1065,6 +1065,9 @@ _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 #: What one pass of a run is (the first one draws what the plan says, each later one draws again some items of a round), where it is, and where each of its items is.
 PASS_ACTIONS = ("run", "redo")
+
+#: How many drawings of a subject a plan allows, the first one and the redoing (it is generate.PASSES_ALLOWED), and so what its "at_most" is for each image.
+PLAN_PASSES = 3
 PASS_STATES = ("running", "stopped", "done", "abandoned")
 ITEM_STATES = ("waiting", "queued", "done", "failed")
 
@@ -1079,8 +1082,8 @@ def plan_problem(document: dict) -> "str | None":
         problems.append(f'field "images" must be at least 1, found {images}')
     elif len(document["jobs"]) != images:
         problems.append(f'field "images" says {images} and "jobs" has {len(document["jobs"])}')
-    if at_most < images:
-        problems.append(f'field "at_most" is {at_most}, which is less than the {images} images')
+    if at_most != images * PLAN_PASSES:
+        problems.append(f'field "at_most" is {at_most}, and it is the images times the passes a plan allows: {images} images times {PLAN_PASSES}')
     if not all(_has_text(subject) for subject in document["subjects"]):
         problems.append('field "subjects" must be a list of names, each a text with something in it')
     items: "dict[Any, int]" = {}
@@ -1106,6 +1109,9 @@ def _pass_problems(position: int, one: dict) -> list[str]:
     for name in ("label", "round", "started", "finished", "digest", "of"):
         if name in one and not isinstance(one[name], str):
             problems.append(f'{where}: "{name}" must be a text, found {_show(one[name])}')
+    jobs = one.get("jobs")
+    if not isinstance(jobs, list) or not all(isinstance(each, dict) and _has_text(each.get("item")) for each in jobs):
+        problems.append(f'{where}: "jobs" must be a list of jobs, each an object with an "item" that is a text' + (f", found {_show(jobs)}" if not isinstance(jobs, list) else ""))
     items = one.get("items")
     if not isinstance(items, list) or not all(isinstance(each, dict) for each in items):
         return problems + [f'{where}: "items" must be a list of objects']

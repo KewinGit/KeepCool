@@ -1008,12 +1008,13 @@ class Redoing(Case):
 
     def test_the_pictures_of_all_the_passes_never_go_over_what_the_plan_allows(self) -> None:
         made = self.plan(subjects=["red potion"])  # 2 images, at most 6
-        formats.write(self.project / "keepcool" / "generated" / made["id"] / "plan.json", "plan", {**generate.read_plan(self.project, made["id"]), "at_most": 3})
-        name = self.run_it(made)["round"]
-        executed = len(self.fake.executions)
-        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark", "red-potion-2": "dark"}, new_seed=["red-potion-1", "red-potion-2"]), "allows 3 pictures", "2 are used", "2 more")
-        self.assertEqual(len(self.fake.executions), executed)
-        result = self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        real = generate.read_plan  # a plan file cannot say a ceiling that is not its images times 3, so the ceiling is lowered where the plan is read
+        with mock.patch.object(generate, "read_plan", lambda *arguments, **keywords: {**real(*arguments, **keywords), "at_most": 3}):
+            name = self.run_it(made)["round"]
+            executed = len(self.fake.executions)
+            self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark", "red-potion-2": "dark"}, new_seed=["red-potion-1", "red-potion-2"]), "allows 3 pictures", "2 are used", "2 more")
+            self.assertEqual(len(self.fake.executions), executed)
+            result = self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
         self.assertEqual((result["spent"], result["at_most"]), (3, 3))
 
     def test_a_redo_that_was_stopped_goes_on_and_makes_only_what_is_left(self) -> None:

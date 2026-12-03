@@ -59,7 +59,7 @@ class ReviewError(ValueError):
 
 
 def open_page(project: "str | Path", round_name: str, *, title: str, lead: "str | None" = None, home: "str | Path | None" = None, linger_s: float = 600) -> dict:
-    """Opens the page of a round and returns {"url", "id", "page_file"}.
+    """Opens the page of a round and returns {"url", "id", "page_file"}, and "set_aside" (where) if answers that no page of this home was waiting for were moved away.
 
     The server lives on its own, so the page stays open after this call and after the session. A page of
     this round that is open and answers is returned as it is. One that is marked open and whose server
@@ -83,7 +83,7 @@ def _open_alone(project: Path, folder: Path, title: str, lead: "str | None", hom
     round_name, answers = folder.name, folder / "answers.json"
     if (project / "keepcool" / "votes" / f"{round_name}.json").exists():
         raise ReviewError(f"{round_name} has been voted already: its page is not opened again.")
-    mine = [(path, page) for path, page in _pages(project, home) if _same(page["answers"], answers)]
+    mine = _mine(project, home, answers)
     if answers.exists() and any(_to_collect(page) for _, page in mine):
         raise ReviewError(f"the answers are already there for {round_name}: collect them (python kc.py review collect).")
     gone = []
@@ -94,9 +94,14 @@ def _open_alone(project: Path, folder: Path, title: str, lead: "str | None", hom
             gone.append((path, page))
     document = rounds.read(folder)
     votes._refuse_names(document)  # what is answered must be such that it can be collected
+    set_aside = None
     if os.path.lexists(answers):
         # They are of no page that is waiting: they came with the project, say. A page never writes over answers, so they are moved.
-        formats._patiently(lambda: os.rename(answers, folder / f"answers-set-aside-{secrets.token_hex(4)}.json"))
+        # The pages are read again first: a person may have pressed Send while the servers were asked whether they answer.
+        if any(_to_collect(page) for _, page in _mine(project, home, answers)):
+            raise ReviewError(f"the answers are already there for {round_name}: collect them (python kc.py review collect).")
+        set_aside = folder / f"answers-set-aside-{secrets.token_hex(4)}.json"
+        formats._patiently(lambda: os.rename(answers, set_aside))
     # What the checks found (when they were run, they are not run here) and what was redone go into the page, so that it shows both.
     marks = checks.for_page(project, round_name)
     pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)), checks=marks, redone=document.get("redone"))
@@ -110,7 +115,11 @@ def _open_alone(project: Path, folder: Path, title: str, lead: "str | None", hom
             formats.write(home / "drafts" / f"{opened['id']}.json", "draft", {"page": opened["id"], "revision": 1, "saved": old["saved"], "draft": old["draft"]})
     for path, page in gone:
         with contextlib.suppress(OSError, formats.FormatError):
-            formats.write(path, "page", {**page, "state": "cancelled", "updated": formats.timestamp()})
+            now = formats.read(path, "page")
+            if now["state"] == "open":  # one that was answered in the meantime says so, and stays so
+                formats.write(path, "page", {**now, "state": "cancelled", "updated": formats.timestamp()})
+    if set_aside is not None:
+        opened["set_aside"] = str(set_aside)
     return opened
 
 
@@ -216,6 +225,11 @@ def _pages(project: Path, home: Path) -> "list[tuple[Path, dict]]":
         if _same(document["project"], project):
             found.append((path, document))
     return found
+
+
+def _mine(project: Path, home: Path, answers: Path) -> "list[tuple[Path, dict]]":
+    """The pages of this project, in this home, whose answers are these."""
+    return [(path, page) for path, page in _pages(project, home) if _same(page["answers"], answers)]
 
 
 def _round_of(document: dict) -> str:

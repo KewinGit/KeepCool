@@ -21,7 +21,7 @@ cannot cover something other than what was shown. What it does and does not trus
   the bytes are not trusted for where they came from: what decides is the fingerprint declared in keepcool.json, which
   is checked on the whole file before it is moved into place, and a model that is declared without one is not downloaded.
 - The size is checked as the file arrives, and the transfer stops as soon as it is more than declared.
-- The file is written next to its place, as <name>.part. A .part left by an interrupted download is resumed with a Range
+- The file is written next to its place, as <name>.<first 8 digits of the declared sha256>.part. A .part left by an interrupted download is resumed with a Range
   request if the server answers with the rest, and started again if the server answers with the whole file. The finished
   file is moved into place only if its fingerprint is right, and never over a file that is there. A wrong fingerprint
   deletes the .part and says so.
@@ -65,6 +65,11 @@ HASH_CHUNK = 4 * 1024 * 1024
 REQUEST_S = 30.0
 MAX_REDIRECTS = 5
 PROGRESS_S = 5.0
+
+#: A download that brings fewer bytes a second than this, over a whole window of this many seconds, is stopped: the time limit of a
+#: request is for each piece of the answer, so a server that sends a byte now and then would otherwise hold the download for ever.
+SLOW_WINDOW_S = 60.0
+SLOWEST_BYTES_PER_S = 10_000
 
 STARTER = Path(__file__).with_name("starter_models.json")
 
@@ -163,6 +168,15 @@ class _Model:
         return None
 
 
+def _part_of(place: Path, sha256: "str | None") -> Path:
+    """Where the bytes of a download are kept until they are all there: next to the place, and named after the fingerprint that is declared.
+
+    A partial file that another program left, or that another project keeps for a model of the same name that declares another
+    fingerprint, is not this one, so it is never resumed or deleted.
+    """
+    return place.with_name(f"{place.name}.{sha256[:8]}.part" if sha256 else f"{place.name}.part")
+
+
 def _models_of(root: Path) -> "list[_Model]":
     path = root / "keepcool" / "keepcool.json"
     if not path.is_file():
@@ -255,7 +269,7 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
         }
         if model.file is not None:
             place = model.place(folder)
-            part = place.with_name(place.name + ".part")
+            part = _part_of(place, model.sha256)
             if place.is_dir():
                 item["problems"].append(f"{place}: this is a folder, and a model is a file")
             elif place.is_file():
@@ -265,7 +279,8 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
                 item["state"] = "missing"
                 item["partial"] = part.stat().st_size if part.is_file() else None
                 if model.bytes is not None:
-                    item["to_download"] = max(model.bytes - (item["partial"] or 0), 0)
+                    kept = item["partial"] or 0
+                    item["to_download"] = model.bytes - (kept if kept <= model.bytes else 0)  # one that is larger than the model is of no use, and is replaced
                     total += item["to_download"]
         why = model.why_not_downloaded()
         item["can_download"] = item["state"] == "missing" and why is None
@@ -419,9 +434,9 @@ def _find(models: "list[_Model]", name: str) -> _Model:
 
 def _download_one(model: _Model, models_folder: Path, home: Path) -> dict:
     place = model.place(models_folder)
-    part = place.with_name(place.name + ".part")
-    label = str(model.file)
     wanted, declared = model.bytes, model.sha256
+    part = _part_of(place, declared)
+    label = str(model.file)
     anchor = next(parent for parent in (place.parent, *place.parents) if parent.exists())
     if not anchor.is_dir():
         raise ModelsError(f"{anchor}: this is not a folder, and the model {model.key} has to go under it.")
@@ -518,6 +533,9 @@ def _open(url: str, start: int) -> "tuple[http.client.HTTPResponse, http.client.
         except (OSError, http.client.HTTPException) as error:
             connection.close()
             raise ModelsError(f"{parts.hostname}: cannot be reached ({error}). Is there a connection? Nothing is lost, and a partial file is resumed next time.") from None
+        except ValueError as error:  # a redirect to an address with a character that cannot be sent, such as a letter with an accent
+            connection.close()
+            raise ModelsError(f"{parts.hostname}: the address {url} cannot be used ({error}).") from None
         if response.status not in _REDIRECTS:
             return response, connection
         location = response.getheader("Location")
@@ -569,14 +587,19 @@ def _fetch(url: str, part: Path, have: int, total: int, label: str) -> None:
             hint = " Some models need a login on the site, which KeepCool never gives: download it by hand and put it in place." if response.status in (401, 403) else ""
             raise ModelsError(f"{label}: the server answered {response.status} {response.reason}.{hint}")
         written, last = have, time.monotonic()
+        window_at, window_bytes = last, written
         with open(part, mode) as out:
             while True:
                 try:
-                    block = response.read(CHUNK)
+                    block = response.read1(CHUNK)  # what has arrived, not all of CHUNK: a server that drips must not keep this call waiting
                 except (OSError, http.client.HTTPException):
                     break  # told below, with what there is
                 if not block:
                     break
+                if time.monotonic() - window_at >= SLOW_WINDOW_S:
+                    if written - window_bytes < SLOWEST_BYTES_PER_S * SLOW_WINDOW_S:
+                        raise ModelsError(f"{label}: the server sends too slowly (under {SLOWEST_BYTES_PER_S} bytes a second over {SLOW_WINDOW_S:g} seconds), and the download was stopped after {_size(written)} of {_size(total)}. Run the same command again to go on from there.")
+                    window_at, window_bytes = time.monotonic(), written
                 if written + len(block) > total:
                     out.close()
                     _discard(part)

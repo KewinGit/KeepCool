@@ -7,6 +7,7 @@ import json
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -20,7 +21,7 @@ except ImportError:  # pragma: no cover
 
 from keepcool import formats, pixel
 from keepcool.pixel import PixelError
-from pixelart import catalogue, chain, colour, components, pictures, reduce
+from pixelart import catalogue, chain, colour, components, palette, pictures, reduce, subject
 from pixelart.errors import ChainError, PictureError, Refused
 
 GROUND = (200, 190, 170)
@@ -220,6 +221,9 @@ class Safety(unittest.TestCase):
             pictures.check_set([(1, 1)] * (pictures.MAX_FRAMES + 1), "walk")
         with mock.patch.object(pictures, "MAX_TOTAL_PIXELS", 10), self.assertRaises(PictureError):
             pictures.check_set([(4, 4), (4, 4)], "walk")
+        pictures.check_set([(4000, 1000)] * 6, "walk")  # 24 million pixels together: what is held at once, with copies, is some gigabytes
+        with self.assertRaises(PictureError):
+            pictures.check_set([(4000, 1000)] * 7, "walk")
         pictures.check_set([(4, 4)] * 3, "walk")
 
     def test_jpeg_and_webp_and_grey_pictures_are_read_as_rgba_and_what_is_hidden_does_not_count(self) -> None:
@@ -353,6 +357,22 @@ class Ground(unittest.TestCase):
 
 
 class Pieces2(unittest.TestCase):
+    def test_many_separate_dots_take_a_time_that_grows_with_their_number_and_show_a_few_boxes(self) -> None:
+        picture = np.zeros((300, 300, 4), np.uint8)
+        picture[::2, ::2] = (200, 30, 30, 255)  # 22,500 pieces
+        seen = []
+        real = subject.box_of
+        with mock.patch.object(subject, "box_of", lambda labels, number: seen.append(number) or real(labels, number)):
+            began = time.monotonic()
+            _, numbers, warnings = subject.apply([picture], {}, {})
+            took = time.monotonic() - began
+        self.assertLess(took, 3, "it took the square of the number of pieces")
+        self.assertEqual(numbers["pieces"], 22500)
+        self.assertLessEqual(len(seen), subject.MOST_BOXES)
+        self.assertLessEqual(len(numbers["boxes"]), subject.MOST_BOXES)
+        self.assertIn("22500 separate pieces", warnings[0])
+        self.assertIn(f"and {22500 - 4} more", warnings[0])
+
     def two_balls(self) -> np.ndarray:
         picture = ball(size=120, radius=20, centre=(40, 35))
         yy, xx = np.mgrid[0:120, 0:120] + 0.5
@@ -553,6 +573,12 @@ class Dominants(unittest.TestCase):
         self.assertEqual(made[0, 0].tolist(), [0, 0, 0, 0])
 
 
+def blurred_ball() -> np.ndarray:
+    """A ball with no hard edge anywhere: what a picture with no squares looks like (a ball whose edge is only a little soft still has one line of change, which the grid method may take for squares)."""
+    blurred = np.array(Image.fromarray(ball(size=256, radius=90, soft=True)[..., :3]).filter(ImageFilter.GaussianBlur(6)))
+    return np.dstack([blurred, np.full(blurred.shape[:2], 255, np.uint8)])
+
+
 class Grid(unittest.TestCase):
     def test_a_sprite_that_was_made_larger_thirteen_times_comes_back_exactly(self) -> None:
         small = sprite(1, clear_border=True)
@@ -603,11 +629,31 @@ class Grid(unittest.TestCase):
         self.assertIn("larger than the size", warnings[0])
 
     def test_a_picture_with_no_squares_is_refused_with_the_confidence_and_what_to_try(self) -> None:
-        for name, picture in (("a smooth ball", ball(size=256, radius=90, soft=True)), ("noise", np.dstack([np.random.default_rng(3).integers(0, 256, (200, 200, 3)).astype(np.uint8), np.full((200, 200), 255, np.uint8)]))):
+        for name, picture in (("a smooth ball", blurred_ball()), ("noise", np.dstack([np.random.default_rng(3).integers(0, 256, (200, 200, 3)).astype(np.uint8), np.full((200, 200), 255, np.uint8)]))):
             with self.subTest(name), self.assertRaises(Refused) as caught:
                 run(picture, steps={"reduce": {"method": "grid"}})
             self.assertRegex(str(caught.exception), "no grid")
             self.assertIn('"average" or "dominant"', str(caught.exception))
+
+    def test_squares_with_noise_inside_them_are_sure_enough_to_be_reduced_by_default(self) -> None:
+        small = sprite(1, 16, 16)
+        rng = np.random.default_rng(5)
+        grain = np.repeat(np.repeat(rng.normal(0, 40, (64, 64, 3)), 2, 0), 2, 1)  # 2 by 2 pixels of noise: edges inside each square of 8
+        noisy = scaled(small, 8).astype(float)
+        noisy[..., :3] += grain
+        picture = np.clip(noisy, 0, 255).astype(np.uint8)
+        (made,), numbers, _ = run(picture, steps={"reduce": {"method": "grid"}})
+        self.assertTrue(0.2 <= numbers["reduce"]["confidence"] < 0.5, numbers["reduce"]["confidence"])
+        self.assertEqual((numbers["reduce"]["cell"], made.shape[:2]), (8.0, (16, 16)))
+        with self.assertRaises(Refused):
+            run(picture, steps={"reduce": {"method": "grid", "min_confidence": 0.5}})
+
+    def test_smooth_shapes_with_no_squares_are_refused_by_default(self) -> None:
+        yy, xx = np.mgrid[0:200, 0:200]
+        smooth = np.dstack([(127 + 100 * np.sin(xx / 17.0)).astype(np.uint8), (127 + 100 * np.cos(yy / 23.0)).astype(np.uint8), (xx + yy).astype(np.uint8) // 2, np.full((200, 200), 255, np.uint8)])
+        for name, picture in (("smooth waves", smooth), ("a blurred ball", blurred_ball())):
+            with self.subTest(name), self.assertRaisesRegex(Refused, "no grid"):
+                run(picture, steps={"reduce": {"method": "grid"}})
 
     def test_a_flat_picture_and_a_tiny_one_are_refused(self) -> None:
         with self.assertRaises(Refused) as caught:
@@ -637,6 +683,21 @@ class Grid(unittest.TestCase):
 
 
 class Palettes(unittest.TestCase):
+    def test_a_palette_with_hundreds_of_colours_or_materials_is_refused_before_anything_is_allocated(self) -> None:
+        picture = opaque(RED, 16, 16)
+        for name, settings in (
+            ("colours", {"colours": ["#%06x" % (number * 37) for number in range(300)]}),
+            ("materials", {"materials": {f"m{number}": ["#%06x" % (number * 37)] for number in range(300)}}),
+            ("one material with many colours", {"materials": {"all": ["#%06x" % (number * 37) for number in range(300)]}}),
+            ("count", {"count": 300}),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(ChainError, "256"):
+                run(picture, steps={"palette": settings})
+        with mock.patch.object(palette, "MAX_VOTES", 1000), self.assertRaisesRegex(ChainError, "too many materials"):
+            run(opaque(RED, 40, 40), steps={"palette": {"materials": {"a": ["#ff0000"], "b": ["#00ff00"]}}})
+        (made,), _, _ = run(picture, steps={"palette": {"materials": {f"m{number}": ["#%06x" % (number * 37)] for number in range(256)}}})
+        self.assertEqual(made.shape[:2], (16, 16))
+
     def test_every_colour_becomes_the_nearest_colour_of_the_palette_and_only_those_are_left(self) -> None:
         picture = np.zeros((6, 6, 4), np.uint8)
         picture[..., :3] = np.random.default_rng(1).integers(0, 256, (6, 6, 3))
@@ -843,7 +904,7 @@ class WholeChain(unittest.TestCase):
     def test_a_picture_that_a_step_refuses_is_not_written_and_the_others_are(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            pictures.save(root / "ball.png", ball(size=200, radius=70, soft=True))
+            pictures.save(root / "ball.png", blurred_ball())
             pictures.save(root / "sprite.png", scaled(sprite(1), 13))
             job = {
                 "settings": {"steps": {"reduce": {"method": "grid"}}},
@@ -974,7 +1035,7 @@ class WithTheRealEnvironment(unittest.TestCase):
 
     def test_comparing_the_methods_makes_a_folder_for_each_and_the_one_that_is_refused_is_told(self) -> None:
         large = self.pictures / "a.png"
-        pictures.save(large, ball(size=200, radius=70, soft=True))
+        pictures.save(large, blurred_ball())  # no squares anywhere: a ball with a soft edge only is taken for squares at the default bar
         done = pixel.compare(self.project, "pix", "potions", None, [large], self.out, self.home, lambda command: False)
         self.assertEqual(sorted(done["methods"]), ["average", "dominant", "grid"])
         for name in ("average", "dominant"):

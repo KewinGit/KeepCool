@@ -216,7 +216,7 @@ def _job_id(job: Any) -> str:
 
 
 def _natural(text: str) -> "list[Any]":
-    return [(0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", text)]
+    return [(0, int(part)) if part.isdecimal() else (1, part) for part in re.split(r"(\d+)", text)]  # isdecimal, not isdigit: "\xb2" is a digit that int() cannot read
 
 
 def safe_name(name: Any, kind: "str | None" = None) -> str:
@@ -303,7 +303,7 @@ class Comfy:
             if 300 <= response.status < 400:
                 raise ComfyError(f"The server at {self.address} answered {path} with a redirect. ComfyUI does not do that; something else may be listening on this port.")
             length = response.getheader("Content-Length")
-            if length is not None and length.isdigit() and int(length) > limit:
+            if length is not None and length.isdecimal() and int(length) > limit:
                 raise ComfyError(f"The server at {self.address} announced an answer of {int(length)} bytes to {path}, more than the {limit} that are read. It may not be ComfyUI.")
             deadline = time.monotonic() + self.request_s * _WHOLE_ANSWER_TIMES
             chunks, size = [], 0

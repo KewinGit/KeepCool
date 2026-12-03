@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -65,16 +66,19 @@ class Handler(BaseHTTPRequestHandler):
             fields["Content-Length"] = str(route.get("length", len(piece)))
         if code == 206:
             fields["Content-Range"] = f"bytes {start + route.get('range_lie', 0)}-{len(body) - 1}/{len(body)}"
-        self.reply(code, fields, piece[: route["cut"]] if "cut" in route else piece)
+        self.reply(code, fields, piece[: route["cut"]] if "cut" in route else piece, route.get("piece", 1000), route.get("pause", 0))
 
-    def reply(self, code: int, fields: "dict | None" = None, body: bytes = b"") -> None:
+    def reply(self, code: int, fields: "dict | None" = None, body: bytes = b"", piece: int = 1000, pause: float = 0) -> None:
         self.send_response(code)
         for name, value in (fields or {}).items():
             self.send_header(name, value)
         self.end_headers()
         try:
-            for first in range(0, len(body), 1000):
-                self.wfile.write(body[first : first + 1000])
+            for first in range(0, len(body), piece):
+                self.wfile.write(body[first : first + piece])
+                self.wfile.flush()
+                if pause:
+                    time.sleep(pause)
         except (BrokenPipeError, ConnectionError):
             pass
 
@@ -155,6 +159,10 @@ class Case(unittest.TestCase):
         except FileNotFoundError:
             return []
 
+    def part_of(self, body: bytes = BODY, file: str = "a.safetensors", folder: str = "checkpoints") -> Path:
+        """Where the partial file of a model that declares this body is kept: its name says which model it is of."""
+        return self.place(file, folder).with_name(f"{file}.{sha(body)[:8]}.part")
+
     def parts(self) -> "list[Path]":
         return sorted(self.models.rglob("*.part"))
 
@@ -171,7 +179,7 @@ class Listing(Case):
 
     def test_a_download_that_was_interrupted_counts_for_what_it_has_already(self) -> None:
         self.want(self.model(), self.model(file="b.gguf", path="/b"))
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY[:2000])
         found = self.report()
@@ -498,7 +506,7 @@ class Downloading(Case):
 
     def test_a_part_is_resumed_with_a_range_request(self) -> None:
         self.want(self.model())
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY[:2000])
         (result,) = self.download(["a.safetensors"])
@@ -509,7 +517,7 @@ class Downloading(Case):
     def test_a_server_that_answers_a_range_with_the_whole_file_is_started_over(self) -> None:
         self.want(self.model())
         self.site.serve("/a.safetensors", ranges=False)
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(b"x" * 2000)  # what is there is not even the start of the file: it must not stay in it
         (result,) = self.download(["a.safetensors"])
@@ -520,7 +528,7 @@ class Downloading(Case):
     def test_a_server_that_cannot_satisfy_the_range_is_asked_again_for_the_whole_file(self) -> None:
         self.want(self.model())
         self.site.serve("/a.safetensors", always_416=True)
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY[:2000])
         (result,) = self.download(["a.safetensors"])
@@ -531,7 +539,7 @@ class Downloading(Case):
     def test_a_range_that_is_not_the_one_asked_for_is_not_used(self) -> None:
         self.want(self.model())
         self.site.serve("/a.safetensors", range_lie=1)
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY[:2000])
         (result,) = self.download(["a.safetensors"])
@@ -541,7 +549,7 @@ class Downloading(Case):
 
     def test_a_part_that_is_all_there_is_checked_without_asking_the_server(self) -> None:
         self.want(self.model())
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY)
         (result,) = self.download(["a.safetensors"])
@@ -549,7 +557,7 @@ class Downloading(Case):
 
     def test_a_part_bigger_than_the_file_is_thrown_away(self) -> None:
         self.want(self.model())
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY + b"more")
         (result,) = self.download(["a.safetensors"])
@@ -649,7 +657,7 @@ class Downloading(Case):
         self.want(self.model(path="/start"))
         self.site.serve("/start", location="/final")
         self.site.serve("/final")
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY[:1000])
         self.assertEqual(self.download(["a.safetensors"])[0]["state"], "downloaded")
@@ -664,6 +672,52 @@ class Downloading(Case):
                 self.assertEqual(result["state"], "failed")
                 self.assertEqual((self.parts(), self.place().exists()), ([], False))
         self.assertEqual(len(self.site.seen), 4)
+
+    def test_a_redirect_to_an_address_that_cannot_be_sent_fails_that_model_and_keeps_the_others(self) -> None:
+        self.want(self.model(), self.model(file="b.gguf", path="/b"))
+        self.site.routes["/b"] = {"location": "/caf\xe9"}
+        first, second, *rest = self.download(["a.safetensors", "b.gguf"])
+        self.assertEqual((first["state"], second["state"], rest), ("downloaded", "failed", []))
+        self.assertIn("cannot be", second["problem"])
+        self.assertEqual(self.place().read_bytes(), BODY)
+
+    def test_a_server_that_sends_a_few_bytes_now_and_then_is_stopped_for_being_too_slow_and_the_partial_file_is_kept(self) -> None:
+        self.want(self.model())
+        self.site.serve("/a.safetensors", piece=250, pause=0.1)  # 2,500 bytes a second
+        with mock.patch.object(models, "SLOW_WINDOW_S", 0.4), mock.patch.object(models, "SLOWEST_BYTES_PER_S", 10_000):
+            (result,) = self.download(["a.safetensors"])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("too slowly", result["problem"])
+        self.assertFalse(self.place().exists())
+        (kept,) = self.parts()
+        self.assertTrue(0 < kept.stat().st_size < len(BODY))
+
+    def test_a_download_that_goes_on_at_a_fair_speed_is_not_stopped(self) -> None:
+        self.want(self.model())
+        self.site.serve("/a.safetensors", piece=500, pause=0.02)  # 25,000 bytes a second
+        with mock.patch.object(models, "SLOW_WINDOW_S", 0.1), mock.patch.object(models, "SLOWEST_BYTES_PER_S", 5_000):
+            (result,) = self.download(["a.safetensors"])
+        self.assertEqual(result["state"], "downloaded")
+
+    def test_a_partial_file_that_is_not_ours_is_left_alone(self) -> None:
+        self.want(self.model())
+        mine, theirs, other = self.part_of(), self.place().with_name("a.safetensors.part"), self.part_of(OTHER)
+        mine.parent.mkdir(parents=True)
+        theirs.write_bytes(BODY + b"more than the model weighs")  # another program's, or another project's
+        other.write_bytes(OTHER[:3000])  # of a model of the same name that declares another fingerprint
+        found = self.report()
+        self.assertEqual((found["models"][0]["partial"], found["models"][0]["to_download"], found["to_download_bytes"]), (None, 5000, 5000))
+        (result,) = self.download(["a.safetensors"])
+        self.assertEqual(result["state"], "downloaded")
+        self.assertEqual((theirs.read_bytes(), other.read_bytes()), (BODY + b"more than the model weighs", OTHER[:3000]))
+
+    def test_a_partial_file_of_this_model_that_is_larger_than_the_model_counts_for_nothing(self) -> None:
+        self.want(self.model())
+        part = self.part_of()
+        part.parent.mkdir(parents=True)
+        part.write_bytes(BODY + b"x")
+        found = self.report()
+        self.assertEqual((found["models"][0]["to_download"], found["to_download_bytes"]), (5000, 5000))
 
     def test_a_redirect_that_never_ends_is_stopped(self) -> None:
         self.want(self.model(path="/loop"))
@@ -693,7 +747,7 @@ class Downloading(Case):
 
     def test_what_a_part_has_already_counts_for_the_room(self) -> None:
         self.want(self.model())
-        part = self.place().with_name("a.safetensors.part")
+        part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY[:4000])
         with mock.patch.object(models.shutil, "disk_usage", return_value=mock.Mock(free=1000)):

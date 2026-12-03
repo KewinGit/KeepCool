@@ -204,6 +204,35 @@ class Opening(Case):
         self.assertEqual(call(opened["url"], "POST", "api/submit", {"code": code, "answers": {"round": self.round, "kind": "choose", "items": []}})[0], 200)
         self.assertEqual([one["page"] for one in review.collect(self.project, self.home)["collected"]], [opened["id"]])
 
+    def test_answers_that_are_set_aside_are_told_in_the_result(self) -> None:
+        self.answer({"id": "red-1", "choice": "like"})
+        opened = self.open()
+        aside = list(self.folder.glob("answers-set-aside-*.json"))
+        self.assertEqual(len(aside), 1)
+        self.assertEqual(opened["set_aside"], str(aside[0]))
+
+    def test_answers_that_arrive_while_the_page_is_being_opened_are_not_set_aside(self) -> None:
+        first = self.open()
+        code = call(first["url"])[1]["code"]
+        real, done = review._alive, []
+
+        def alive(document: dict) -> bool:
+            if not done:  # the person presses Send just after the server was asked, and the server ends
+                done.append(1)
+                self.assertEqual(call(first["url"], "POST", "api/submit", {"code": code, "answers": {"round": self.round, "kind": "choose", "items": []}})[0], 200)
+                deadline = time.monotonic() + 20
+                while real(document) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                return False
+            return real(document)
+
+        with mock.patch.object(review, "_alive", alive), self.assertRaisesRegex(ReviewError, "answers are already there"):
+            self.open()
+        self.assertTrue(self.answers.exists())
+        self.assertEqual(list(self.folder.glob("answers-set-aside-*.json")), [])
+        self.assertEqual(formats.read(first["page_file"], "page")["state"], "sent")
+        self.assertEqual([one["page"] for one in review.collect(self.project, self.home)["collected"]], [first["id"]])
+
     def test_two_opens_at_once_give_the_same_page(self) -> None:
         real, gate = review._launch, threading.Barrier(2)
         opened: "list[Any]" = []

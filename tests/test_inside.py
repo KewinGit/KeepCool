@@ -86,6 +86,12 @@ class Place(Case):
                 self.refused(*parts, says="git")
         self.assertEqual(place(self.project, self.project / ".gitignore"), self.project / ".gitignore")
 
+    @unittest.skipUnless(os.name == "nt", "a colon in a name is a stream of another file only on Windows")
+    def test_a_name_with_a_colon_is_refused_because_it_is_a_stream_of_another_file(self) -> None:
+        for parts in (("rules.json:evil",), ("keepcool", "rounds", "a-01", "round.json:stream"), ("folder:x", "file")):
+            with self.subTest(parts=parts):
+                self.refused(*parts, says="colon")
+
     def test_the_folder_of_git_is_refused_by_its_short_name(self) -> None:
         (self.project / ".git").mkdir()
         self.refused(short_name(self.project / ".git").name, "hooks", "pre-commit", says="git")

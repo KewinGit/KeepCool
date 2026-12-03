@@ -387,6 +387,12 @@ class TestSubmit(WithFake):
         self.assertEqual(self.fake.executions, [])
 
 
+class TestNaturalOrder(unittest.TestCase):
+    def test_a_name_with_a_digit_that_is_not_a_decimal_one_is_put_in_order_and_does_not_fail(self) -> None:
+        self.assertEqual(sorted(["a10", "a2"], key=comfy._natural), ["a2", "a10"])
+        comfy._natural("\xb21.png")
+
+
 class TestQueue(WithFake):
     def test_a_running_job_and_the_waiting_ones(self) -> None:
         first = self.comfy.submit(holding(), round="hold", project="proj", item="one")
