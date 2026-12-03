@@ -127,7 +127,7 @@ class Create(Case):
         self.assertEqual(config["pages"], {"language": "it"})
         self.assertEqual(config["rounds_without_approval"], 3)
         self.assertEqual(rules.load(self.project), [])
-        self.assertEqual((self.keepcool / ".gitignore").read_text(encoding="utf-8").splitlines(), ["rounds/", "proposals/*/"])
+        self.assertEqual((self.keepcool / ".gitignore").read_text(encoding="utf-8").splitlines(), ["rounds/", "proposals/*/", "generated/"])
         for empty in ("styles", "recipes", "workflows", "scenes", "votes", "approved", "rounds"):
             self.assertFalse((self.keepcool / empty).exists(), empty)
         self.assertEqual(made["already"], [])
@@ -231,10 +231,10 @@ class Create(Case):
         self.keepcool.mkdir()
         (self.keepcool / ".gitignore").write_bytes(b"cache/\n*.tmp")  # no newline at the end
         setup.create(self.project, home=self.home)
-        self.assertEqual((self.keepcool / ".gitignore").read_text(encoding="utf-8").splitlines(), ["cache/", "*.tmp", "rounds/", "proposals/*/"])
+        self.assertEqual((self.keepcool / ".gitignore").read_text(encoding="utf-8").splitlines(), ["cache/", "*.tmp", "rounds/", "proposals/*/", "generated/"])
 
     def test_ignore_file_that_has_the_line_already_is_not_doubled(self) -> None:
-        for existing in ("rounds/\nproposals/*/\n", "/rounds/\n/proposals/*/\n", "x\nrounds/  \nproposals/*\n", "x\r\nrounds/\r\nproposals/*/\r\n"):
+        for existing in ("rounds/\nproposals/*/\ngenerated/\n", "/rounds/\n/proposals/*/\n/generated/\n", "x\nrounds/  \nproposals/*\ngenerated\n", "x\r\nrounds/\r\nproposals/*/\r\ngenerated/\r\n"):
             with self.subTest(existing=existing):
                 (self.keepcool).mkdir(exist_ok=True)
                 (self.keepcool / ".gitignore").write_bytes(existing.encode())
@@ -246,20 +246,20 @@ class Create(Case):
         self.keepcool.mkdir()
         (self.keepcool / ".gitignore").write_bytes(b"cache/\r\n")
         setup.create(self.project, home=self.home)
-        self.assertEqual((self.keepcool / ".gitignore").read_bytes(), b"cache/\r\nrounds/\r\nproposals/*/\r\n")
+        self.assertEqual((self.keepcool / ".gitignore").read_bytes(), b"cache/\r\nrounds/\r\nproposals/*/\r\ngenerated/\r\n")
 
     def test_a_file_that_has_only_the_rounds_line_gets_the_other_one(self) -> None:
         self.keepcool.mkdir()
         (self.keepcool / ".gitignore").write_bytes(b"rounds/\n")
         done = setup.create(self.project, home=self.home)
-        self.assertEqual((self.keepcool / ".gitignore").read_bytes(), b"rounds/\nproposals/*/\n")
+        self.assertEqual((self.keepcool / ".gitignore").read_bytes(), b"rounds/\nproposals/*/\ngenerated/\n")
         self.assertIn("keepcool/.gitignore", done["made"])
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_the_page_of_a_proposal_stays_out_of_git_and_its_file_goes_in(self) -> None:
         setup.create(self.project, home=self.home)
         subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
-        for name, ignored in (("proposals/r-007/data.json", True), ("proposals/r-007/evidence/e1.png", True), ("proposals/r-007.json", False), ("proposals/t-001.json", False), ("rounds/plants-01/round.json", True), ("votes/plants-01.json", False)):
+        for name, ignored in (("proposals/r-007/data.json", True), ("proposals/r-007/evidence/e1.png", True), ("proposals/r-007.json", False), ("proposals/t-001.json", False), ("rounds/plants-01/round.json", True), ("votes/plants-01.json", False), ("generated/plan-20260131093000-0a1b/plan.json", True), ("generated/plan-20260131093000-0a1b/pass-1/a.png", True)):
             with self.subTest(name=name):
                 done = subprocess.run(["git", "check-ignore", "-q", f"keepcool/{name}"], cwd=self.project, check=False)
                 self.assertEqual(done.returncode == 0, ignored)

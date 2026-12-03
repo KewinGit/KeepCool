@@ -1,0 +1,1107 @@
+"""Drawing with ComfyUI: the plan that a person says yes to, the run that draws exactly that, and the redoing of what did not pass.
+
+Three commands, all printing JSON (progress goes to stderr, one line for each picture):
+
+- plan: says what a recipe would draw now and writes it as keepcool/generated/<plan id>/plan.json. Nothing is asked of a server.
+  The plan has the subjects that have no approved picture yet (or those named, or all of them), what changed since the last round
+  of the family, how many pictures that is ("images"), how many at most with the redoing ("at_most": the first drawing and two
+  passes of redoing for each subject, so three times the pictures), how long it takes (from the seconds that each picture took in
+  the earlier rounds of the same workflow and size, which the origins keep; unknown if there are none), the models that are not on
+  this machine, and the rules that add words. It also has a fingerprint of everything the drawing depends on: the recipe, the
+  styles, the workflow, the rules, the models and the jobs as they come out of them.
+- run: draws the plan, after a yes. The yes is the number of pictures that the person was shown, and it is refused if it is not
+  the number in the plan, or if what would be drawn now is not what the plan says any more (the fingerprints differ): a yes covers
+  exactly what was shown. Then the server is started if it is not running (and it is said if this run started it), the models
+  are asked of the server, the card is waited for when the limits of the machine say so, and the jobs go one at a time: the next
+  is sent when the one before it is done, so that there is never more than one of ours waiting, and never more than two even
+  when an earlier run left one behind. Each job carries the name of the plan (and the label), because a round gets its number
+  only at the end. Each picture is fetched into the folder of the plan, and the state is written after each (state.json), so
+  that a run that was stopped goes on from there: what was made is not made again, and a job that is still in the queue of the
+  server is waited for, not sent a second time. At the end the folder has a sources.json with the origin of every picture (what
+  recipes.origin_of says, with the plan, the version of ComfyUI and the seconds the picture took), and rounds.create makes the
+  round from it, of the kind of the plan and the family of the recipe.
+- redo: draws again only some items of a round that nobody has seen, each with something changed (words added to the prompt or to
+  the negative prompt, or a new seed), with the recipe, the workflow and the rest as they were, and makes the round that takes its
+  place (rounds.create with replaces and redone). The other items come over as they are, with the same files and the same origins.
+  What was done is in the origin of each redone item. The pictures of all the passes of a plan together never go over the "at_most"
+  of the plan, and a subject is redone twice at most, as rounds.py insists.
+
+A job that fails is told with its reason and the others go on; the round has the pictures that were made, and the result says
+what failed. A job that ran out of video memory gets the memory freed once and is tried again, then told. A job that the server lost
+(it was restarted, or the queue cleared) is sent again once. A server that stops answering ends the run, with the state kept.
+Ctrl-C and SIGTERM cancel the jobs of ours that are waiting or running and keep what is there, and the result says how to go on.
+
+Two runs of the same plan cannot go at once: the run puts its process in the state while it draws (the process number and the
+moment the system says it began, as server.py does for the server), and a second one finds it there and is refused at once.
+The claim is made with the lock of the state held, and only for that moment, because a lock held for the whole run would keep
+anything else out of the file for just as long. A run that was killed leaves a claim of a process that is gone, which counts for nothing.
+
+The server is stopped at the end only if this run started it, its queue is empty, and keep_server is not true. The default is to
+keep it when the round will probably be drawn again: always after a run, and after a redo while a redone subject has a pass left.
+The skill stops it with "comfy stop" when the round is done.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import signal
+import statistics
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from . import comfy, formats, locks, models, recipes, rounds, rules, server
+
+#: The folder of the plans, in the keepcool folder of the project. It is kept out of git (see setup.py).
+FOLDER = "generated"
+
+#: What a plan allows with the redoing: the first drawing, and two more passes for each subject.
+PASSES_ALLOWED = 1 + rounds.MOST_PASSES
+
+#: How many of our jobs may wait in the queue of the server, and how often a full queue is looked at again.
+MOST_WAITING = 2
+ROOM_POLL_S = 2.0
+
+#: How many of the latest seconds-per-picture of the earlier rounds the estimate is made from.
+SAMPLES = 30
+
+_LONGEST_LABEL = 200
+
+
+class GenerateError(ValueError):
+    """What was asked cannot be done as asked. The message says why, and what to do."""
+
+
+class _Stopped(Exception):
+    """The run cannot go on and keeps what it has: the server is gone, or the card stays busy. The message says why."""
+
+
+def _say(text: str) -> None:
+    print(f"keepcool: {text}", file=sys.stderr, flush=True)
+
+
+def _project(project: "str | Path") -> Path:
+    try:
+        path = Path(project).resolve()
+        if path.is_dir():
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise GenerateError(f"{project}: there is no such folder.")
+
+
+def _plan_folder(root: Path, plan_id: str) -> Path:
+    if not isinstance(plan_id, str) or not formats.PLAN_ID.match(plan_id):
+        raise GenerateError(f"{formats._show(plan_id)} is not the id of a plan: it looks like plan-20261231093000-0a1b, and the command that makes a plan says it.")
+    return root / "keepcool" / FOLDER / plan_id
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _copy(value: Any) -> Any:
+    return json.loads(json.dumps(value))
+
+
+def _text(value: Any, what: str) -> "str | None":
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > _LONGEST_LABEL or "\0" in value:
+        raise GenerateError(f"the {what} is a few words, up to {_LONGEST_LABEL} characters, found {formats._show(value)}.")
+    return value.strip()
+
+
+# What is true of a plan
+
+
+def _essence(job: dict) -> dict:
+    """A job without what depends on the rounds there are now (what changed, since which round), which is not what is drawn."""
+    return {name: value for name, value in job.items() if name not in ("changes", "since")}
+
+
+def _parts(root: Path, jobs: "list[dict]") -> "dict[str, str]":
+    """The fingerprints of what a drawing depends on, each apart, so that a plan that is not true can say what changed."""
+    styles = {name: recipes.sha256_of(root / "keepcool" / "styles" / f"{name}.json") for name in sorted({job["style"] for job in jobs if job["style"]})}
+    return {
+        "recipe": _digest(sorted({job["recipe"]["sha256"] for job in jobs})),
+        "style": _digest(styles),
+        "workflow": _digest(sorted({job["workflow"]["sha256"] for job in jobs})),
+        "rules": _digest([[job["item"], job["rules"]] for job in jobs]),
+        "models": _digest(sorted({name for job in jobs for name in job["models"]})),
+        "jobs": _digest([_essence(job) for job in jobs]),
+    }
+
+
+_PARTS_SAY = {
+    "recipe": "the recipe",
+    "style": "a style",
+    "workflow": "the workflow",
+    "rules": "the rules that add words",
+    "models": "the models it needs",
+    "jobs": "the pictures themselves (words, parameters, seeds)",
+}
+
+
+def _fresh(root: Path, recipe: str, subjects: "list[str]") -> "list[dict]":
+    """The jobs of the subjects as the recipe would make them now, whether or not they have an approved picture."""
+    return recipes.describe(root, recipe, subjects, only_missing=False)["jobs"]
+
+
+def _estimate(root: Path, jobs: "list[dict]", at_most: int) -> dict:
+    """How long the drawing takes, from the seconds that the pictures of the same workflow and size took before.
+
+    Each kind of job (workflow and size) is estimated by the median of what the pictures like it took in the rounds of the family,
+    the latest SAMPLES of them. If there is no such picture for some kind, the time is unknown, and it is said so.
+    """
+    seen: "dict[tuple, list[float]]" = {}
+    folder = root / "keepcool" / "rounds"
+    entries = []
+    try:
+        for entry in folder.iterdir():
+            if (entry / "round.json").is_file():
+                entries.append(entry)
+    except OSError:
+        entries = []
+    documents = []
+    for entry in entries:
+        try:
+            documents.append(rounds.read(entry))
+        except (formats.FormatError, OSError):
+            continue
+    documents.sort(key=lambda document: document["number"])
+    family = jobs[0]["family"]
+    for document in documents:
+        if document["family"] != family:
+            continue
+        for item in document["items"]:
+            origin = item.get("origin")
+            if not isinstance(origin, dict) or not isinstance(origin.get("workflow"), dict) or not isinstance(origin.get("parameters"), dict):
+                continue
+            took = origin.get("seconds")
+            if type(took) in (int, float) and took > 0:
+                seen.setdefault(_kind_of_job(origin), []).append(float(took))
+    total, used = 0.0, {}
+    for job in jobs:
+        found = seen.get(_kind_of_job(job), [])[-SAMPLES:]
+        if not found:
+            return {"seconds_per_image": None, "samples": 0, "total_s": None, "at_most_s": None}
+        total += statistics.median(found)
+        used[_kind_of_job(job)] = len(found)
+    each = total / len(jobs)
+    return {"seconds_per_image": round(each, 2), "samples": sum(used.values()), "total_s": round(total, 2), "at_most_s": round(each * at_most, 2)}
+
+
+def _kind_of_job(job: dict) -> tuple:
+    """What a picture takes its time from: the workflow, and the size."""
+    parameters = job["parameters"]
+    return (job["workflow"].get("sha256"), parameters.get("width"), parameters.get("height"))
+
+
+def _models_info(root: Path, jobs: "list[dict]", home: "str | Path | None", models_folder: "str | Path | None") -> dict:
+    """The models the jobs need, and which of them this machine does not have: {"needed", "missing", "unlisted", "notes"}.
+
+    "unlisted" are models that the workflow loads and keepcool.json does not list, so nothing is known of them here. If the models
+    of this machine cannot be looked at (no models folder is known, say), that is a note and "missing" is empty: it is not known.
+    """
+    needed = list(dict.fromkeys(name for job in jobs for name in job["models"]))
+    info: dict = {"needed": needed, "missing": [], "unlisted": [], "notes": []}
+    if not needed:
+        return info
+    try:
+        report = models.report(root, home=home, models_folder=models_folder)
+    except (models.ModelsError, formats.FormatError, OSError) as error:
+        info["notes"].append(f"The models of this machine could not be looked at, so which are missing is not known: {error}")
+        return info
+    by_file = {entry["file"]: entry for entry in report["models"] if entry.get("file")}
+    for name in needed:
+        entry = by_file.get(name)
+        if entry is None:
+            info["unlisted"].append(name)
+        elif entry["state"] != "there":
+            info["missing"].append({"file": name, "state": entry["state"], "bytes": entry.get("bytes"), "to_download": entry.get("to_download"), "can_download": entry.get("can_download")})
+    info["notes"] += report.get("notes", [])
+    return info
+
+
+def _rules_adding_words(jobs: "list[dict]") -> "list[dict]":
+    """The rules that put words in the prompts, once each: what they add, and for which subjects."""
+    found: "dict[str, dict]" = {}
+    for job in jobs:
+        for rule in job["rules"]:
+            entry = found.setdefault(rule["id"], {"id": rule["id"], "scope": rule["scope"], **{name: rule[name] for name in ("prompt", "negative") if name in rule}, "subjects": []})
+            if job["subject"] not in entry["subjects"]:
+                entry["subjects"].append(job["subject"])
+    return list(found.values())
+
+
+def plan(
+    project: "str | Path",
+    recipe: str,
+    *,
+    subjects: "list[str] | None" = None,
+    include_approved: bool = False,
+    kind: str = "choose",
+    label: "str | None" = None,
+    home: "str | Path | None" = None,
+    models_folder: "str | Path | None" = None,
+) -> dict:
+    """Plans the drawing of a recipe, writes the plan, and returns it (with "path", and the jobs short: the file has them whole).
+
+    The subjects are those named, or else all of the recipe; the ones that have an approved picture are left out unless
+    include_approved. kind is the kind of the round that comes of it. Nothing is asked of a server. A recipe that is not sound is
+    a RecipeError that says everything wrong; nothing to draw is a GenerateError.
+    """
+    root = _project(project)
+    if kind not in formats.ROUND_KINDS:
+        raise GenerateError(f'"{kind}" is not a kind of round. The kinds are: {", ".join(formats.ROUND_KINDS)}.')
+    label = _text(label, "label")
+    found = recipes.describe(root, recipe, subjects, only_missing=not include_approved)
+    jobs = found["jobs"]
+    if not jobs:
+        raise GenerateError("there is nothing to draw: every subject asked for has an approved picture already. Name a subject with --subject, or ask for --all, to draw it again.")
+    names = list(dict.fromkeys(job["subject"] for job in jobs))
+    images = len(jobs)
+    at_most = images * PASSES_ALLOWED
+    parts = _parts(root, jobs)
+    info = _models_info(root, jobs, home, models_folder)
+    document: dict = {
+        "id": "",
+        "created": formats.timestamp(),
+        "recipe": recipe,
+        "family": found["family"],
+        "kind": kind,
+        "subjects": names,
+        "images": images,
+        "at_most": at_most,
+        "digest": _digest(parts),
+        "digests": parts,
+        "jobs": jobs,
+        "estimate": _estimate(root, jobs, at_most),
+        "models": info,
+        "rules": _rules_adding_words(jobs),
+        "changes": found["changes"],
+        "missing": found["missing"],
+        "notes": found["notes"],
+    }
+    if label:
+        document["label"] = label
+    folder = _make_folder(root, document)
+    formats.create(folder / "plan.json", "plan", document)
+    return {**{name: value for name, value in document.items() if name != "jobs"}, "jobs": [{"item": job["item"], "subject": job["subject"], "seed": job["seed"]} for job in jobs], "path": str(folder / "plan.json")}
+
+
+def _make_folder(root: Path, document: dict) -> Path:
+    """The folder of a new plan, which gives the plan its id: the time, and four digits so that two plans of one second differ."""
+    parent = root / "keepcool" / FOLDER
+    parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        identifier = f"plan-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}"
+        try:
+            (parent / identifier).mkdir()
+        except FileExistsError:
+            continue
+        document["id"] = identifier
+        return parent / identifier
+
+
+def read_plan(project: "str | Path", plan_id: str) -> dict:
+    """A plan that was made, checked."""
+    folder = _plan_folder(_project(project), plan_id)
+    try:
+        return formats.read(folder / "plan.json", "plan")
+    except FileNotFoundError:
+        raise GenerateError(f"there is no plan {plan_id} in this project. Make one with the plan command.") from None
+
+
+def _check_true(root: Path, document: dict) -> "list[dict]":
+    """The jobs as they would be made now, if they are what the plan says; otherwise a GenerateError that says what changed."""
+    try:
+        jobs = _fresh(root, document["recipe"], document["subjects"])
+        parts = _parts(root, jobs)
+    except (recipes.RecipeError, formats.FormatError, rules.RulesError, OSError) as error:
+        raise GenerateError(f"the plan {document['id']} is not what would be drawn now: {error} Make a new plan and show it again.") from None
+    changed = [name for name in parts if parts[name] != document["digests"].get(name)]
+    if changed or _digest(parts) != document["digest"] or [job["item"] for job in jobs] != [job["item"] for job in document["jobs"]]:
+        what = ", ".join(_PARTS_SAY.get(name, name) for name in changed) or "the pictures themselves"
+        raise GenerateError(f"the plan {document['id']} is not what would be drawn now: {what} changed since it was made. A yes covers exactly what was shown, so make a new plan and show it again.")
+    return jobs
+
+
+# The state of a run
+
+
+def _client_name(plan_id: str) -> str:
+    """The name that the jobs of a plan carry as clients of the server: the same in every run of it, so that a run that goes on knows its own jobs."""
+    return "g" + hashlib.sha256(plan_id.encode("utf-8")).hexdigest()[:12]
+
+
+def _alive(runner: dict) -> bool:
+    """Whether the process in a claim is still the one that made it: same number, and it began at the same moment."""
+    began = server.process_began(runner["pid"])
+    return began is not None and (not runner["began"] or began == runner["began"])
+
+
+@contextlib.contextmanager
+def _claimed(state_path: Path, plan_id: str) -> Iterator[dict]:
+    """The state of the run with this process put in it as the one that draws; gives it up at the end.
+
+    The check and the claim are made with the lock of the file held, and only that: the lock is not held while drawing, which
+    takes as long as the plan does. A claim of a process that is gone is no claim. GenerateError if another run holds it.
+    """
+    token = secrets.token_hex(8)
+    try:
+        with locks.alone(state_path):
+            try:
+                state = formats.read(state_path, "run")
+            except FileNotFoundError:
+                state = {"plan": plan_id, "client": _client_name(plan_id), "passes": []}
+            runner = state.get("runner")
+            if runner is not None and _alive(runner):
+                raise GenerateError(f"another run of the plan {plan_id} is drawing now (process {runner['pid']}). Wait for it, or stop it, and run this again: it goes on from where that one is.")
+            state["runner"] = {"pid": os.getpid(), "began": server.process_began(os.getpid()) or "", "token": token}
+            formats.write(state_path, "run", state)
+    except locks.Busy as error:
+        raise GenerateError(str(error)) from None
+    try:
+        yield state
+    finally:
+        with contextlib.suppress(OSError, formats.FormatError):
+            with locks.alone(state_path):
+                latest = formats.read(state_path, "run")
+                if (latest.get("runner") or {}).get("token") == token:
+                    del latest["runner"]
+                    formats.write(state_path, "run", latest)
+
+
+@contextlib.contextmanager
+def _terminating() -> Iterator[None]:
+    """SIGTERM ends a run the way Ctrl-C does, so that both cancel what is waiting and keep what is there."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def ended(number: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    try:
+        before = signal.signal(signal.SIGTERM, ended)
+    except (ValueError, OSError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def _committed(one: dict) -> int:
+    """How many pictures a pass takes from the yes: all of its items, or, if it was given up, those that were settled."""
+    if one["state"] == "abandoned":
+        return sum(1 for each in one["items"] if each["state"] in ("done", "failed"))
+    return len(one["items"])
+
+
+# Drawing
+
+
+class _Painter:
+    """One pass of a run, being drawn: the jobs one at a time, the state kept after each, the pictures fetched into the folder of the pass."""
+
+    def __init__(self, root: Path, folder: Path, state: dict, state_path: Path, one: dict, client: comfy.Comfy, round_name: str, home: "str | Path | None", say: "Callable[[str], None]", pause_s: float) -> None:
+        self.root, self.folder, self.state, self.state_path, self.one = root, folder, state, state_path, one
+        self.client, self.round_name, self.home, self.say, self.pause_s = client, round_name, home, say, pause_s
+        self.jobs = {job["item"]: job for job in one["jobs"]}
+        self.workflows: "dict[str, dict]" = {}
+        self.version: "str | None" = None
+
+    def save(self) -> None:
+        formats.write(self.state_path, "run", self.state)
+
+    def workflow_of(self, job: dict) -> dict:
+        name = job["workflow"]["name"]
+        if name not in self.workflows:
+            workflow, found = recipes.load_workflow(self.root, name)
+            if found["sha256"] != job["workflow"]["sha256"]:
+                raise GenerateError(f'the workflow "{name}" is not the one that this pass was made with: it changed.')
+            self.workflows[name] = workflow
+        return self.workflows[name]
+
+    def draw(self) -> None:
+        """Draws what is waiting, and what is in the queue of the server from before. Raises KeyboardInterrupt, _Stopped."""
+        try:
+            self.version = self.client.version().version
+        except comfy.ComfyError:
+            self.version = None
+        items = self.one["items"]
+        todo = [each for each in items if each["state"] in ("waiting", "queued") or (each["state"] == "failed" and self.one.get("retry"))]
+        for place, each in enumerate(todo):
+            if each["state"] == "failed":
+                each.update(state="waiting", attempts=0)
+                for name in ("reason", "freed", "lost"):
+                    each.pop(name, None)
+            self.make(each)
+            if self.pause_s > 0 and place < len(todo) - 1:
+                self.say(f"waiting {self.pause_s:g} seconds before the next picture")
+                time.sleep(self.pause_s)
+
+    def make(self, each: dict) -> None:
+        job = self.jobs[each["item"]]
+        resumed = each["state"] == "queued"
+        while True:
+            try:
+                if each["state"] != "queued":
+                    self.room()
+                    self.card()
+                    resumed = self.send(job, each)
+                self.client.wait(each["job"])
+                self.collect(each, None if resumed else round(time.time() - each["submitted"], 2))
+                return
+            except comfy.Failed as failure:
+                if failure.out_of_memory and not each.get("freed"):
+                    each["freed"] = True
+                    self.forget_job(each)
+                    self.free()
+                    continue
+                self.fail(each, str(failure))
+                return
+            except comfy.Lost as lost:
+                if each.get("lost"):
+                    self.fail(each, f"{lost} It was lost twice.")
+                    return
+                each["lost"] = True
+                self.forget_job(each)
+                self.say(f"the job of {each['item']} was lost by the server: sending it again once")
+            except comfy.Interrupted as interrupted:
+                self.fail(each, str(interrupted))
+                return
+            except comfy.Refused as refused:
+                self.fail(each, str(refused))
+                return
+            except comfy.Unreachable as gone:
+                self.save()
+                raise _Stopped(str(gone)) from None
+            except (comfy.ComfyError, recipes.RecipeError) as error:
+                self.fail(each, str(error))
+                return
+
+    def forget_job(self, each: dict) -> None:
+        each.pop("job", None)
+        each.pop("submitted", None)
+        each["state"] = "waiting"
+        self.save()
+
+    def room(self) -> None:
+        """Waits until fewer than MOST_WAITING of our jobs are waiting in the queue."""
+        while True:
+            try:
+                waiting = [job for job in self.client.queue().pending if job.ours]
+            except comfy.Unreachable as gone:
+                raise _Stopped(str(gone)) from None
+            if len(waiting) < MOST_WAITING:
+                return
+            time.sleep(ROOM_POLL_S)
+
+    def card(self) -> None:
+        """Waits while the card is busy by the limits of the machine config; stops the run if it stays busy."""
+        done = server.wait_until_free(self.home, say=self.say)
+        if not done["free"]:
+            raise _Stopped(f"the graphics card stayed busy for {done['waited_s']:g} seconds: {done['why']}")
+
+    def send(self, job: dict, each: dict) -> bool:
+        """Sends the job of an item, or takes the one that the server has already, from a run that was killed after sending it. True if the server had it."""
+        try:
+            queue = self.client.queue()
+        except comfy.Unreachable as gone:
+            raise _Stopped(str(gone)) from None
+        for there in (*queue.running, *queue.pending):
+            if there.ours and there.round == self.round_name and there.item == job["item"]:
+                each.update(state="queued", job=there.id)
+                self.save()
+                return True
+        filled = recipes.fill(self.workflow_of(job), job)
+        try:
+            identifier = self.client.submit(filled, round=self.round_name, project=self.root, item=job["item"])
+        except comfy.Unreachable as gone:
+            raise _Stopped(str(gone)) from None
+        each.update(state="queued", job=identifier, submitted=time.time(), attempts=each.get("attempts", 0) + 1)
+        self.save()
+        return False
+
+    def free(self) -> None:
+        try:
+            asked = self.client.free()
+        except comfy.ComfyError:
+            asked = False
+        self.say("the video memory ran out: it was freed, and the picture is tried once more" if asked else "the video memory ran out, and could not be freed now (the queue is not empty): trying once more")
+
+    def collect(self, each: dict, seconds: "float | None") -> None:
+        saved = self.client.pictures(each["job"])
+        if not saved:
+            self.fail(each, "ComfyUI finished the job and saved no picture. The workflow needs a Save node.")
+            return
+        target = self.client.download(saved[0], self.folder)
+        each.update(state="done", file=target.relative_to(self.folder.resolve().parent).as_posix())
+        if seconds is not None:
+            each["seconds"] = seconds
+        each.pop("job", None)
+        each.pop("submitted", None)
+        self.save()
+        made = sum(1 for one in self.one["items"] if one["state"] == "done")
+        self.say(f"{made} of {len(self.one['items'])} made: {each['item']}" + (f" ({seconds:g} s)" if seconds is not None else ""))
+
+    def fail(self, each: dict, reason: str) -> None:
+        each.update(state="failed", reason=reason)
+        each.pop("job", None)
+        each.pop("submitted", None)
+        self.save()
+        self.say(f"{each['item']} failed: {reason}")
+
+    def cancel(self) -> None:
+        """Takes our jobs that are waiting or running out of the server, and puts their items back to waiting. A job that has finished in the meantime stays queued: it is collected when the run goes on."""
+        for each in self.one["items"]:
+            if each["state"] == "queued" and each.get("job"):
+                try:
+                    outcome = self.client.cancel(each["job"])
+                except comfy.ComfyError:
+                    continue
+                if outcome in (comfy.REMOVED, comfy.INTERRUPTED):
+                    self.forget_job(each)
+
+
+def _origin(job: dict, each: dict, plan_id: str, version: "str | None", extra: "dict | None" = None) -> dict:
+    origin = recipes.origin_of(job)
+    origin["plan"] = plan_id
+    if version:
+        origin["comfyui"] = version
+    if "seconds" in each:
+        origin["seconds"] = each["seconds"]
+    origin.update(extra or {})
+    return origin
+
+
+def _round_name(plan_id: str, number: int, label: "str | None") -> str:
+    """The name that the jobs of a pass carry on the server: the plan (and the pass after the first), and the label."""
+    return plan_id + ("" if number == 1 else f"-pass{number}") + (f" {label}" if label else "")
+
+
+def _make_pass(state: dict, document: dict, action: str, jobs: "list[dict]", extra: dict) -> dict:
+    one = {"number": len(state["passes"]) + 1, "action": action, "state": "running", "started": formats.timestamp(), "items": [{"item": job["item"], "seed": job["seed"], "state": "waiting"} for job in jobs], "jobs": jobs, **extra}
+    if document.get("label"):
+        one["label"] = document["label"]
+    state["passes"].append(one)
+    return one
+
+
+def _server(home: "str | Path | None", say: "Callable[[str], None]", recipe: str, root: Path) -> "tuple[comfy.Comfy, bool]":
+    """The server, started if there was none, and what the models say: GenerateError if the server lacks something that the recipe needs."""
+    try:
+        client, started = server.ensure(home)
+    except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError) as error:
+        raise GenerateError(str(error)) from None
+    say("ComfyUI was not running: it was started for this run" if started else "ComfyUI is running already: it is used as it is")
+    problems = recipes.check(root, recipe, client.address)
+    if not problems["ok"]:
+        raise GenerateError(f'ComfyUI at {client.address} cannot draw the recipe "{recipe}": ' + " | ".join(problems["problems"]))
+    return client, started
+
+
+def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable[[str], None]") -> dict:
+    """Stops the server if this run started it, its queue is empty and it is not to be kept; says what was done and why."""
+    started = bool(one.get("server", {}).get("started"))
+    if not started:
+        return {"started_by_this_run": False, "stopped": False, "why": "this run did not start it"}
+    if keep:
+        return {"started_by_this_run": True, "stopped": False, "why": "kept for the redoing; stop it with the comfy stop command when the round is done"}
+    try:
+        server.stop(home)
+    except server.ServerError as error:
+        return {"started_by_this_run": True, "stopped": False, "why": str(error)}
+    say("ComfyUI, which this run started, was stopped")
+    return {"started_by_this_run": True, "stopped": True, "why": "this run started it, its queue was empty and it was not to be kept"}
+
+
+def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Painter, entries: "list[dict]", create: dict, home: "str | Path | None") -> "str | None":
+    """Makes the round of a pass from the pictures that were made. Returns its name, or None if no picture was made."""
+    if not any(each["state"] == "done" for each in one["items"]):
+        one["state"] = "stopped"
+        one["retry"] = True
+        painter.save()
+        return None
+    formats.write(folder / "sources.json", "sources", {"items": entries, "plan": document["id"], "created": formats.timestamp()})
+    try:
+        made_round = rounds.create(root, kind=document["kind"], source={"folder": str(folder), "family": document["family"]}, family=document["family"], label=document.get("label"), home=home, **create)
+    except (rounds.RoundError, formats.FormatError, OSError) as error:
+        one["state"] = "stopped"
+        painter.save()
+        raise GenerateError(f"the pictures are in {folder}, but the round could not be made: {error} Run the same command again to try the round once more.") from None
+    one.update(state="done", round=made_round.name, finished=formats.timestamp())
+    one.pop("retry", None)
+    painter.save()
+    return made_round.name
+
+
+def _server_left(one: dict, why: str) -> dict:
+    return {"started_by_this_run": bool(one.get("server", {}).get("started")), "stopped": False, "why": why}
+
+
+def _stopped_result(one: dict, why: str, how: str) -> dict:
+    return {
+        "stopped": True,
+        "why": why,
+        "pass": one["number"],
+        "made": sum(1 for each in one["items"] if each["state"] == "done"),
+        "failed": [{"item": each["item"], "reason": each.get("reason", "")} for each in one["items"] if each["state"] == "failed"],
+        "waiting": sum(1 for each in one["items"] if each["state"] in ("waiting", "queued")),
+        "round": None,
+        "server": _server_left(one, "the run is not finished, so the server is left as it is"),
+        "to_go_on": how,
+    }
+
+
+def _drawn(one: dict, name: "str | None", extra: dict) -> dict:
+    return {
+        "stopped": False,
+        "pass": one["number"],
+        "action": one["action"],
+        "round": name,
+        "made": sum(1 for each in one["items"] if each["state"] == "done"),
+        "asked": len(one["items"]),
+        "failed": [{"item": each["item"], "reason": each.get("reason", "")} for each in one["items"] if each["state"] == "failed"],
+        "seconds": round(sum(each.get("seconds", 0) for each in one["items"]), 2),
+        **extra,
+    }
+
+
+def _go(
+    root: Path,
+    folder: Path,
+    document: dict,
+    action: str,
+    prepare: "Callable[[dict], tuple[dict, list[dict], dict]]",
+    entries: "Callable[[dict, dict], list[dict]]",
+    create: "Callable[[dict], dict]",
+    keep: "bool | None",
+    keep_when_auto: bool,
+    home: "str | Path | None",
+    pause_s: float,
+    say: "Callable[[str], None]",
+    how_to_go_on: str,
+) -> dict:
+    """The common course of a run and of a redo: claim, find or make the pass, connect, draw, make the round, end the server.
+
+    prepare(state) says which pass this is: the one that is there to be resumed (or {}), the jobs of a new one and its extra fields.
+    entries(pass, {"version"}) gives the items of sources.json, and create(pass) the arguments of rounds.create that are the pass's own.
+    """
+    state_path = folder / "state.json"
+    with _claimed(state_path, document["id"]) as state:
+        existing, jobs, extra = prepare(state)
+        if existing and existing["state"] == "done":
+            return {**_drawn(existing, existing.get("round"), {}), "already_done": True}
+        resumed = bool(existing)
+        one = existing or _make_pass(state, document, action, jobs, extra)
+        one["state"] = "running"
+        if resumed:
+            one["retry"] = True
+        formats.write(state_path, "run", state)
+        pass_folder = folder / f"pass-{one['number']}"
+        pass_folder.mkdir(exist_ok=True)
+        began = time.monotonic()
+        with _terminating():
+            painter = None
+            try:
+                client, started = _server(home, say, document["recipe"], root)
+                if started:
+                    one.setdefault("server", {})["started"] = True
+                client.client = state["client"]
+                painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s)
+                painter.save()
+                painter.draw()
+                name = _finish(root, pass_folder, document, one, painter, entries(one, {"version": painter.version}), create(one), home)
+            except KeyboardInterrupt:
+                if painter is not None:
+                    painter.cancel()
+                one["state"] = "stopped"
+                one["retry"] = True
+                formats.write(state_path, "run", state)
+                return _stopped_result(one, "it was interrupted (Ctrl-C or SIGTERM): what was made is kept, and what was waiting or running was taken out of the queue of ComfyUI", how_to_go_on)
+            except _Stopped as reason:
+                one["state"] = "stopped"
+                one["retry"] = True
+                formats.write(state_path, "run", state)
+                return _stopped_result(one, str(reason), how_to_go_on)
+            except GenerateError:
+                if one["state"] == "running":
+                    one["state"] = "stopped"
+                formats.write(state_path, "run", state)
+                raise
+        result = _drawn(one, name, {"folder": str(pass_folder), "resumed": resumed, "wall_s": round(time.monotonic() - began, 1)})
+        if name is None:
+            result.update(stopped=True, why="no picture was made", to_go_on=how_to_go_on, server=_server_left(one, "the run is not finished, so the server is left as it is"))
+        else:
+            result["server"] = _end_server(home, one, keep_when_auto if keep is None else keep, say)
+        formats.write(state_path, "run", state)
+        result["spent"] = sum(_committed(each) for each in state["passes"])
+        result["at_most"] = document["at_most"]
+        return result
+
+
+def run(
+    project: "str | Path",
+    plan_id: str,
+    images: int,
+    *,
+    home: "str | Path | None" = None,
+    keep_server: "bool | None" = None,
+    pause_s: float = 0.0,
+    say: "Callable[[str], None]" = _say,
+) -> dict:
+    """Draws a plan that a person said yes to, and makes its round. See the top of this file.
+
+    images is the number the person was shown. A run that was stopped goes on from where it was: ask again with the same
+    arguments. Returns what was made, what failed and why, the round, and what was done with the server; with "stopped" true
+    if it ended without the round, and then "to_go_on" says what to run.
+    """
+    root = _project(project)
+    folder = _plan_folder(root, plan_id)
+    document = read_plan(root, plan_id)
+    if type(images) is not int or images != document["images"]:
+        raise GenerateError(
+            f"the plan {plan_id} is for {document['images']} images (at most {document['at_most']} with the redoing) and {formats._show(images)} was given. A yes covers exactly what was shown: "
+            f"run it with --images {document['images']} if that is what was agreed to, or make a new plan."
+        )
+    if pause_s < 0:
+        raise GenerateError("the pause between two pictures is a number of seconds, not less than 0.")
+    state_path = folder / "state.json"
+    state_now = _read_state(state_path)
+    first = next((one for one in (state_now or {}).get("passes", []) if one["action"] == "run"), None)
+    if first is not None and first["state"] == "done":
+        return {**_drawn(first, first.get("round"), {}), "already_done": True}
+    jobs = _check_true(root, document)
+
+    def prepare(state: dict) -> "tuple[dict, list[dict], dict]":
+        there = next((one for one in state["passes"] if one["action"] == "run"), None)
+        return (there or {}), [_copy(job) for job in jobs], {}
+
+    def entries(one: dict, extra: dict) -> "list[dict]":
+        return [
+            {"id": each["item"], "subject": job["subject"], "family": document["family"], "file": Path(each["file"]).name, "origin": _origin(job, each, document["id"], extra["version"])}
+            for each in one["items"]
+            if each["state"] == "done"
+            for job in [next(job for job in one["jobs"] if job["item"] == each["item"])]
+        ]
+
+    how = f"run the same command again: generate run --project <project> --plan {plan_id} --images {images}"
+    return _go(root, folder, document, "run", prepare, entries, lambda one: {}, keep_server, True, home, pause_s, say, how)
+
+
+def _read_state(path: Path) -> "dict | None":
+    try:
+        return formats.read(path, "run")
+    except FileNotFoundError:
+        return None
+
+
+# Redoing
+
+
+def _split(pairs: "list[str] | None", option: str, words: str) -> "dict[str, str]":
+    found: "dict[str, str]" = {}
+    for text in pairs or []:
+        identifier, equals, said = text.partition("=")
+        if not equals or not identifier.strip() or not said.strip():
+            raise GenerateError(f"--{option} wants ITEM={words}: the id of an item, an equals sign and the words, found {text!r}.")
+        if identifier.strip() in found:
+            raise GenerateError(f'--{option} names "{identifier.strip()}" twice.')
+        found[identifier.strip()] = said.strip()
+    return found
+
+
+def _again(root: Path, origin: dict, item: str) -> dict:
+    """The job that made an item, rebuilt from its origin, with the nodes of the recipe: only if the recipe and the workflow are what they were."""
+    for name in ("recipe", "workflow"):
+        if not isinstance(origin.get(name), dict) or not isinstance(origin[name].get("name"), str) or not isinstance(origin[name].get("sha256"), str):
+            raise GenerateError(f'"{item}" does not say which {name} drew it, so it cannot be drawn again with the same.')
+    for name in ("subject", "family", "seed", "prompt", "negative", "parameters", "models", "rules"):
+        if name not in origin:
+            raise GenerateError(f'the origin of "{item}" has no "{name}", so it cannot be drawn again with the same.')
+    try:
+        now = recipes.describe(root, origin["recipe"]["name"], [origin["subject"]], only_missing=False)["jobs"]
+        found = recipes.load_workflow(root, origin["workflow"]["name"])[1]
+    except (recipes.RecipeError, formats.FormatError, rules.RulesError, OSError) as error:
+        raise GenerateError(f'"{item}" cannot be drawn again: {error}') from None
+    if now[0]["recipe"]["sha256"] != origin["recipe"]["sha256"] or found["sha256"] != origin["workflow"]["sha256"]:
+        raise GenerateError(f'"{item}" cannot be drawn again with the same recipe and workflow: the recipe "{origin["recipe"]["name"]}" or the workflow "{origin["workflow"]["name"]}" changed since it was drawn. Make a plan for the recipe as it is now.')
+    return {
+        "item": item,
+        "subject": origin["subject"],
+        "seed": origin["seed"],
+        "style": origin.get("style"),
+        "family": origin["family"],
+        "prompt": origin["prompt"],
+        "negative": origin["negative"],
+        "rules": origin["rules"],
+        "parameters": origin["parameters"],
+        "models": origin["models"],
+        "workflow": origin["workflow"],
+        "recipe": origin["recipe"],
+        "nodes": now[0]["nodes"],
+    }
+
+
+def _add_words(text: str, more: str, item: str, which: str) -> "tuple[str, str]":
+    """The words with the new ones added, and the ones that were added: a phrase that the words have already is not added again."""
+    words = recipes._phrases(text)
+    new = recipes._added(words, more)
+    if not new:
+        raise GenerateError(f'"{item}" has all the words given for the {which} already, so adding them would draw the same picture.')
+    return ", ".join(words), ", ".join(new)
+
+
+def redo(
+    project: "str | Path",
+    round_name: str,
+    redone: "dict[str, str]",
+    *,
+    how: "dict[str, str] | None" = None,
+    prompt: "dict[str, str] | None" = None,
+    negative: "dict[str, str] | None" = None,
+    new_seed: "list[str] | None" = None,
+    images: "int | None" = None,
+    home: "str | Path | None" = None,
+    keep_server: "bool | None" = None,
+    pause_s: float = 0.0,
+    say: "Callable[[str], None]" = _say,
+) -> dict:
+    """Draws again some items of a round that nobody has seen, each with a change, and makes the round that replaces it. See the top of this file.
+
+    redone says why each item is redone (item id to words). Each needs a change: words for the prompt or for the negative prompt,
+    or a new seed. images, if given, must be the number of items. The pictures of all the passes of the plan, this one included, may
+    not go over the "at_most" of the plan. The same command again goes on with a pass that was stopped.
+    """
+    root = _project(project)
+    how, prompt, negative, new_seed = how or {}, prompt or {}, negative or {}, list(new_seed or [])
+    earlier = _earlier(root, round_name, redone, home)
+    wanted = rounds._wanted({identifier: {"why": why, **({"how": how[identifier]} if identifier in how else {})} for identifier, why in redone.items()})
+    try:
+        passes = rounds._passes(earlier, wanted)
+    except rounds.RoundError as error:
+        raise GenerateError(str(error)) from None
+    for name, given in (("--how", how), ("--prompt", prompt), ("--negative", negative)):
+        stray = [identifier for identifier in given if identifier not in wanted]
+        if stray:
+            raise GenerateError(f"{name} names {', '.join(stray)}, which --redone does not: say why it is redone first.")
+    stray = [identifier for identifier in new_seed if identifier not in wanted]
+    if stray:
+        raise GenerateError(f"--new-seed names {', '.join(stray)}, which --redone does not: say why it is redone first.")
+    bare = [identifier for identifier in wanted if identifier not in prompt and identifier not in negative and identifier not in new_seed]
+    if bare:
+        raise GenerateError(f"nothing is changed for {', '.join(bare)}: with the same words and the same seed the same picture comes out. Give --prompt, --negative or --new-seed for each.")
+    if images is not None and images != len(wanted):
+        raise GenerateError(f"{len(wanted)} items are to be redone and --images says {images}.")
+    if pause_s < 0:
+        raise GenerateError("the pause between two pictures is a number of seconds, not less than 0.")
+    items = {item["id"]: item for item in earlier["document"]["items"]}
+    plans = {(items[identifier].get("origin") or {}).get("plan") for identifier in wanted}
+    if len(plans) != 1 or not isinstance(next(iter(plans)), str) or not formats.PLAN_ID.match(next(iter(plans))):
+        raise GenerateError(f'the items to redo must have been drawn by one plan of KeepCool, and their origins say {", ".join(sorted(str(each) for each in plans))}. A picture that came from elsewhere is not drawn again here.')
+    plan_id = next(iter(plans))
+    document = read_plan(root, plan_id)
+    folder = _plan_folder(root, plan_id)
+    jobs, changed = [], {}
+    for identifier in wanted:
+        job = _again(root, items[identifier]["origin"], identifier)
+        change: dict = {}
+        if identifier in prompt:
+            job["prompt"], change["prompt"] = _add_words(job["prompt"], prompt[identifier], identifier, "prompt")
+        if identifier in negative:
+            job["negative"], change["negative"] = _add_words(job["negative"], negative[identifier], identifier, "negative prompt")
+        if identifier in new_seed:
+            seed = job["seed"]
+            while seed == job["seed"]:
+                seed = secrets.randbelow(2**32)
+            change["seed"] = {"from": job["seed"], "to": seed}
+            job["seed"] = seed
+        jobs.append(job)
+        changed[identifier] = change
+    request = _digest({"round": round_name, "redone": wanted, "prompt": prompt, "negative": negative, "new_seed": sorted(new_seed)})
+    the_wanted = wanted
+
+    def prepare(state: dict) -> "tuple[dict, list[dict], dict]":
+        for one in state["passes"]:
+            if one["action"] == "redo" and one.get("of") == round_name and one["state"] in ("running", "stopped"):
+                if one.get("digest") == request:
+                    return one, [], {}
+                one["state"] = "abandoned"
+            elif one["action"] == "redo" and one.get("of") == round_name and one["state"] == "done" and one.get("digest") == request:
+                return one, [], {}
+        spent = sum(_committed(each) for each in state["passes"])
+        if spent + len(jobs) > document["at_most"]:
+            raise GenerateError(
+                f"the plan {plan_id} allows {document['at_most']} pictures with the redoing, {spent} are used, and this would make {len(jobs)} more. "
+                "A yes covers exactly what was shown: make a new plan for what is still wrong."
+            )
+        return {}, _copy(jobs), {"of": round_name, "digest": request, "changes": changed, "redone": the_wanted}
+
+    def made_from(one: dict) -> "dict[str, dict]":
+        return {each["item"]: each for each in one["items"] if each["state"] == "done"}
+
+    def entries(one: dict, extra: dict) -> "list[dict]":
+        made = made_from(one)
+        out = []
+        kept_folder = folder / f"pass-{one['number']}" / "kept"
+        for identifier, old in items.items():
+            if identifier in made:
+                job = next(job for job in one["jobs"] if job["item"] == identifier)
+                out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], "file": Path(made[identifier]["file"]).name,
+                            "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])})})
+            else:
+                out.append(_kept(earlier["folder"], old, kept_folder, document["family"]))
+        return out
+
+    def create(one: dict) -> dict:
+        made = made_from(one)
+        return {"replaces": round_name, "redone": {identifier: {**wanted[identifier], "how": wanted[identifier].get("how") or _how(one["changes"][identifier])} for identifier in wanted if identifier in made}}
+
+    keep = any(number < rounds.MOST_PASSES for number in passes.values())
+    how_to_go_on = "run the same redo again, with the same arguments: it goes on from where it was"
+    return _go(root, folder, document, "redo", prepare, entries, create, keep_server, keep, home, pause_s, say, how_to_go_on)
+
+
+def _earlier(root: Path, round_name: str, redone: "dict[str, str]", home: "str | Path | None") -> dict:
+    if not redone:
+        raise GenerateError("say which items to redo, and why: --redone ITEM=why for each.")
+    try:
+        return rounds._replaceable(root, round_name, home)
+    except (rounds.RoundError, formats.FormatError, OSError) as error:
+        raise GenerateError(str(error)) from None
+
+
+def _told(change: dict, said: dict) -> dict:
+    """What an origin says of a redone item: what was changed, why, and how it was said to be done."""
+    told = dict(change)
+    told["why"] = said["why"]
+    return told
+
+
+def _how(change: dict) -> str:
+    parts = []
+    if "prompt" in change:
+        parts.append(f"added to the prompt: {change['prompt']}")
+    if "negative" in change:
+        parts.append(f"added to the negative prompt: {change['negative']}")
+    if "seed" in change:
+        parts.append(f"new seed {change['seed']['to']} instead of {change['seed']['from']}")
+    return "; ".join(parts)
+
+
+def _carried(old: dict) -> dict:
+    """What an item of the round says besides its picture and its origin: its title and whatever else the project put there."""
+    return {name: value for name, value in old.items() if name not in ("id", "type", "subject", "file", "frames", "origin", "before")}
+
+
+def _kept(round_folder: Path, old: dict, into: Path, family: str) -> dict:
+    """An item that is not redone, as it was: its files copied next to the new pictures, its origin as it was."""
+    into.mkdir(parents=True, exist_ok=True)
+
+    def copied(name: str) -> str:
+        source = (round_folder / name).resolve()
+        if not source.is_relative_to(round_folder.resolve()) or not source.is_file():
+            raise GenerateError(f'the file of "{old["id"]}" is not in the round any more: {name}.')
+        target = into / f"{old['id']}-{Path(name).name}" if "frames" not in old else into / old["id"] / Path(name).name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        return target.relative_to(into.parent).as_posix()
+
+    entry = {**_carried(old), "id": old["id"], "subject": old["subject"], "family": family}
+    if old.get("frames"):
+        entry["frames"] = [{"file": copied(frame["file"]), "ms": frame["ms"]} for frame in old["frames"]]
+    else:
+        entry["file"] = copied(old["file"])
+    if isinstance(old.get("origin"), dict):
+        entry["origin"] = {name: value for name, value in old["origin"].items() if name != "file"}
+    return entry
+
+
+# The command
+
+
+def _flags(options: argparse.Namespace) -> "bool | None":
+    return True if options.keep_server else False if options.stop_server else None
+
+
+def main(arguments: "list[str] | None" = None) -> int:
+    """Plans a drawing, draws a plan that was agreed to, draws again what did not pass. Says, in JSON, what it did."""
+    parser = argparse.ArgumentParser(prog="python kc.py generate", description="Draw with ComfyUI: a plan, a run of it after a yes, and a redoing.")
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, words in (
+        ("plan", "say what a recipe would draw, how many pictures, how long, and what is missing, and write the plan"),
+        ("run", "draw a plan, after a yes: the number of pictures must be the one in the plan"),
+        ("redo", "draw again some items of a round that nobody has seen, each with a change, and make the round that replaces it"),
+    ):
+        one = actions.add_parser(action, help=words)
+        one.add_argument("--project", default=".", help="the folder of the project")
+        one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
+        if action == "plan":
+            one.add_argument("--recipe", required=True, help="the name of the recipe")
+            one.add_argument("--subject", action="append", dest="subjects", help="plan only this subject; may be repeated")
+            one.add_argument("--all", action="store_true", help="plan the subjects that have an approved picture as well")
+            one.add_argument("--kind", default="choose", choices=formats.ROUND_KINDS, help="the kind of the round that comes of it (default choose)")
+            one.add_argument("--label", help="a few words about this plan; the round and the jobs carry them")
+            one.add_argument("--models-folder", help="the models folder of ComfyUI, if the machine config does not say")
+            continue
+        if action == "run":
+            one.add_argument("--plan", required=True, help="the id of the plan")
+            one.add_argument("--images", required=True, type=int, help="the number of pictures that the person said yes to: it must be the one in the plan")
+        else:
+            one.add_argument("--round", required=True, help="the round to draw again some of, which nobody has seen")
+            one.add_argument("--redone", action="append", default=[], metavar="ITEM=WHY", help="an item to draw again, and why; repeat for each")
+            one.add_argument("--how", action="append", default=[], metavar="ITEM=WHAT", help="what is done about an item, in words; said for it from what changes if not given")
+            one.add_argument("--prompt", action="append", default=[], metavar="ITEM=WORDS", help="words to add to the prompt of an item")
+            one.add_argument("--negative", action="append", default=[], metavar="ITEM=WORDS", help="words to add to the negative prompt of an item")
+            one.add_argument("--new-seed", action="append", default=[], metavar="ITEM", help="draw an item with another seed")
+            one.add_argument("--images", type=int, help="the number of items to draw again, if it is to be checked")
+        one.add_argument("--pause-s", type=float, default=0.0, help="seconds to wait between two pictures, to let the machine rest")
+        keep = one.add_mutually_exclusive_group()
+        keep.add_argument("--keep-server", action="store_true", help="leave ComfyUI running at the end, even if this run started it")
+        keep.add_argument("--stop-server", action="store_true", help="stop ComfyUI at the end if this run started it and its queue is empty, even if the round may be redone")
+    options = parser.parse_args(arguments)
+    try:
+        if options.action == "plan":
+            result = plan(options.project, options.recipe, subjects=options.subjects, include_approved=options.all, kind=options.kind, label=options.label, home=options.home, models_folder=options.models_folder)
+        elif options.action == "run":
+            result = run(options.project, options.plan, options.images, home=options.home, keep_server=_flags(options), pause_s=options.pause_s)
+        else:
+            result = redo(
+                options.project,
+                options.round,
+                _split(options.redone, "redone", "why"),
+                how=_split(options.how, "how", "what"),
+                prompt=_split(options.prompt, "prompt", "words"),
+                negative=_split(options.negative, "negative", "words"),
+                new_seed=options.new_seed,
+                images=options.images,
+                home=options.home,
+                keep_server=_flags(options),
+                pause_s=options.pause_s,
+            )
+    except (OSError, formats.FormatError, rules.RulesError, recipes.RecipeError, rounds.RoundError, GenerateError) as error:
+        print(f"keepcool: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 1 if result.get("stopped") or result.get("failed") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

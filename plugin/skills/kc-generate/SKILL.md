@@ -1,0 +1,56 @@
+---
+name: kc-generate
+description: "Use when the person asks for new pictures of a recipe, or when the work needs a picture that is missing and the project draws with ComfyUI: it checks the recipe and the models, shows the plan (how many pictures, how long, what changed) and waits for a yes before it uses the graphics card, hands the long drawing to the kc-painter agent, and goes on with kc-review. Also for a first recipe and style in a project that has none."
+---
+
+# kc-generate: draw with ComfyUI, after a yes
+
+Speak with the person in the person's language. Every command below prints JSON that you read, or one line that starts with "keepcool:" when it fails: tell the person what that line says, in their words. Commands are run from the project folder as `python "${CLAUDE_PLUGIN_ROOT}/kc.py" ...` (use `python3` where `python` is missing); `--project <folder>` says another folder.
+
+ComfyUI and the models come from the kc-setup skill. If `comfy status` shows that nothing is set up, or the project has no `keepcool/` folder, say so and use kc-setup first (its section on image generation); do not go on without them.
+
+## When a project has no recipe yet
+
+A recipe says what to draw. It is a file in `keepcool/recipes/`, a style one in `keepcool/styles/`. Ask the person what the pictures are (the family, a few subjects, the look), then write the two files and check them. A short template:
+
+```
+keepcool/styles/flat.json
+{"prompt": "flat colours, thick outline, plain background", "negative": "photo, blurry, text", "parameters": {"width": 1024, "height": 1024, "steps": 30, "cfg": 7}}
+
+keepcool/recipes/potions.json
+{"family": "potions", "style": "flat", "workflow": "text-to-image",
+ "subjects": [{"name": "red potion", "prompt": "a red potion in a glass bottle"}, {"name": "blue potion", "prompt": "a blue potion in a glass bottle"}],
+ "seeds": {"from": 1, "count": 4},
+ "parameters": {"checkpoint": "<the file name of a checkpoint that models list shows>", "sampler": "dpmpp_2m", "scheduler": "karras"}}
+```
+
+The workflow `text-to-image` comes with the plugin; `retouch` too. Words in English draw best. Never invent the file name of a checkpoint: take it from `models list`. A style or a subject may differ from the recipe (the narrowest wins), and the active rules of the project add their words to the prompts by themselves.
+
+## Drawing
+
+1. Check the recipe: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" recipe check <recipe>`. Exit code 1 lists everything wrong; fix it (it is the files of the project) or tell the person, and do not go on with problems.
+2. Check the models: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models list`. If a model of the recipe is missing, downloading it needs the yes that the models command describes: show its weight and its licence, and wait for the yes (see kc-setup). Never download without it.
+3. Make the plan: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" generate plan --recipe <recipe>`. It names the subjects that have no approved picture yet; `--subject <name>` (repeat it) chooses subjects and `--all` takes those that have one as well; `--kind choose|verdict|explore` is the kind of the round (choose among tries, verdict yes or no, explore for a direction); `--label "<few words>"` names the plan. It draws nothing and asks no server. If it says that there is nothing to draw, say so.
+4. Show the person the plan in a few plain lines, in their words: how many pictures ("images"), at most how many with the redoing ("at_most"), how long ("estimate": "unknown" if it has no earlier rounds to go by), what changed since the last round ("changes"), which rules add words ("rules"), and which models are missing ("models"). No table, no list of every picture.
+5. The drawing uses the graphics card: wait for a yes to exactly these numbers. A yes to another number, or to what the plan did not show, is not a yes. If the person wants other things, make a new plan and show that.
+6. After the yes, hand the long work to the kc-painter agent: tell it the folder of the project, the id of the plan, the number of images that was said yes to, and the path of `kc.py`. It runs `generate run --plan <id> --images <number>` and answers with a short report. If the command refuses because the plan is not what would be drawn now (something changed since it was shown), make a new plan and ask again.
+7. Tell the person what the report says: the round, how many were made, what failed and why. A round exists even if some pictures failed. If nothing was made, say why, and do not make a round of nothing.
+8. Go on with the kc-review skill from its step 2 (rules, checks, the kc-reviewer agent, redoing, page). Redoing what does not pass is at most twice for each subject, with `generate redo`, inside the yes that was given: the plan already says the most it may take. Never open a page before kc-review says so.
+9. When the round is done (the page is open and nothing more will be redone), stop ComfyUI if this run started it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" comfy stop`. It refuses while the queue has anything in it, and it never stops a server that somebody else started. Say so if it was left running.
+
+## Redoing
+
+`python "${CLAUDE_PLUGIN_ROOT}/kc.py" generate redo --round <round> --redone "<item>=<why>" [--how "<item>=<what>"] [--prompt "<item>=<words to add>"] [--negative "<item>=<words to add>"] [--new-seed <item>]` draws again only those items of a round that nobody has seen. Each item needs at least one change (words added to the prompt, words added to the negative prompt, or a new seed), because the same words and the same seed draw the same picture. The rest of the round comes over as it was, and the round it makes takes the place of the first, which the page shows as the versions that were redone. The recipe and the workflow must be as they were: if they changed, make a plan for the recipe as it is now. Hand it to the kc-painter agent the same way.
+
+If a person marked a picture as almost right in a round that was drawn here, correcting it does not need another yes, because the correction is part of the work they asked for: use the retouch workflow if the recipe has one for the marked area, and otherwise words or a new seed. Say how many pictures that takes.
+
+## If it stops
+
+`generate run` and `generate redo` can be stopped (Ctrl-C, the session ending, a power cut) and run again with the same arguments: what was made is kept, and what was waiting is made. Say so, and run it again when the person wants it. If the card is busy it waits, and it says why when it gives up.
+
+## Never
+
+- Never draw without a yes to the plan that was shown, and never with another number of images.
+- Never change a recipe, a style or a rule to make a plan pass; tell the person what is wrong.
+- Never download a model without the yes of the models command, and never start a second ComfyUI.
+- Never approve anything, and never open a window or a browser.

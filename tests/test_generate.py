@@ -1,0 +1,999 @@
+"""Generation: the plan, the run after a yes, and the redoing, against the fake ComfyUI."""
+
+import _thread
+import contextlib
+import copy
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from keepcool import formats, generate, recipes, rounds, server
+from keepcool.comfy import Comfy
+from keepcool.generate import GenerateError
+
+from . import fake_comfy
+from .fake_comfy import FakeComfy
+from .pictures_for_tests import png
+from .test_checks import front_matter
+
+ROOT = Path(__file__).resolve().parent.parent
+PLUGIN = ROOT / "plugin"
+DOOR = PLUGIN / "kc.py"
+
+#: A node that takes a text and does nothing else, standing in for the encoder of the prompt in the workflow of these tests.
+TEXT_NODE = {"required": {"text": ("STRING", {})}, "outputs": ["CONDITIONING"], "output_node": False, "category": "conditioning"}
+
+WORKFLOW = {
+    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "alpha.safetensors"}, "_meta": {"title": "checkpoint"}},
+    "2": {"class_type": "TextNode", "inputs": {"text": "a picture"}, "_meta": {"title": "prompt"}},
+    "3": {"class_type": "TextNode", "inputs": {"text": ""}, "_meta": {"title": "negative"}},
+    "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}, "_meta": {"title": "latent"}},
+    "5": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "latent_image": ["4", 0], "seed": 0, "steps": 5}, "_meta": {"title": "sampler"}},
+    "6": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "x"}, "_meta": {"title": "save"}},
+}
+
+
+class Fake(FakeComfy):
+    """The fake server, with ways to make a job of an item fail, or the server forget its jobs, as the real one may."""
+
+    def __init__(self) -> None:
+        self.explode: "dict[str, list[str | None]]" = {}  # item: what each of its submissions does in turn ("oom", "error", or None for fine)
+        self.forget_after: "list[int]" = []  # the Nth submission (from 1) is lost: the server is restarted soon after it took it
+        self.taken = 0
+        self.waiting_when_taken: "list[int]" = []
+        super().__init__()
+
+    def _accept(self, data: dict) -> "tuple[int, dict]":
+        item = ((data.get("extra_data") or {}).get("keepcool") or {}).get("item")
+        with self.lock:
+            self.waiting_when_taken.append(len(self.heap) + len(self.running))
+            self.taken += 1
+            number = self.taken
+        how = self.explode.get(item)
+        if how:
+            kind = how.pop(0)
+            if kind:
+                prompt = copy.deepcopy(data["prompt"])
+                for node in prompt.values():
+                    if node["class_type"] == "KSampler":
+                        node.clear()
+                        node.update(class_type="Explode", inputs={"how": kind})
+                data = {**data, "prompt": prompt}
+        answer = super()._accept(data)
+        if number in self.forget_after:
+            threading.Timer(0.05, self.restart).start()
+        return answer
+
+    def made(self, item: str) -> int:
+        """How many times a job of this item ended well."""
+        return sum(1 for entry in list(self.history.values()) if entry["status"]["status_str"] == "success" and entry["prompt"][3]["keepcool"]["item"] == item)
+
+    def asked_for(self) -> "list[str]":
+        return [entry["prompt"][3]["keepcool"]["item"] for entry in sorted(self.history.values(), key=lambda entry: entry["prompt"][0])]
+
+
+class Case(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve()
+        self.project, self.home = base / "game", base / "home"
+        (self.project / "keepcool").mkdir(parents=True)
+        self.home.mkdir()
+        patch = mock.patch.dict(fake_comfy.NODES, {"TextNode": TEXT_NODE})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.fake = Fake()
+        self.addCleanup(self.fake.stop)
+        self.started = False
+        self.down_s = 2.0
+        self.said: "list[str]" = []
+        for target, effect in (
+            ("keepcool.generate.server.ensure", self.ensure),
+            ("keepcool.generate.server.wait_until_free", lambda *args, **options: self.free),
+            ("keepcool.generate.server.stop", lambda *args, **options: self.stopped.append(args) or {"stopped": True}),
+        ):
+            patcher = mock.patch(target, side_effect=effect)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.free = {"free": True, "known": False, "waited_s": 0.0, "why": None, "load": None}
+        self.stopped: "list[tuple]" = []
+        self.put("styles", "flat", {"prompt": "flat colours", "negative": "photo"}, "style")
+        self.put("workflows", "fake", WORKFLOW)
+        self.recipe()
+
+    def ensure(self, home: "str | Path | None" = None, **options: object) -> "tuple[Comfy, bool]":
+        return Comfy(self.fake.address, poll_s=0.02, settle_s=0.05, lost_polls=2, lost_s=0.2, down_s=self.down_s, request_s=5), self.started
+
+    def put(self, folder: str, name: str, document: dict, kind: "str | None" = None) -> Path:
+        path = self.project / "keepcool" / folder / f"{name}.json"
+        if kind:
+            formats.write(path, kind, document)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+        return path
+
+    def recipe(self, **changes: object) -> Path:
+        document = {
+            "family": "potions",
+            "style": "flat",
+            "workflow": "fake",
+            "subjects": [{"name": "red potion", "prompt": "a red potion"}, {"name": "blue potion", "prompt": "a blue potion"}],
+            "seeds": [1, 2],
+            "parameters": {"width": 512, "height": 512, "steps": 5, "checkpoint": "alpha.safetensors"},
+        }
+        return self.put("recipes", "potions", {**document, **changes}, "recipe")
+
+    def rule(self, identifier: str, **acts: object) -> dict:
+        return {"id": identifier, "text": f"rule {identifier}", "defect": f"defect {identifier}", "state": "active", "origin": "note", "scope": {"level": "project"}, "acts": {"as": "prompt", **acts}, "created": "2026-01-31T09:00:00Z", "history": []}
+
+    def plan(self, **options: object) -> dict:
+        options.setdefault("home", self.home)
+        return generate.plan(self.project, "potions", **options)  # type: ignore[arg-type]
+
+    def run_it(self, made: dict, **options: object) -> dict:
+        options.setdefault("home", self.home)
+        options.setdefault("say", self.said.append)
+        return generate.run(self.project, made["id"], made["images"], **options)  # type: ignore[arg-type]
+
+    def drawn(self, **options: object) -> "tuple[dict, dict]":
+        """A plan and its run, ending well."""
+        made = self.plan()
+        result = self.run_it(made, **options)
+        self.assertFalse(result["stopped"], result)
+        return made, result
+
+    def redo_it(self, round_name: str, redone: dict, **options: object) -> dict:
+        options.setdefault("home", self.home)
+        options.setdefault("say", self.said.append)
+        return generate.redo(self.project, round_name, redone, **options)  # type: ignore[arg-type]
+
+    def state(self, made: dict) -> dict:
+        return formats.read(self.project / "keepcool" / "generated" / made["id"] / "state.json", "run")
+
+    def round(self, name: str) -> dict:
+        return rounds.read(self.project / "keepcool" / "rounds" / name)
+
+    def refused(self, call: "object", *words: str) -> str:
+        with self.assertRaises(GenerateError) as caught:
+            call()  # type: ignore[operator]
+        for word in words:
+            self.assertIn(word, str(caught.exception))
+        return str(caught.exception)
+
+
+class Planning(Case):
+    def test_it_says_what_would_be_drawn_and_writes_it_where_the_project_keeps_generated_things(self) -> None:
+        made = self.plan(label="first try")
+        self.assertEqual((made["images"], made["at_most"], made["subjects"], made["family"], made["kind"], made["label"]), (4, 12, ["red potion", "blue potion"], "potions", "choose", "first try"))
+        self.assertEqual(made["missing"], {"count": 2, "subjects": ["red potion", "blue potion"]})
+        self.assertEqual(made["changes"]["new"], ["red potion", "blue potion"])
+        self.assertEqual([job["item"] for job in made["jobs"]], ["red-potion-1", "red-potion-2", "blue-potion-1", "blue-potion-2"])
+        written = self.project / "keepcool" / "generated" / made["id"] / "plan.json"
+        self.assertEqual(made["path"], str(written))
+        again = formats.read(written, "plan")
+        self.assertEqual((again["images"], again["digest"], again["jobs"][0]["prompt"]), (4, made["digest"], "flat colours, a red potion"))
+
+    def test_the_time_is_unknown_until_pictures_of_that_workflow_and_size_took_some(self) -> None:
+        self.assertEqual(self.plan()["estimate"], {"seconds_per_image": None, "samples": 0, "total_s": None, "at_most_s": None})
+        self.fake.delay = 0.05
+        self.drawn()
+        later = self.plan(include_approved=True)["estimate"]
+        self.assertEqual(later["samples"], 4)
+        self.assertGreater(later["seconds_per_image"], 0)
+        self.assertAlmostEqual(later["total_s"], later["seconds_per_image"] * 4, delta=0.05)
+        self.assertAlmostEqual(later["at_most_s"], later["seconds_per_image"] * 12, delta=0.1)
+
+    def test_a_picture_of_another_size_is_not_a_sample_for_this_one(self) -> None:
+        self.drawn()
+        self.recipe(parameters={"width": 768, "height": 512, "steps": 5, "checkpoint": "alpha.safetensors"})
+        self.assertIsNone(self.plan(include_approved=True)["estimate"]["seconds_per_image"])
+
+    def test_the_subjects_that_have_an_approved_picture_are_left_out_unless_asked_for(self) -> None:
+        formats.write(
+            self.project / "keepcool" / "registry.json",
+            "registry",
+            {"approved": [{"id": "potions/red-potion", "family": "potions", "subject": "red potion", "type": "image", "round": "potions-01", "item": "red-potion-1", "files": {"file": "a.png"}, "origin": {"from": "folder"}, "approved": "2026-01-31T09:30:00Z"}]},
+        )
+        self.assertEqual(self.plan()["subjects"], ["blue potion"])
+        self.assertEqual(self.plan(include_approved=True)["images"], 4)
+        self.assertEqual(self.plan(subjects=["red potion"], include_approved=True)["images"], 2)
+
+    def test_with_nothing_to_draw_there_is_no_plan(self) -> None:
+        formats.write(
+            self.project / "keepcool" / "registry.json",
+            "registry",
+            {"approved": [{"id": f"potions/{name}", "family": "potions", "subject": f"{name} potion", "type": "image", "round": "potions-01", "item": f"{name}-potion-1", "files": {"file": "a.png"}, "origin": {"from": "folder"}, "approved": "2026-01-31T09:30:00Z"} for name in ("red", "blue")]},
+        )
+        self.refused(self.plan, "nothing to draw", "--all")
+        self.assertFalse((self.project / "keepcool" / "generated").exists())
+
+    def test_the_rules_that_add_words_are_listed_with_the_subjects_they_touch(self) -> None:
+        formats.write(self.project / "keepcool" / "rules.json", "rules", {"rules": [self.rule("r-001", prompt="sharp edges", negative="blur")]})
+        made = self.plan()
+        self.assertEqual(made["rules"], [{"id": "r-001", "scope": {"level": "project"}, "prompt": "sharp edges", "negative": "blur", "subjects": ["red potion", "blue potion"]}])
+
+    def test_models_that_this_machine_lacks_are_listed(self) -> None:
+        report = {"models": [{"file": "alpha.safetensors", "state": "missing", "bytes": 100, "to_download": 100, "can_download": True}], "notes": []}
+        with mock.patch("keepcool.generate.models.report", return_value=report):
+            found = self.plan()["models"]
+        self.assertEqual((found["needed"], found["unlisted"], [each["file"] for each in found["missing"]]), (["alpha.safetensors"], [], ["alpha.safetensors"]))
+        with mock.patch("keepcool.generate.models.report", return_value={"models": [], "notes": []}):
+            self.assertEqual(self.plan()["models"]["unlisted"], ["alpha.safetensors"])
+
+    def test_models_that_cannot_be_looked_at_are_a_note_and_not_a_failure(self) -> None:
+        found = self.plan()["models"]  # this machine has no models folder written down
+        self.assertEqual(found["missing"], [])
+        self.assertIn("could not be looked at", found["notes"][0])
+
+    def test_nothing_is_asked_of_a_server(self) -> None:
+        self.plan()
+        self.assertEqual(self.fake.requests, [])
+
+    def test_a_kind_that_is_not_one_and_a_label_that_is_not_words_are_refused(self) -> None:
+        self.refused(lambda: self.plan(kind="dance"), '"dance"', "explore, choose, verdict")
+        self.refused(lambda: self.plan(label=" "), "label")
+        self.refused(lambda: self.plan(label="x" * 300), "label")
+
+    def test_a_subject_the_recipe_does_not_have_is_told(self) -> None:
+        with self.assertRaises(recipes.RecipeError):
+            self.plan(subjects=["green potion"])
+
+    def test_two_plans_are_two_folders(self) -> None:
+        self.assertNotEqual(self.plan()["id"], self.plan()["id"])
+
+    def test_the_plan_that_is_printed_has_the_jobs_short_and_the_file_has_them_whole(self) -> None:
+        made = self.plan()
+        self.assertEqual(made["jobs"][0], {"item": "red-potion-1", "subject": "red potion", "seed": 1})
+        self.assertIn("workflow", generate.read_plan(self.project, made["id"])["jobs"][0])
+
+    def test_the_folder_is_out_of_git_once_the_project_is_set_up(self) -> None:
+        from keepcool import setup
+
+        setup.create(self.project, home=self.home)
+        made = self.plan()
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        for name in ("plan.json", "state.json", "pass-1/a.png"):
+            done = subprocess.run(["git", "check-ignore", "-q", f"keepcool/generated/{made['id']}/{name}"], cwd=self.project, check=False)
+            self.assertEqual(done.returncode, 0, name)
+
+
+class Running(Case):
+    def test_a_whole_turn_draws_the_plan_and_makes_the_round(self) -> None:
+        self.fake.delay = 0.02  # so that the time a picture took is more than the moment that a look takes
+        made = self.plan(label="first try")
+        result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"], result["asked"], result["failed"], result["round"], result["pass"]), (False, 4, 4, [], "potions-01", 1))
+        document = self.round("potions-01")
+        self.assertEqual((document["kind"], document["family"], document["label"], [item["id"] for item in document["items"]]), ("choose", "potions", "first try", ["red-potion-1", "red-potion-2", "blue-potion-1", "blue-potion-2"]))
+        first = document["items"][0]
+        origin = first["origin"]
+        self.assertEqual((origin["plan"], origin["comfyui"], origin["subject"], origin["seed"], origin["recipe"]["name"], origin["workflow"]["name"]), (made["id"], "0.4.2", "red potion", 1, "potions", "fake"))
+        self.assertGreater(origin["seconds"], 0)
+        self.assertEqual(origin["prompt"], "flat colours, a red potion")
+        self.assertTrue((self.project / "keepcool" / "rounds" / "potions-01" / first["file"]).is_file())
+        folder = self.project / "keepcool" / "generated" / made["id"]
+        sources = formats.read(folder / "pass-1" / "sources.json", "sources")
+        self.assertEqual((sources["plan"], len(sources["items"]), sources["items"][0]["origin"]["plan"]), (made["id"], 4, made["id"]))
+        self.assertEqual(len(list((folder / "pass-1").glob("*.png"))), 4)
+        self.assertEqual((self.state(made)["passes"][0]["state"], self.state(made)["passes"][0]["round"], "runner" in self.state(made)), ("done", "potions-01", False))
+        self.assertEqual(len(self.said), 4 + 1, self.said)  # one line for each picture, and what was done about the server
+
+    def test_the_jobs_carry_the_name_of_the_plan_and_the_label(self) -> None:
+        made = self.plan(label="first try")
+        self.run_it(made)
+        names = {entry["prompt"][3]["keepcool"]["round"] for entry in self.fake.history.values()}
+        self.assertEqual(names, {f"{made['id']} first try"})
+        clients = {entry["prompt"][3]["client_id"] for entry in self.fake.history.values()}
+        self.assertEqual(len(clients), 1)
+        self.assertTrue(next(iter(clients)).startswith("keepcool-" + generate._client_name(made["id"]) + "-"))
+
+    def test_the_jobs_go_one_at_a_time(self) -> None:
+        self.drawn()
+        self.assertEqual(max(self.fake.waiting_when_taken), 0, "a job was sent while another was still there")
+
+    def test_a_number_that_is_not_the_one_in_the_plan_is_refused_and_nothing_is_sent(self) -> None:
+        made = self.plan()
+        for images in (3, 5, 12, 0, True):
+            with self.subTest(images=images):
+                self.refused(lambda: generate.run(self.project, made["id"], images, home=self.home), "4 images", "at most 12", "--images 4")
+        self.assertEqual((self.fake.requests, self.fake.executions), ([], []))
+        self.assertFalse((self.project / "keepcool" / "generated" / made["id"] / "state.json").exists())
+
+    def test_a_plan_that_is_not_true_any_more_is_refused_and_says_what_changed(self) -> None:
+        cases = {
+            "the recipe": lambda: self.recipe(seeds=[1, 3]),
+            "the pictures themselves": lambda: self.recipe(subjects=[{"name": "red potion", "prompt": "a very red potion"}, {"name": "blue potion", "prompt": "a blue potion"}]),
+            "a style": lambda: self.put("styles", "flat", {"prompt": "flat colours, bold", "negative": "photo"}, "style"),
+            "the workflow": lambda: self.put("workflows", "fake", {**WORKFLOW, "5": {**WORKFLOW["5"], "inputs": {**WORKFLOW["5"]["inputs"], "steps": 9}}}),
+            "the rules that add words": lambda: formats.write(self.project / "keepcool" / "rules.json", "rules", {"rules": [self.rule("r-001", prompt="sharp")]}),
+        }
+        files = {name: self.project / "keepcool" / folder for name, folder in (("recipe", "recipes/potions.json"), ("style", "styles/flat.json"), ("workflow", "workflows/fake.json"), ("rules", "rules.json"))}
+        for words, change in cases.items():
+            with self.subTest(changed=words):
+                before = {name: path.read_bytes() if path.exists() else None for name, path in files.items()}
+                made = self.plan()
+                change()
+                self.refused(lambda: self.run_it(made), "not what would be drawn now", words, "make a new plan")
+                self.assertEqual(self.fake.requests, [])
+                for name, path in files.items():  # the next case starts from what the first started from
+                    if before[name] is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(before[name])
+
+    def test_a_recipe_that_is_gone_makes_the_plan_untrue_too(self) -> None:
+        made = self.plan()
+        (self.project / "keepcool" / "recipes" / "potions.json").unlink()
+        self.refused(lambda: self.run_it(made), "not what would be drawn now", "no recipe")
+
+    def test_models_that_the_server_lacks_stop_the_run_before_any_job(self) -> None:
+        made = self.plan()
+        self.fake.models = ["beta.safetensors"]
+        self.refused(lambda: self.run_it(made), "alpha.safetensors", "beta.safetensors")
+        self.assertEqual(self.fake.executions, [])
+
+    def test_the_server_that_this_run_started_is_told(self) -> None:
+        self.started = True
+        _, result = self.drawn()
+        self.assertEqual(result["server"]["started_by_this_run"], True)
+        self.assertIn("was not running", self.said[0])
+        self.said.clear()
+        self.started = False
+        self.drawn()
+        self.assertIn("is running already", self.said[0])
+
+    def test_the_card_is_waited_for_before_each_picture_and_a_card_that_stays_busy_ends_the_run_with_what_there_is(self) -> None:
+        made = self.plan()
+        seen = []
+        busy = {"free": False, "known": True, "waited_s": 600.0, "why": "the card is working at 90%", "load": None}
+
+        def card(home: object = None, **options: object) -> dict:
+            seen.append(home)
+            return self.free if len(seen) <= 2 else busy
+
+        with mock.patch("keepcool.generate.server.wait_until_free", side_effect=card):
+            result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"], result["waiting"], result["round"]), (True, 2, 2, None))
+        self.assertIn("graphics card stayed busy", result["why"])
+        self.assertIn("working at 90%", result["why"])
+        self.assertEqual(seen, [self.home] * 3)
+        self.assertIn("--plan " + made["id"], result["to_go_on"])
+        self.assertEqual(self.state(made)["passes"][0]["state"], "stopped")
+
+    def test_a_pause_is_made_between_two_pictures_and_not_after_the_last(self) -> None:
+        made = self.plan(subjects=["red potion"])
+        began = time.monotonic()
+        result = self.run_it(made, pause_s=0.3)
+        self.assertGreaterEqual(time.monotonic() - began, 0.3)
+        self.assertEqual(sum("waiting 0.3 seconds" in line for line in self.said), 1)
+        self.assertEqual(result["made"], 2)
+        self.refused(lambda: self.run_it(self.plan(), pause_s=-1), "pause")
+
+    def test_two_of_our_jobs_waiting_hold_the_next_back(self) -> None:
+        made = self.plan(subjects=["red potion"])
+        client = generate._client_name(made["id"])
+        for _ in range(3):  # one runs, two wait: the gate holds them
+            self.fake.enqueue({"1": {"class_type": "Hold", "inputs": {}}}, client_id=f"keepcool-{client}-left", extra={"keepcool": {"round": "before", "project": "p", "item": "x"}})
+        with mock.patch.object(generate, "ROOM_POLL_S", 0.05):
+            worker = threading.Thread(target=lambda: self.run_it(made))
+            worker.start()
+            time.sleep(0.5)
+            sent = [path for method, path in self.fake.requests if (method, path) == ("POST", "/prompt")]
+            self.assertEqual(sent, [], "the run sent a job with two of ours waiting")  # the three that wait were put in the queue without HTTP
+            self.fake.gate.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.fake.made("red-potion-1"), 1)
+
+    def test_a_job_that_fails_is_told_with_its_reason_and_the_others_go_on(self) -> None:
+        self.fake.explode["red-potion-2"] = ["error"]
+        made = self.plan()
+        result = self.run_it(made)
+        self.assertEqual((result["made"], result["round"], [each["item"] for each in result["failed"]]), (3, "potions-01", ["red-potion-2"]))
+        self.assertIn("did not like its input", result["failed"][0]["reason"])
+        self.assertEqual([item["id"] for item in self.round("potions-01")["items"]], ["red-potion-1", "blue-potion-1", "blue-potion-2"])
+        self.assertTrue(any("red-potion-2 failed" in line for line in self.said))
+        self.assertEqual([each["state"] for each in self.state(made)["passes"][0]["items"]], ["done", "failed", "done", "done"])
+
+    def test_a_workflow_that_the_server_refuses_fails_each_job_with_its_words_and_makes_no_round(self) -> None:
+        self.fake.refuse = {"error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation", "details": "", "extra_info": {}}, "node_errors": {}}
+        result = self.run_it(self.plan(subjects=["red potion"]))
+        self.assertEqual((result["stopped"], result["round"], result["made"], len(result["failed"])), (True, None, 0, 2))
+        self.assertIn("did not accept the workflow", result["failed"][0]["reason"])
+
+    def test_out_of_memory_frees_the_memory_once_and_tries_that_job_again(self) -> None:
+        self.fake.explode["red-potion-1"] = ["oom", None]
+        made, result = self.drawn()
+        self.assertEqual((result["made"], result["failed"]), (4, []))
+        self.assertEqual(len(self.fake.free_calls), 1)
+        self.assertEqual(self.fake.made("red-potion-1"), 1)
+        self.assertTrue(any("ran out" in line for line in self.said))
+
+    def test_out_of_memory_twice_is_told(self) -> None:
+        self.fake.explode["red-potion-1"] = ["oom", "oom"]
+        result = self.run_it(self.plan())
+        self.assertEqual(len(self.fake.free_calls), 1, "the memory is freed once, not each time")
+        self.assertEqual((result["made"], [each["item"] for each in result["failed"]]), (3, ["red-potion-1"]))
+        self.assertIn("video memory", result["failed"][0]["reason"])
+
+    def test_a_job_the_server_lost_is_sent_again_once(self) -> None:
+        self.fake.delay = 0.1
+        self.fake.forget_after = [2]
+        made, result = self.drawn()
+        self.assertEqual((result["made"], result["failed"]), (4, []))
+        self.assertTrue(any("lost" in line for line in self.said))
+        self.assertEqual(sorted(each["attempts"] for each in self.state(made)["passes"][0]["items"]), [1, 1, 1, 2], "one job was sent twice, and the others once")  # the server forgot its history, so only the state knows
+
+    def test_a_job_lost_twice_is_told(self) -> None:
+        self.fake.delay = 0.1
+        self.fake.forget_after = [1, 2]
+        result = self.run_it(self.plan(subjects=["red potion"]))
+        self.assertEqual([each["item"] for each in result["failed"]], ["red-potion-1"])
+        self.assertIn("lost twice", result["failed"][0]["reason"])
+        self.assertEqual(result["made"], 1)
+
+    def test_a_server_that_stops_answering_ends_the_run_and_keeps_the_state(self) -> None:
+        made = self.plan()
+        first = {"done": False}
+
+        def say(line: str) -> None:
+            self.said.append(line)
+            if "1 of 4" in line and not first["done"]:
+                first["done"] = True
+                self.fake.stop()
+
+        self.down_s = 0.3
+        result = self.run_it(made, say=say)
+        self.assertTrue(result["stopped"])
+        self.assertEqual(result["made"], 1)
+        self.assertEqual(self.state(made)["passes"][0]["items"][0]["state"], "done")
+
+    def test_all_that_failed_makes_no_round_and_a_new_run_tries_the_failed_ones_again(self) -> None:
+        for item in ("red-potion-1", "red-potion-2"):
+            self.fake.explode[item] = ["error"]
+        made = self.plan(subjects=["red potion"])
+        result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["round"], result["made"], len(result["failed"])), (True, None, 0, 2))
+        self.assertEqual(self.state(made)["passes"][0]["state"], "stopped")
+        self.assertFalse((self.project / "keepcool" / "rounds").exists() and any((self.project / "keepcool" / "rounds").iterdir()))
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["round"], later["made"], later["resumed"]), (False, "potions-01", 2, True))
+
+    def test_a_run_that_is_done_is_told_so_and_makes_nothing_again(self) -> None:
+        made, result = self.drawn()
+        before = len(self.fake.executions)
+        again = self.run_it(made)
+        self.assertEqual((again["already_done"], again["round"], again["made"]), (True, "potions-01", 4))
+        self.assertEqual(len(self.fake.executions), before)
+        self.assertEqual(len(list((self.project / "keepcool" / "rounds").iterdir())), 1)
+
+    def test_a_round_that_could_not_be_made_leaves_the_pictures_and_is_tried_again_by_the_next_run(self) -> None:
+        made = self.plan(subjects=["red potion"])
+        with mock.patch("keepcool.generate.rounds.create", side_effect=rounds.RoundError("no luck")):
+            self.refused(lambda: self.run_it(made), "no luck", "again")
+        self.assertEqual(self.state(made)["passes"][0]["state"], "stopped")
+        before = len(self.fake.executions)
+        result = self.run_it(made)
+        self.assertEqual((result["round"], len(self.fake.executions)), ("potions-01", before))
+
+
+class Stopping(Case):
+    def test_ctrl_c_in_the_middle_keeps_what_is_there_and_the_next_run_goes_on_from_there(self) -> None:
+        self.fake.delay = 0.15
+        made = self.plan()
+        timer = threading.Timer(0.9, _thread.interrupt_main)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        result = self.run_it(made)
+        self.assertTrue(result["stopped"], result)
+        self.assertIn("interrupted", result["why"])
+        self.assertIn("--plan " + made["id"], result["to_go_on"])
+        self.assertGreaterEqual(result["made"], 1)
+        self.assertLess(result["made"], 4)
+        time.sleep(0.3)
+        self.assertTrue(not self.fake.heap and not self.fake.running, "a job of ours was left in the queue")
+        saved = self.state(made)["passes"][0]
+        self.assertEqual(saved["state"], "stopped")
+        self.assertEqual(sum(each["state"] == "done" for each in saved["items"]), result["made"])
+        self.assertTrue(all("job" not in each for each in saved["items"] if each["state"] == "waiting"))
+        self.assertNotIn("runner", self.state(made))
+        self.fake.delay = 0
+        done_before = {each["item"]: each["file"] for each in saved["items"] if each["state"] == "done"}
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["round"], later["made"], later["resumed"]), (False, "potions-01", 4, True))
+        for item in ("red-potion-1", "red-potion-2", "blue-potion-1", "blue-potion-2"):
+            self.assertEqual(self.fake.made(item), 1, f"{item} was made again")
+        after = {each["item"]: each["file"] for each in self.state(made)["passes"][0]["items"]}
+        self.assertEqual({item: after[item] for item in done_before}, done_before)
+
+    def test_a_stop_between_two_pictures_leaves_nothing_in_the_queue_and_goes_on(self) -> None:
+        made = self.plan()
+
+        def say(line: str) -> None:
+            self.said.append(line)
+            if "2 of 4" in line:
+                raise KeyboardInterrupt
+
+        result = self.run_it(made, say=say)
+        self.assertEqual((result["stopped"], result["made"], result["waiting"]), (True, 2, 2))
+        self.assertEqual(len(self.fake.executions), 2)
+        later = self.run_it(made)
+        self.assertEqual((later["round"], later["made"], len(self.fake.executions)), ("potions-01", 4, 4))
+
+    def test_sigterm_ends_a_run_as_ctrl_c_does(self) -> None:
+        import signal
+
+        made = self.plan(subjects=["red potion"])
+        before = signal.getsignal(signal.SIGTERM)
+        sent = {"done": False}
+
+        def say(line: str) -> None:
+            if not sent["done"] and "1 of 2" in line:
+                sent["done"] = True
+                signal.raise_signal(signal.SIGTERM)
+
+        result = self.run_it(made, say=say)
+        self.assertEqual((result["stopped"], result["made"]), (True, 1))
+        self.assertIn("interrupted", result["why"])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before, "the handler that was there is put back")
+
+    def test_a_run_that_was_killed_goes_on_without_making_again_what_is_there_or_queueing_a_job_twice(self) -> None:
+        self.fake.delay = 0.25
+        made = self.plan()
+        configure = server.configure(self.home, address=self.fake.address, wait_above_gpu_percent=0, wait_below_free_vram_mb=0)
+        self.assertEqual(configure.address, self.fake.address)
+        command = [sys.executable, str(DOOR), "generate", "run", "--project", str(self.project), "--plan", made["id"], "--images", "4", "--home", str(self.home)]
+        state_path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        killed = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            end = time.monotonic() + 60
+            while time.monotonic() < end:
+                try:
+                    items = formats.read(state_path, "run")["passes"][0]["items"]
+                except (FileNotFoundError, formats.FormatError, IndexError):
+                    items = []
+                if any(each["state"] == "done" for each in items) and any(each["state"] == "queued" for each in items):
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("the run never had a picture done and another in the queue")
+        finally:
+            killed.kill()
+            killed.communicate()
+        saved = formats.read(state_path, "run")
+        self.assertIn("runner", saved)  # the claim of a process that is gone
+        self.fake.delay = 0
+        done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        self.assertEqual((result["round"], result["made"], result["resumed"]), ("potions-01", 4, True))
+        for item in ("red-potion-1", "red-potion-2", "blue-potion-1", "blue-potion-2"):
+            self.assertEqual(self.fake.made(item), 1, f"{item} was made more than once")
+        self.assertEqual(len(self.fake.asked_for()), 4)
+
+    def test_two_runs_of_one_plan_at_once_the_second_is_refused_at_once(self) -> None:
+        self.fake.delay = 0.1
+        made = self.plan()
+        outcome: "dict[str, object]" = {}
+        worker = threading.Thread(target=lambda: outcome.update(first=self.run_it(made)))
+        worker.start()
+        state_path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not (state_path.exists() and "runner" in formats.read(state_path, "run")):
+            time.sleep(0.01)
+        began = time.monotonic()
+        self.refused(lambda: self.run_it(made), "another run", "drawing now")
+        self.assertLess(time.monotonic() - began, 5, "the second run waited for the first")
+        worker.join(60)
+        self.assertEqual(outcome["first"]["round"], "potions-01")  # type: ignore[index]
+        self.assertEqual(len(self.fake.asked_for()), 4)
+
+    def test_the_claim_of_a_process_that_is_gone_counts_for_nothing(self) -> None:
+        made = self.plan(subjects=["red potion"])
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        formats.write(
+            self.project / "keepcool" / "generated" / made["id"] / "state.json",
+            "run",
+            {"plan": made["id"], "client": generate._client_name(made["id"]), "passes": [], "runner": {"pid": gone.pid, "began": "1", "token": "x"}},
+        )
+        self.assertEqual(self.run_it(made)["round"], "potions-01")
+
+    def test_the_claim_of_a_live_process_is_a_claim_and_a_pid_that_was_reused_is_not(self) -> None:
+        import os
+
+        made = self.plan(subjects=["red potion"])
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        here = {"pid": os.getpid(), "began": server.process_began(os.getpid()) or "", "token": "x"}
+        formats.write(path, "run", {"plan": made["id"], "client": generate._client_name(made["id"]), "passes": [], "runner": here})
+        self.refused(lambda: self.run_it(made), "another run")
+        if here["began"]:
+            formats.write(path, "run", {"plan": made["id"], "client": generate._client_name(made["id"]), "passes": [], "runner": {**here, "began": here["began"] + "0"}})
+            self.assertEqual(self.run_it(made)["round"], "potions-01")
+
+
+class TheServer(Case):
+    def test_the_server_this_run_started_is_kept_by_default_after_a_run_and_stopped_if_asked(self) -> None:
+        self.started = True
+        _, result = self.drawn()
+        self.assertEqual((result["server"]["stopped"], self.stopped), (False, []))
+        self.assertIn("comfy stop", result["server"]["why"])
+        made = self.plan()
+        result = self.run_it(made, keep_server=False)
+        self.assertEqual((result["server"]["stopped"], len(self.stopped)), (True, 1))
+
+    def test_a_server_that_this_run_did_not_start_is_never_stopped(self) -> None:
+        self.started = False
+        made = self.plan()
+        result = self.run_it(made, keep_server=False)
+        self.assertEqual((result["server"]["started_by_this_run"], result["server"]["stopped"], self.stopped), (False, False, []))
+
+    def test_keep_server_wins(self) -> None:
+        self.started = True
+        result = self.run_it(self.plan(), keep_server=True)
+        self.assertEqual((result["server"]["stopped"], self.stopped), (False, []))
+
+    def test_a_server_that_has_jobs_is_not_stopped_and_the_run_says_so(self) -> None:
+        self.started = True
+        with mock.patch("keepcool.generate.server.stop", side_effect=server.ServerError("The server has jobs: 1 running")):
+            result = self.run_it(self.plan(), keep_server=False)
+        self.assertEqual((result["server"]["stopped"], "has jobs" in result["server"]["why"]), (False, True))
+
+    def test_a_server_started_by_a_run_that_was_stopped_is_still_that_runs_to_stop(self) -> None:
+        self.started = True
+        made = self.plan()
+
+        def say(line: str) -> None:
+            if "1 of 4" in line:
+                raise KeyboardInterrupt
+
+        first = self.run_it(made, say=say, keep_server=False)
+        self.assertTrue(first["stopped"])
+        self.assertEqual(self.stopped, [], "a run that is not finished does not stop the server")
+        self.started = False  # it is running now, and this run did not start it: the first one did
+        later = self.run_it(made, keep_server=False)
+        self.assertEqual((later["server"]["started_by_this_run"], later["server"]["stopped"]), (True, True))
+
+    def test_a_server_that_cannot_be_started_is_a_refusal_with_the_reason(self) -> None:
+        made = self.plan()
+        with mock.patch("keepcool.generate.server.ensure", side_effect=server.ServerError("ComfyUI ended before it answered")):
+            self.refused(lambda: self.run_it(made), "ended before it answered")
+        self.assertEqual(self.state(made)["passes"][0]["state"], "stopped")
+
+
+class Redoing(Case):
+    def first_round(self) -> "tuple[dict, str]":
+        made, result = self.drawn()
+        return made, result["round"]
+
+    def test_a_whole_turn_draws_again_the_items_asked_for_and_makes_the_round_that_replaces_the_first(self) -> None:
+        made, name = self.first_round()
+        old = self.round(name)
+        result = self.redo_it(name, {"red-potion-1": "too dark", "blue-potion-2": "wrong shape"}, how={"red-potion-1": "brighter"}, prompt={"red-potion-1": "bright, glowing"}, new_seed=["blue-potion-2"])
+        self.assertEqual((result["stopped"], result["made"], result["failed"], result["round"], result["pass"], result["action"]), (False, 2, [], "potions-02", 2, "redo"))
+        self.assertEqual(result["spent"], 6)
+        new = self.round("potions-02")
+        self.assertEqual((new["replaces"], [item["id"] for item in new["items"]]), (name, [item["id"] for item in old["items"]]))
+        redone = {entry["id"]: entry for entry in new["redone"]}
+        self.assertEqual(set(redone), {"red-potion-1", "blue-potion-2"})
+        self.assertEqual((redone["red-potion-1"]["why"], redone["red-potion-1"]["how"], redone["red-potion-1"]["pass"]), ("too dark", "brighter", 1))
+        self.assertIn("new seed", redone["blue-potion-2"]["how"])
+        self.assertTrue((self.project / "keepcool" / "rounds" / "potions-02" / redone["red-potion-1"]["file"]).is_file())
+        old_by_id, new_by_id = {item["id"]: item for item in old["items"]}, {item["id"]: item for item in new["items"]}
+        for kept in ("red-potion-2", "blue-potion-1"):
+            same = lambda item: {key: value for key, value in item["origin"].items() if key not in ("from", "path", "file", "commit")}  # noqa: E731
+            self.assertEqual(same(new_by_id[kept]), same(old_by_id[kept]), kept)
+            self.assertEqual((self.project / "keepcool" / "rounds" / "potions-02" / new_by_id[kept]["file"]).read_bytes(), (self.project / "keepcool" / "rounds" / name / old_by_id[kept]["file"]).read_bytes())
+        again = new_by_id["red-potion-1"]["origin"]
+        self.assertEqual((again["prompt"], again["seed"], again["pass"], again["plan"]), ("flat colours, a red potion, bright, glowing", 1, 2, made["id"]))
+        self.assertEqual(again["changed"], {"prompt": "bright, glowing", "why": "too dark"})
+        seed = new_by_id["blue-potion-2"]["origin"]
+        self.assertEqual(seed["changed"]["seed"]["from"], 2)
+        self.assertEqual(seed["seed"], seed["changed"]["seed"]["to"])
+        self.assertNotEqual(seed["seed"], 2)
+        self.assertEqual(seed["prompt"], old_by_id["blue-potion-2"]["origin"]["prompt"])
+        self.assertEqual(self.fake.made("red-potion-1"), 2)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+        self.assertEqual([entry["prompt"][3]["keepcool"]["round"] for entry in self.fake.history.values()][-2:], [f"{made['id']}-pass2"] * 2)
+
+    def test_the_old_round_is_not_touched(self) -> None:
+        _, name = self.first_round()
+        before = (self.project / "keepcool" / "rounds" / name / "round.json").read_bytes()
+        self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual((self.project / "keepcool" / "rounds" / name / "round.json").read_bytes(), before)
+
+    def test_each_item_needs_a_change_and_every_option_names_an_item_that_is_redone(self) -> None:
+        _, name = self.first_round()
+        executed = len(self.fake.executions)
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark", "blue-potion-1": "dark"}, new_seed=["red-potion-1"]), "nothing is changed for blue-potion-1")
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, prompt={"blue-potion-1": "bright"}), "--prompt names blue-potion-1")
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, negative={"blue-potion-1": "dull"}), "--negative names blue-potion-1")
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, how={"blue-potion-1": "x"}, new_seed=["red-potion-1"]), "--how names blue-potion-1")
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["blue-potion-1"]), "--new-seed names blue-potion-1")
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"], images=2), "1 items are to be redone and --images says 2")
+        self.refused(lambda: self.redo_it(name, {}), "say which items")
+        self.refused(lambda: self.redo_it(name, {"nothing-9": "dark"}, new_seed=["nothing-9"]), "nothing-9")
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, prompt={"red-potion-1": "flat colours"}), "has all the words")
+        self.assertEqual(len(self.fake.executions), executed)
+
+    def test_words_are_added_to_the_negative_prompt_and_a_phrase_that_is_there_is_not_added_twice(self) -> None:
+        _, name = self.first_round()
+        self.redo_it(name, {"red-potion-1": "blurry"}, negative={"red-potion-1": "Photo, blur"})
+        origin = {item["id"]: item for item in self.round("potions-02")["items"]}["red-potion-1"]["origin"]
+        self.assertEqual((origin["negative"], origin["changed"]["negative"]), ("photo, blur", "blur"))
+
+    def test_a_round_that_was_seen_is_not_replaced_and_nothing_is_drawn(self) -> None:
+        _, name = self.first_round()
+        (self.project / "keepcool" / "votes").mkdir()
+        formats.write(self.project / "keepcool" / "votes" / f"{name}.json", "votes", {"round": name, "kind": "choose", "items": []})
+        executed = len(self.fake.executions)
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"]), "voted")
+        self.assertEqual(len(self.fake.executions), executed)
+
+    def test_a_subject_is_redone_twice_and_the_third_is_refused_before_any_drawing(self) -> None:
+        _, name = self.first_round()
+        second = self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"])["round"]
+        third = self.redo_it(second, {"red-potion-1": "dark again"}, new_seed=["red-potion-1"])["round"]
+        self.assertEqual({entry["id"]: entry["pass"] for entry in self.round(third)["redone"]}, {"red-potion-1": 2})
+        executed = len(self.fake.executions)
+        self.refused(lambda: self.redo_it(third, {"red-potion-1": "still dark"}, new_seed=["red-potion-1"]), "2 times already")
+        self.assertEqual(len(self.fake.executions), executed)
+
+    def test_the_pictures_of_all_the_passes_never_go_over_what_the_plan_allows(self) -> None:
+        made = self.plan(subjects=["red potion"])  # 2 images, at most 6
+        formats.write(self.project / "keepcool" / "generated" / made["id"] / "plan.json", "plan", {**generate.read_plan(self.project, made["id"]), "at_most": 3})
+        name = self.run_it(made)["round"]
+        executed = len(self.fake.executions)
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark", "red-potion-2": "dark"}, new_seed=["red-potion-1", "red-potion-2"]), "allows 3 pictures", "2 are used", "2 more")
+        self.assertEqual(len(self.fake.executions), executed)
+        result = self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual((result["spent"], result["at_most"]), (3, 3))
+
+    def test_a_redo_that_was_stopped_goes_on_and_makes_only_what_is_left(self) -> None:
+        _, name = self.first_round()
+        executed = len(self.fake.executions)
+
+        def say(line: str) -> None:
+            self.said.append(line)
+            if "1 of 2" in line:
+                raise KeyboardInterrupt
+
+        both = {"red-potion-1": "dark", "blue-potion-1": "dark"}
+        first = self.redo_it(name, both, new_seed=list(both), say=say)
+        self.assertEqual((first["stopped"], first["made"], first["waiting"]), (True, 1, 1))
+        self.assertIn("same redo", first["to_go_on"])
+        later = self.redo_it(name, both, new_seed=list(both))
+        self.assertEqual((later["round"], later["made"], later["resumed"]), ("potions-02", 2, True))
+        self.assertEqual(len(self.fake.executions), executed + 2)
+        self.assertEqual(later["spent"], 6, "a pass that is gone on with is not counted twice")
+        again = self.redo_it(name, both, new_seed=list(both))
+        self.assertEqual((again["already_done"], again["round"]), (True, "potions-02"))
+        self.assertEqual(len(self.fake.executions), executed + 2)
+
+    def test_a_different_redo_of_the_same_round_gives_up_the_one_that_was_stopped(self) -> None:
+        made, name = self.first_round()
+
+        def say(line: str) -> None:
+            if "1 of 2" in line:
+                raise KeyboardInterrupt
+
+        both = {"red-potion-1": "dark", "blue-potion-1": "dark"}
+        self.redo_it(name, both, new_seed=list(both), say=say)
+        result = self.redo_it(name, {"red-potion-2": "dark"}, new_seed=["red-potion-2"])
+        self.assertEqual((result["round"], result["made"]), ("potions-02", 1))
+        states = [(one["action"], one["state"]) for one in self.state(made)["passes"]]
+        self.assertEqual(states, [("run", "done"), ("redo", "abandoned"), ("redo", "done")])
+        self.assertEqual(result["spent"], 4 + 1 + 1, "what the given-up pass settled still counts")
+
+    def test_a_job_that_fails_in_a_redo_leaves_that_item_as_it_was(self) -> None:
+        _, name = self.first_round()
+        self.fake.explode["red-potion-1"] = ["error"]
+        result = self.redo_it(name, {"red-potion-1": "dark", "blue-potion-1": "dark"}, new_seed=["red-potion-1", "blue-potion-1"])
+        self.assertEqual((result["made"], [each["item"] for each in result["failed"]], result["round"]), (1, ["red-potion-1"], "potions-02"))
+        new = self.round("potions-02")
+        self.assertEqual([entry["id"] for entry in new["redone"]], ["blue-potion-1"])
+        self.assertEqual({item["id"]: item for item in new["items"]}["red-potion-1"]["origin"]["seed"], 1)
+
+    def test_nothing_made_in_a_redo_makes_no_round(self) -> None:
+        _, name = self.first_round()
+        self.fake.explode["red-potion-1"] = ["error"]
+        result = self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual((result["stopped"], result["round"], len(result["failed"])), (True, None, 1))
+        self.assertEqual(sorted(path.name for path in (self.project / "keepcool" / "rounds").iterdir()), [name])
+
+    def test_a_picture_that_a_plan_did_not_draw_is_not_drawn_again(self) -> None:
+        folder = self.project / "art"
+        folder.mkdir()
+        (folder / "red-potion.png").write_bytes(png())
+        name = rounds.create(self.project, kind="choose", source={"folder": str(folder), "family": "potions"}, home=self.home).name
+        self.refused(lambda: self.redo_it(name, {"red-potion": "dark"}, new_seed=["red-potion"]), "drawn by one plan")
+
+    def test_a_recipe_or_workflow_that_changed_since_the_picture_was_drawn_is_refused(self) -> None:
+        _, name = self.first_round()
+        self.recipe(seeds=[1, 2, 3])
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"]), "changed since it was drawn", "plan for the recipe as it is now")
+        self.assertEqual(len(self.fake.executions), 4)
+
+    def test_the_server_is_kept_while_a_subject_has_a_pass_left_and_stopped_at_the_last(self) -> None:
+        self.started = True
+        _, name = self.first_round()
+        second = self.redo_it(name, {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual((second["server"]["stopped"], self.stopped), (False, []))
+        third = self.redo_it(second["round"], {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual((third["server"]["stopped"], len(self.stopped)), (True, 1))
+
+
+class Malformed(Case):
+    def test_a_plan_that_is_not_there_or_not_an_id(self) -> None:
+        self.refused(lambda: generate.run(self.project, "plan-20260101000000-abcd", 1, home=self.home), "no plan plan-20260101000000-abcd")
+        for plan_id in ("../../etc", "plan-1", "", None):
+            with self.subTest(plan=plan_id):
+                self.refused(lambda: generate.run(self.project, plan_id, 1, home=self.home), "not the id of a plan")  # type: ignore[arg-type]
+
+    def test_a_plan_file_that_is_not_sound_is_refused_and_named(self) -> None:
+        made = self.plan()
+        path = self.project / "keepcool" / "generated" / made["id"] / "plan.json"
+        path.write_text("{", encoding="utf-8")
+        with self.assertRaises(formats.FormatError) as caught:
+            self.run_it(made)
+        self.assertIn("plan.json", str(caught.exception))
+        path.write_text(json.dumps({"format": "keepcool/plan", "version": 1}), encoding="utf-8")
+        with self.assertRaises(formats.FormatError) as caught:
+            self.run_it(made)
+        self.assertIn('"id" is missing', str(caught.exception))
+
+    def test_a_state_file_that_is_not_sound_is_refused_and_named_and_left_alone(self) -> None:
+        made = self.plan()
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        path.write_text('{"format": "keepcool/run", "version": 1, "plan": 5}', encoding="utf-8")
+        with self.assertRaises(formats.FormatError) as caught:
+            self.run_it(made)
+        self.assertIn("state.json", str(caught.exception))
+        self.assertEqual(path.read_text(encoding="utf-8"), '{"format": "keepcool/run", "version": 1, "plan": 5}')
+        self.assertEqual(self.fake.requests, [])
+
+    def test_a_state_of_another_version_is_refused(self) -> None:
+        made = self.plan()
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        path.write_text(json.dumps({"format": "keepcool/run", "version": 9, "plan": made["id"], "client": "a", "passes": []}), encoding="utf-8")
+        with self.assertRaises(formats.FormatError) as caught:
+            self.run_it(made)
+        self.assertIn("Update the KeepCool plugin", str(caught.exception))
+
+    def test_a_folder_that_is_not_a_project(self) -> None:
+        self.refused(lambda: generate.plan(self.project / "missing", "potions"), "no such folder")
+        self.refused(lambda: generate.run(self.project / "missing", "plan-20260101000000-abcd", 1), "no such folder")
+
+    def test_a_redo_of_a_round_that_is_not_there(self) -> None:
+        self.refused(lambda: self.redo_it("potions-09", {"a": "b"}, new_seed=["a"]), "no round")
+
+    def test_a_workflow_that_is_not_the_one_of_the_pass_is_refused_when_it_is_loaded(self) -> None:
+        made = self.plan(subjects=["red potion"])
+        painter = mock.Mock(spec=generate._Painter)
+        painter.root, painter.workflows = self.project, {}
+        job = generate.read_plan(self.project, made["id"])["jobs"][0]
+        self.put("workflows", "fake", {**WORKFLOW, "5": {**WORKFLOW["5"], "inputs": {**WORKFLOW["5"]["inputs"], "steps": 9}}})
+        self.refused(lambda: generate._Painter.workflow_of(painter, job), "changed")
+
+
+class CommandLine(Case):
+    def command(self, *arguments: str) -> "tuple[int, str, str]":
+        out, error = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(error):
+            code = generate.main(["--help"] if not arguments else [arguments[0], "--project", str(self.project), "--home", str(self.home), *arguments[1:]])
+        return code, out.getvalue(), error.getvalue()
+
+    def test_the_door_lists_the_command_and_gives_its_help(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("door", DOOR)
+        assert spec is not None and spec.loader is not None
+        door = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(door)
+        self.assertIn("generate", door.COMMANDS)
+        done = subprocess.run([sys.executable, str(DOOR), "generate", "--help"], capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(done.returncode, 0)
+        for word in ("plan", "run", "redo"):
+            self.assertIn(word, done.stdout)
+
+    def test_a_plan_a_run_and_a_redo_through_the_command_line(self) -> None:
+        code, out, error = self.command("plan", "--recipe", "potions", "--subject", "red potion", "--label", "cli", "--kind", "verdict")
+        self.assertEqual((code, error), (0, ""))
+        made = json.loads(out)
+        self.assertEqual((made["images"], made["kind"], made["label"]), (2, "verdict", "cli"))
+        code, out, error = self.command("run", "--plan", made["id"], "--images", "3")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("--images 2", error)
+        code, out, error = self.command("run", "--plan", made["id"], "--images", "2", "--keep-server")
+        self.assertEqual(code, 0, error)
+        result = json.loads(out)
+        self.assertEqual((result["round"], result["made"]), ("potions-01", 2))
+        self.assertEqual(self.round("potions-01")["kind"], "verdict")
+        code, out, error = self.command("redo", "--round", "potions-01", "--redone", "red-potion-1=too dark", "--how", "red-potion-1=brighter", "--prompt", "red-potion-1=bright", "--new-seed", "red-potion-2", "--redone", "red-potion-2=odd", "--images", "2", "--stop-server")
+        self.assertEqual(code, 0, error)
+        self.assertEqual((json.loads(out)["round"], json.loads(out)["made"]), ("potions-02", 2))
+
+    def test_a_failure_in_a_run_is_exit_code_1_and_the_json_says_what(self) -> None:
+        self.fake.explode["red-potion-1"] = ["error"]
+        made = json.loads(self.command("plan", "--recipe", "potions", "--subject", "red potion")[1])
+        code, out, error = self.command("run", "--plan", made["id"], "--images", "2")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["failed"][0]["item"], "red-potion-1")
+
+    def test_mistakes_in_the_arguments_are_words_and_not_a_trace(self) -> None:
+        code, out, error = self.command("plan", "--recipe", "missing")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("keepcool:", error)
+        code, out, error = self.command("redo", "--round", "potions-01", "--redone", "no equals sign")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("--redone wants ITEM=why", error)
+        code, out, error = self.command("redo", "--round", "potions-01", "--redone", "a=b", "--redone", "a=c")
+        self.assertIn('names "a" twice', error)
+        for arguments in (("run", "--images", "2"), ("run", "--plan", "x", "--images", "2", "--keep-server", "--stop-server")):  # the plan is not given; two ways to say what to do with the server
+            with self.subTest(arguments=arguments), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                generate.main(list(arguments))
+
+
+class Texts(unittest.TestCase):
+    """The skill and the agent are texts that Claude Code reads: what they name must be there."""
+
+    def test_the_agent_is_a_file_that_claude_code_reads_and_does_what_the_commands_say(self) -> None:
+        path = PLUGIN / "agents" / "kc-painter.md"
+        agent = front_matter(path)
+        self.assertEqual(set(agent), {"name", "description", "tools", "model"})
+        self.assertEqual((agent["name"], agent["model"]), ("kc-painter", "haiku"))
+        self.assertEqual(agent["tools"].split(", "), ["Bash", "Read"])
+        self.assertTrue(agent["description"].startswith('"') and agent["description"].endswith('"') and '"' not in agent["description"][1:-1])
+        text = path.read_text(encoding="utf-8")
+        for words in ("generate run", "generate redo", "--images", "to_go_on"):
+            self.assertIn(words, text)
+
+    def test_the_description_of_the_skill_is_quoted_if_it_has_a_colon(self) -> None:
+        for name, value in front_matter(PLUGIN / "skills" / "kc-generate" / "SKILL.md").items():
+            if not value.startswith('"'):
+                self.assertNotIn(": ", value, f"{name} has a colon and a space and is not quoted")
+        self.assertEqual(front_matter(PLUGIN / "skills" / "kc-generate" / "SKILL.md")["name"], "kc-generate")
+
+    def test_every_command_and_option_the_texts_call_is_there(self) -> None:
+        import importlib.util
+        import re
+
+        spec = importlib.util.spec_from_file_location("door", DOOR)
+        assert spec is not None and spec.loader is not None
+        door = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(door)
+        out = io.StringIO()
+        helps = {}
+        for action in ("plan", "run", "redo"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                generate.main([action, "--help"])
+            helps[action] = out.getvalue()
+        for path in (PLUGIN / "skills" / "kc-generate" / "SKILL.md", PLUGIN / "agents" / "kc-painter.md", PLUGIN / "skills" / "kc-setup" / "SKILL.md"):
+            text = path.read_text(encoding="utf-8")
+            for name in set(re.findall(r'kc\.py" (\w+)', text)):
+                self.assertIn(name, door.COMMANDS, f"{path.name} calls {name}")
+            for action, options in re.findall(r"generate (plan|run|redo)([^\n]*)", text):
+                for option in re.findall(r"(--[a-z-]+)", options):
+                    self.assertIn(option, helps[action], f"{path.name}: generate {action} has no {option}")
+
+    def test_the_skill_knows_the_steps_it_hands_to_the_others(self) -> None:
+        text = (PLUGIN / "skills" / "kc-generate" / "SKILL.md").read_text(encoding="utf-8")
+        for words in ("recipe check", "models list", "generate plan", "kc-painter", "kc-review", "kc-reviewer", "generate redo", "comfy stop", "retouch", "kc-setup", "yes"):
+            self.assertIn(words, text)
+        setup = (PLUGIN / "skills" / "kc-setup" / "SKILL.md").read_text(encoding="utf-8")
+        for words in ("comfy status", "comfy config", "models starter", "models add", "image generation"):
+            self.assertIn(words, setup)
+
+
+if __name__ == "__main__":
+    unittest.main()

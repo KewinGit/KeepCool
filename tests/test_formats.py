@@ -247,6 +247,34 @@ SAMPLES = {
         "nodes": {"lora_strength": {"title": "style lora", "input": "strength_model"}},
         "models": ["flat-lora.safetensors"],
     },
+    "plan": {
+        "id": "plan-20260131093000-0a1b",
+        "created": "2026-01-31T09:30:00Z",
+        "recipe": "potions",
+        "family": "potions",
+        "kind": "choose",
+        "subjects": ["red potion"],
+        "images": 2,
+        "at_most": 6,
+        "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "digests": {"recipe": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "workflow": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "jobs": [{"item": "red-potion-1", "seed": 1}, {"item": "red-potion-2", "seed": 2}],
+        "estimate": {"seconds_per_image": None, "samples": 0, "total_s": None, "at_most_s": None},
+        "models": {"needed": ["base.safetensors"], "missing": [], "unlisted": [], "notes": []},
+        "label": "first try",
+        "rules": [{"id": "r-001", "scope": {"level": "project"}, "prompt": "sharp", "subjects": ["red potion"]}],
+        "changes": {"since": None, "new": ["red potion"], "changed": {}, "same": [], "gone": []},
+        "missing": {"count": 1, "subjects": ["red potion"]},
+        "notes": [],
+    },
+    "run": {
+        "plan": "plan-20260131093000-0a1b",
+        "client": "g0a1b2c3d4e5f",
+        "passes": [
+            {"number": 1, "action": "run", "state": "done", "items": [{"item": "red-potion-1", "state": "done", "file": "pass-1/a.png", "seed": 1, "job": "j1"}], "round": "potions-01", "started": "2026-01-31T09:31:00Z", "finished": "2026-01-31T09:32:00Z", "label": "first try"}
+        ],
+        "runner": {"pid": 4242, "began": "133800000000000000", "token": "abc"},
+    },
     "sources": {
         "items": [
             {
@@ -1218,6 +1246,68 @@ class RecipeKind(Case):
         document = {"format": "keepcool/recipe", "version": 1, "family": "potions", "workflow": "text-to-image", "seeds": [1], "subjects": [{"name": "x", "prompt": "y"}]}
         self.put(document)
         self.assertEqual(formats.read(self.path, "recipe")["subjects"], [{"name": "x", "prompt": "y"}])
+
+
+class PlanKind(Case):
+    def refuses_with(self, changes: dict, *words: str) -> None:
+        self.put(self.stored("plan", **changes))
+        self.refused("plan", *words)
+
+    def test_a_plan_is_read_back_whole(self) -> None:
+        formats.write(self.path, "plan", SAMPLES["plan"])
+        self.assertEqual(formats.read(self.path, "plan")["jobs"], SAMPLES["plan"]["jobs"])
+
+    def test_the_id_is_the_name_of_a_folder_and_looks_like_one_that_was_made(self) -> None:
+        for identifier in ("plan-1", "../plan-20260131093000-0a1b", "plan-20260131093000-0A1B", "plan-20260131093000-0a1b\n"):
+            with self.subTest(identifier=identifier):
+                self.refuses_with({"id": identifier}, '"id"')
+
+    def test_the_images_are_the_jobs_and_the_ceiling_is_not_under_them(self) -> None:
+        self.refuses_with({"images": 3}, '"images" says 3 and "jobs" has 2')
+        self.refuses_with({"images": 0, "jobs": []}, "at least 1")
+        self.refuses_with({"at_most": 1}, '"at_most" is 1')
+
+    def test_an_item_is_there_once_and_has_a_seed(self) -> None:
+        self.refuses_with({"jobs": [{"item": "a", "seed": 1}, {"item": "a", "seed": 2}]}, "the item", "2 times")
+        self.refuses_with({"jobs": [{"item": "a", "seed": "1"}, {"item": "b", "seed": 2}]}, '"jobs"[0]', "seed")
+
+    def test_a_fingerprint_is_a_sha256(self) -> None:
+        self.refuses_with({"digest": "abc"}, '"digest"')
+        self.refuses_with({"digests": {"recipe": 7}}, "digests.recipe")
+
+    def test_the_subjects_are_names(self) -> None:
+        self.refuses_with({"subjects": ["red potion", ""]}, '"subjects"')
+
+
+class RunKind(Case):
+    def refuses_with(self, changes: dict, *words: str) -> None:
+        self.put(self.stored("run", **changes))
+        self.refused("run", *words)
+
+    def test_a_run_is_read_back_whole(self) -> None:
+        formats.write(self.path, "run", SAMPLES["run"])
+        self.assertEqual(formats.read(self.path, "run")["passes"], SAMPLES["run"]["passes"])
+
+    def test_the_client_is_letters_and_digits_because_the_server_is_given_it(self) -> None:
+        self.refuses_with({"client": "has space"}, '"client"')
+        self.refuses_with({"client": "x" * 33}, '"client"')
+
+    def test_the_passes_are_numbered_in_order_with_a_known_action_and_state(self) -> None:
+        one = SAMPLES["run"]["passes"][0]
+        self.refuses_with({"passes": [{**one, "number": 2}]}, '"passes"[0]', '"number" must be 1')
+        self.refuses_with({"passes": [{**one, "action": "dance"}]}, '"action"', "run, redo")
+        self.refuses_with({"passes": [{**one, "state": "lost"}]}, '"state"', "running, stopped, done, abandoned")
+
+    def test_an_item_has_a_state_and_one_that_is_done_says_where_its_file_is(self) -> None:
+        one = SAMPLES["run"]["passes"][0]
+        done = {"item": "a", "state": "done"}
+        self.refuses_with({"passes": [{**one, "items": [done]}]}, '"items"[0]', "its \"file\"")
+        self.refuses_with({"passes": [{**one, "items": [{"item": "a", "state": "maybe"}]}]}, '"state"', "waiting, queued, done, failed")
+        self.refuses_with({"passes": [{**one, "items": [{**done, "file": "../x.png"}]}]}, '"file"', "inside the folder")
+        self.refuses_with({"passes": [{**one, "items": [{"item": "", "state": "waiting"}]}]}, '"item"')
+
+    def test_the_runner_says_who_it_is(self) -> None:
+        self.refuses_with({"runner": {"pid": "7"}}, '"runner"', '"token"')
 
 
 class Models(Case):

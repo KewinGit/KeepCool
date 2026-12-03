@@ -1001,6 +1001,92 @@ def recipe_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+# Generation: the plan that a person said yes to, and the run that follows it
+
+#: The id of a plan: the time it was made, and four hexadecimal digits so that two made in the same second differ. It is the name of its folder.
+PLAN_ID = re.compile(r"plan-[0-9]{14}-[0-9a-f]{4}\Z")
+_CLIENT_NAME = re.compile(r"[A-Za-z0-9]{1,32}\Z")
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+#: What one pass of a run is (the first one draws what the plan says, each later one draws again some items of a round), where it is, and where each of its items is.
+PASS_ACTIONS = ("run", "redo")
+PASS_STATES = ("running", "stopped", "done", "abandoned")
+ITEM_STATES = ("waiting", "queued", "done", "failed")
+
+
+def plan_problem(document: dict) -> "str | None":
+    """A plan is whole: its id, as many jobs as it says it has images, a ceiling that is not under them, and the fingerprints that a yes is checked against."""
+    problems = []
+    if not PLAN_ID.match(document["id"]):
+        problems.append(f'field "id" must be "plan-", fourteen digits, a dash and four hexadecimal digits, found {_show(document["id"])}')
+    images, at_most = document["images"], document["at_most"]
+    if images < 1:
+        problems.append(f'field "images" must be at least 1, found {images}')
+    elif len(document["jobs"]) != images:
+        problems.append(f'field "images" says {images} and "jobs" has {len(document["jobs"])}')
+    if at_most < images:
+        problems.append(f'field "at_most" is {at_most}, which is less than the {images} images')
+    if not all(_has_text(subject) for subject in document["subjects"]):
+        problems.append('field "subjects" must be a list of names, each a text with something in it')
+    items: "dict[Any, int]" = {}
+    for position, job in enumerate(document["jobs"]):
+        items[job.get("item")] = items.get(job.get("item"), 0) + 1
+        if not _has_text(job.get("item")) or type(job.get("seed")) is not int:
+            problems.append(f'"jobs"[{position}] needs an "item" that is a text and a "seed" that is a whole number')
+    problems += [f'the item {_show(name)} is in "jobs" {number} times' for name, number in items.items() if number > 1]
+    for name, value in (("digest", document["digest"]), *(("digests." + part, each) for part, each in document["digests"].items())):
+        if not isinstance(value, str) or not _DIGEST.match(value):
+            problems.append(f'field "{name}" must be a SHA-256 in hex, found {_show(value)}')
+    return "; ".join(problems) or None
+
+
+def _pass_problems(position: int, one: dict) -> list[str]:
+    where = f'"passes"[{position}]'
+    problems = []
+    if one.get("number") != position + 1 or type(one.get("number")) is not int:
+        problems.append(f'{where}: "number" must be {position + 1}, the passes being numbered from 1 in order, found {_show(one.get("number"))}')
+    for name, choices in (("action", PASS_ACTIONS), ("state", PASS_STATES)):
+        if one.get(name) not in choices:
+            problems.append(f'{where}: "{name}" must be one of {", ".join(choices)}, found {_show(one.get(name))}')
+    for name in ("label", "round", "started", "finished", "digest", "of"):
+        if name in one and not isinstance(one[name], str):
+            problems.append(f'{where}: "{name}" must be a text, found {_show(one[name])}')
+    items = one.get("items")
+    if not isinstance(items, list) or not all(isinstance(each, dict) for each in items):
+        return problems + [f'{where}: "items" must be a list of objects']
+    for number, each in enumerate(items):
+        there = f'{where} "items"[{number}]'
+        if not _has_text(each.get("item")):
+            problems.append(f'{there}: "item" must be a text with something in it')
+        if each.get("state") not in ITEM_STATES:
+            problems.append(f'{there}: "state" must be one of {", ".join(ITEM_STATES)}, found {_show(each.get("state"))}')
+        if "file" in each and not is_project_path(each["file"]):
+            problems.append(f'{there}: "file" must be a path inside the folder of the plan, found {_show(each["file"])}')
+        for name in ("job", "reason"):
+            if name in each and not isinstance(each[name], str):
+                problems.append(f'{there}: "{name}" must be a text, found {_show(each[name])}')
+        if "seed" in each and type(each["seed"]) is not int:
+            problems.append(f'{there}: "seed" must be a whole number, found {_show(each["seed"])}')
+        if each.get("state") == "done" and "file" not in each:
+            problems.append(f'{there}: an item that is done says its "file"')
+    return problems
+
+
+def run_problem(document: dict) -> "str | None":
+    """The state of a run: the plan it belongs to, the name its jobs carry on the server, and where each item of each pass is."""
+    problems = []
+    if not PLAN_ID.match(document["plan"]):
+        problems.append(f'field "plan" must be the id of a plan, found {_show(document["plan"])}')
+    if not _CLIENT_NAME.match(document["client"]):
+        problems.append(f'field "client" must be 1 to 32 letters and digits, found {_show(document["client"])}')
+    runner = document.get("runner")
+    if runner is not None and not (type(runner.get("pid")) is int and isinstance(runner.get("began"), str) and _has_text(runner.get("token"))):
+        problems.append('field "runner" must say the "pid" (a whole number), when the process "began" (a text) and a "token" (a text)')
+    for position, one in enumerate(document["passes"]):
+        problems += _pass_problems(position, one)
+    return "; ".join(problems) or None
+
+
 KINDS: dict[str, Kind] = {
     kind.name: kind
     for kind in (
@@ -1156,6 +1242,34 @@ KINDS: dict[str, Kind] = {
             object_lists=("subjects",),
             check=recipe_problem,
         ),
+        # keepcool/generated/<plan id>/plan.json in the project, outside git: what would be drawn, how many pictures and at most how many with the
+        # redoing, how long, what is missing, and the fingerprints that tell whether it is still what a person said yes to.
+        Kind(
+            "plan",
+            1,
+            required={
+                "id": "string",
+                "created": "timestamp",
+                "recipe": "string",
+                "family": "string",
+                "kind": "string",
+                "subjects": "array",
+                "images": "integer",
+                "at_most": "integer",
+                "digest": "string",
+                "digests": "object",
+                "jobs": "array",
+                "estimate": "object",
+                "models": "object",
+            },
+            optional={"label": "string", "rules": "array", "changes": "object", "missing": "object", "notes": "array"},
+            choices={"kind": ROUND_KINDS},
+            object_lists=("jobs", "rules"),
+            check=plan_problem,
+        ),
+        # keepcool/generated/<plan id>/state.json in the project, outside git: how far the drawing of a plan got, pass by pass, so that a run
+        # that was stopped goes on from there. "runner" is the process that is drawing now, if one is.
+        Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object"}, object_lists=("passes",), check=run_problem),
         # starter_models.json in the plugin: models to offer to a project, each complete: where to get it, what it must be.
         Kind("starter_models", 1, required={"models": "array"}, object_lists=("models",), check=_starter_models_problem),
         # models.json in the user's .keepcool folder: the models known on this machine, with the fingerprint computed once, the

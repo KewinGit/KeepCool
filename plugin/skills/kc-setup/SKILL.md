@@ -71,9 +71,19 @@ python "${CLAUDE_PLUGIN_ROOT}/kc.py" setup clean --project . --round NAME --roun
 
 If `leftovers` is more than 0, say that some files could not be deleted yet and the next cleaning will retry.
 
+## 5. Image generation (only if the person wants it)
+
+Do this only when the person says the project should draw pictures with ComfyUI, or asks for it. If they do not, say nothing about it beyond "image generation is off".
+
+1. Recognise ComfyUI: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" comfy status`. It says whether a server answers at the address of this machine, who started it, its queue and the load of the graphics card. If one answers, there is nothing to write down. If not, it says what it could not find.
+2. If KeepCool cannot start ComfyUI by itself (it knows Comfy Desktop on Windows, without opening the app), ask for what is needed and write it in the config of this machine: the address of a ComfyUI that is running already, `python "${CLAUDE_PLUGIN_ROOT}/kc.py" comfy config --address http://127.0.0.1:8188`, or the command that starts it, as a list of arguments, `python "${CLAUDE_PLUGIN_ROOT}/kc.py" comfy config --start-command '["python", "main.py", "--port", "8188"]'`. Only an address on this machine is taken. The command is the person's own: it is never taken from a file of a project. `--wait-above-gpu-percent` and `--wait-below-free-vram-mb` say when to wait for a graphics card that another program is using. Then run `comfy status` again, and turn generation on in the project: `"parts": {"generation": true}` in `keepcool/keepcool.json`.
+3. The models. The folder where ComfyUI keeps them is not known by itself: give it to the models commands with `--models-folder <the models folder of ComfyUI>`, or write it as "models_folder" in the config.json of the .keepcool folder of the user. A starter model is offered: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models starter` lists them, with their licences; the person chooses, and `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models add --starter KEY` puts the chosen one in the list of the project. Then `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models list` says what is there and what is left to download.
+4. Download only after a yes. Show, for each model to fetch, its weight and its licence (a licence that is not for commercial use, or that is not known, comes with its warning), and wait for the yes. Then `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models download --file FILE --yes-to FILE=BYTES`, with the name and the exact size that were shown. What comes back says what was downloaded and what failed. When it is set up, the kc-generate skill takes over: a recipe, a plan, a yes, and the drawing.
+
 ## Never
 
 - Never delete, move or edit anything in `keepcool/rounds` yourself: only `setup clean`, and only after a yes.
 - Never clean a round that `weight` does not show as cleanable, and never ask the person to override it; `why_not` says why it stays.
 - Never accept a starter rule the person did not choose, and never import a guide without a yes to the list.
+- Never download a model without a yes to its weight and licence, and never put a start command from a file of a project in the config of the machine.
 - Never open a window or a browser.
