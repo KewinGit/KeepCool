@@ -411,7 +411,10 @@ class Sequence(Case):
     def list(self, art: Path, items: "list[dict]") -> None:
         for name, colour in (("t1.png", GREEN), ("t2.png", RED)):
             (art / name).write_bytes(png(colour, 30, 20))
-        items.append({"id": "bow", "subject": "bow", "frames": [{"file": "t1.png", "ms": 200}, {"file": "t2.png", "ms": 200}]})
+        for item in items:
+            for frame in item.get("frames", []):
+                frame["ms"] = 250  # long enough to be seen by a test that looks now and then
+        items.append({"id": "bow", "subject": "bow", "frames": [{"file": "t1.png", "ms": 400}, {"file": "t2.png", "ms": 400}]})
         formats.write(art / "sources.json", "sources", {"items": items, "sequences": [{"title": "Sway and bow", "items": ["sway", "bow"]}]})
 
     def test_it_is_seen_in_a_row_and_each_step_is_judged(self) -> None:
@@ -1189,7 +1192,7 @@ class Rule(Case):
             rules.save(self.project, listed)
             other = {"level": "subject", "name": attack, "family": attack}
             propose(self.project, guess="Guess " + attack, scopes=[other, PROJECT], acts=[{"as": "prompt", "prompt": attack, "negative": attack}, GUIDANCE], contradicts=[{"rule": attack, "text": "Why " + attack}],
-                    taste=[{"id": "g1", "file": attack, "field": attack, "before": attack, "after": "After " + attack}])
+                    taste=[{"id": "g1", "file": "keepcool/styles/<b>bold.json", "field": attack, "before": attack, "after": "After " + attack}])
             formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"language": "en", "reasons": [attack]}})
 
         def made_of_markup(page: Any) -> int:
@@ -1199,7 +1202,7 @@ class Rule(Case):
             self.assertEqual(page.locator(".ruletext").text_content(), "Rule " + attack)
             self.assertEqual(page.locator(".guess").text_content(), "Guess " + attack)
             self.assertIn(attack, page.locator(".chips[role=radiogroup] label").first.text_content())
-            self.assertEqual(page.locator(".taste code").text_content(), f"{attack} · {attack}")
+            self.assertEqual(page.locator(".taste code").text_content(), f"keepcool/styles/<b>bold.json · {attack}")
             self.assertIn(attack, page.locator(".warnbox").text_content())
             self.assertEqual(page.locator(".opts label").first.locator(".detail").text_content(), f"Adds “{attack}” · avoids “{attack}”")
             self.decide(page, "other")
