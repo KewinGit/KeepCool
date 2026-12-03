@@ -18,9 +18,10 @@ COMMANDS = {
     "models": "the models a project needs: what is there, downloading them, which are not needed any more",
     "learn": "what the answers say: hypotheses, rules to propose, whether a rule helps",
     "recipe": "check a recipe, plan what it would draw, list recipes, styles and workflows",
+    "comfy": "start and stop ComfyUI, free its memory, wait while the graphics card is busy",
 }
 
-MODULES = {"round": "rounds", "approve": "approvals", "check": "checks", "learn": "learning", "proposal": "proposals", "recipe": "recipes"}
+MODULES = {"round": "rounds", "approve": "approvals", "check": "checks", "learn": "learning", "proposal": "proposals", "recipe": "recipes", "comfy": "server"}
 
 
 def main(arguments: "list[str]") -> int:

@@ -746,6 +746,52 @@ def _config_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+#: The limits of load in the machine config: the card is busy when it uses more than this percent, or has less than this much
+#: video memory (in MiB) left for ComfyUI. A limit of 0 is switched off.
+LOAD_LIMITS = ("wait_above_gpu_percent", "wait_below_free_vram_mb")
+
+
+def _limit_problems(load: dict) -> list[str]:
+    problems = []
+    for name in LOAD_LIMITS:
+        if name not in load:
+            continue
+        value = load[name]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (name == "wait_above_gpu_percent" and value > 100):
+            problems.append(f'"load" field "{name}" must be a number from 0 {"to 100" if name == "wait_above_gpu_percent" else "up"} (0 switches it off), found {_show(value)}')
+    return problems
+
+
+def _command_problems(where: str, command: Any) -> list[str]:
+    """A command is a list of arguments, the program first: it is run as it stands, never through a shell."""
+    if not isinstance(command, list) or not command or not all(isinstance(part, str) and part and "\0" not in part for part in command) or not command[0].strip():
+        return [f'{where} must be a list of arguments, the program first, each a text that is not empty, found {_show(command)}']
+    return []
+
+
+def _machine_problem(document: dict) -> "str | None":
+    """What the machine config says of ComfyUI and of the load limits. Other fields, and other keys inside these, are left alone."""
+    problems = []
+    comfyui = document.get("comfyui")
+    if isinstance(comfyui, dict):
+        if "url" in comfyui and not _has_text(comfyui["url"]):
+            problems.append(f'"comfyui" field "url" must be the address of ComfyUI, like http://127.0.0.1:8188, found {_show(comfyui["url"])}')
+        if comfyui.get("start_command") is not None:
+            problems += _command_problems('"comfyui" field "start_command"', comfyui["start_command"])
+    if isinstance(document.get("load"), dict):
+        problems += _limit_problems(document["load"])
+    return "; ".join(problems) or None
+
+
+def _server_problem(document: dict) -> "str | None":
+    """The server that KeepCool started: a process that can be told from another one that came to have the same number."""
+    problems = []
+    if document["pid"] < 1:
+        problems.append(f'field "pid" must be a process number of 1 or more, found {document["pid"]}')
+    problems += _command_problems('field "command"', document["command"])
+    return "; ".join(problems) or None
+
+
 def _once(entries: "list[Any]", where: str) -> list[str]:
     """What is wrong with a list in which no entry may come twice."""
     seen, problems = set(), []
@@ -978,7 +1024,15 @@ KINDS: dict[str, Kind] = {
             check=_config_problem,
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
-        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string"}, object_lists=("projects",)),
+        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string"}, object_lists=("projects",), check=_machine_problem),
+        # server.json in the user's .keepcool folder: the ComfyUI that KeepCool started. "began" is what the system says of the
+        # moment the process began, kept as a text that is only compared (it is empty if the system would not say).
+        Kind(
+            "server",
+            1,
+            required={"pid": "integer", "began": "string", "started": "timestamp", "address": "string", "log": "string", "command": "array"},
+            check=_server_problem,
+        ),
         # approved.json in the user's .keepcool folder: the commands of projects that a person has said yes or no to.
         Kind("approved", 1, required={"commands": "array"}, object_lists=("commands",)),
         # data.json next to the page where commands are approved: the commands, with what each is for.

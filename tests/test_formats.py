@@ -31,10 +31,11 @@ SAMPLES = {
     },
     "machine": {
         "comfyui": {"url": "http://127.0.0.1:8188", "start_command": None},
-        "load": {"wait_above_gpu_percent": 60},
+        "load": {"wait_above_gpu_percent": 60, "wait_below_free_vram_mb": 2048},
         "projects": [{"path": "/work/game", "models": []}],
         "models_folder": "/work/comfyui/models",
     },
+    "server": {"pid": 4242, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "address": "http://127.0.0.1:8188", "log": "/home/me/.keepcool/comfyui.log", "command": ["python", "main.py"]},
     "approved": {"commands": [{"project": "/work/game", "run": ["python", "draw.py"], "cwd": ".", "state": "approved", "at": "2026-01-31T09:30:00Z"}]},
     "trustview": {"title": "Commands to approve", "project": "game", "folder": "/work/game", "language": "en", "commands": [{"key": "c1", "run": ["python", "draw.py"]}]},
     "scene": {
@@ -565,6 +566,58 @@ class ConfigHook(Case):
     def test_the_hook_is_the_name_of_a_command_as_text(self) -> None:
         self.put(self.stored("config", hook=["carry"]))
         self.refused("config", '"hook"', "a string")
+
+
+class MachineKind(Case):
+    def test_a_machine_with_nothing_about_comfyui_is_fine(self) -> None:
+        formats.write(self.path, "machine", {})
+        formats.write(self.path, "machine", {"comfyui": {}, "load": {}})
+
+    def test_the_address_is_a_text_that_is_not_empty(self) -> None:
+        for url in ("", "  "):
+            self.put(self.stored("machine", comfyui={"url": url}))
+            self.refused("machine", '"url"', "address of ComfyUI")
+
+    def test_the_start_command_is_a_list_of_texts_or_nothing(self) -> None:
+        formats.write(self.path, "machine", {"comfyui": {"start_command": None}})
+        formats.write(self.path, "machine", {"comfyui": {"start_command": ["python", "main.py", "--port", "8188"]}})
+        for command in ("python main.py", [], [""], ["  "], ["python", 3], ["python", ""], ["pyth\0on"], [["python"]], {"run": ["python"]}, 7):
+            with self.subTest(command=command):
+                self.put(self.stored("machine", comfyui={"start_command": command}))
+                self.refused("machine", '"start_command"', "list of arguments")
+
+    def test_the_limits_of_load_are_numbers_from_zero(self) -> None:
+        formats.write(self.path, "machine", {"load": {"wait_above_gpu_percent": 0, "wait_below_free_vram_mb": 0}})
+        formats.write(self.path, "machine", {"load": {"wait_above_gpu_percent": 100, "wait_below_free_vram_mb": 1.5}})
+        for name, value in (("wait_above_gpu_percent", -1), ("wait_above_gpu_percent", 100.5), ("wait_below_free_vram_mb", -0.1), ("wait_below_free_vram_mb", "2048"), ("wait_above_gpu_percent", True), ("wait_below_free_vram_mb", None), ("wait_above_gpu_percent", float("inf"))):
+            with self.subTest(name=name, value=value):
+                with self.assertRaisesRegex(FormatError, f'"{name}"'):
+                    formats.write(self.path, "machine", {"load": {name: value}})
+
+    def test_all_the_problems_come_in_one_message(self) -> None:
+        self.put(self.stored("machine", comfyui={"url": "", "start_command": []}, load={"wait_above_gpu_percent": 500}))
+        self.refused("machine", '"url"', '"start_command"', '"wait_above_gpu_percent"')
+
+    def test_other_keys_and_other_fields_are_kept(self) -> None:
+        formats.write(self.path, "machine", {"comfyui": {"url": "http://127.0.0.1:1", "folder": "x"}, "load": {"later": 1}, "projects": [], "later": True})
+        document = formats.read(self.path, "machine")
+        self.assertEqual((document["comfyui"]["folder"], document["load"]["later"], document["later"]), ("x", 1, True))
+
+
+class ServerKind(Case):
+    def test_the_process_number_is_one_or_more(self) -> None:
+        for pid in (0, -5):
+            self.put(self.stored("server", pid=pid))
+            self.refused("server", '"pid"', "1 or more")
+
+    def test_the_command_is_a_list_of_texts(self) -> None:
+        for command in ([], [""], ["python", 3]):
+            self.put(self.stored("server", command=command))
+            self.refused("server", '"command"', "list of arguments")
+
+    def test_the_moment_may_be_missing_from_what_the_system_says(self) -> None:
+        formats.write(self.path, "server", {**SAMPLES["server"], "began": ""})
+        self.assertEqual(formats.read(self.path, "server")["began"], "")
 
 
 class RulesKind(Case):
