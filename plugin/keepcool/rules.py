@@ -282,17 +282,18 @@ def add_all(project: "str | Path", entries: "list[dict]", *, origin: str, why: s
     A rule is there already if one of the same origin, with the same extra fields, has the same text and scope,
     so that doing it again after a crash adds nothing.
     """
-    rules = load(project)
     added: "list[dict]" = []
     already: "list[dict]" = []
-    for entry in entries:
-        twin = next((rule for rule in rules if rule["origin"] == origin and rule["text"] == entry["text"] and rule["scope"] == entry["scope"] and all(rule.get(name) == value for name, value in extra.items())), None)
-        if twin:
-            already.append(twin)
-        else:
-            added.append(_make(rules + added, state="active", why=why, extra=extra, origin=origin, evidence=[], **entry))
-    if added:
-        save(project, rules + added)
+    with _alone(project):
+        rules = load(project)
+        for entry in entries:
+            twin = next((rule for rule in rules if rule["origin"] == origin and rule["text"] == entry["text"] and rule["scope"] == entry["scope"] and all(rule.get(name) == value for name, value in extra.items())), None)
+            if twin:
+                already.append(twin)
+            else:
+                added.append(_make(rules + added, state="active", why=why, extra=extra, origin=origin, evidence=[], **entry))
+        if added:
+            _save(project, rules + added)
     return added, already
 
 

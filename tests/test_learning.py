@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from keepcool import formats, learning, rules, trust
+from keepcool import formats, learning, locks, rules
 from keepcool.learning import LearningError
 
 from .pictures_for_tests import png
@@ -354,15 +354,26 @@ class Record(Case):
         self.assertEqual(self.read_votes("potions-01")["sorted"]["rules"], [{"text": "No shadows."}, {"text": "Always a bright glass.", "defect": "dull glass", "proposed": "r-004"}])
 
     def test_it_waits_for_somebody_else_who_is_writing_and_leaves_the_file_alone(self) -> None:
-        lock = self.path.with_name(self.path.name + ".lock")
-        lock.write_bytes(b"")
         before = self.path.read_bytes()
-        with mock.patch.object(trust, "_LOCK_WAIT_S", 0.2), self.assertRaises(TimeoutError):
-            learning.record(self.project, "potions-01", self.document())
-        self.assertEqual(self.path.read_bytes(), before)
-        lock.unlink()
+        holding, done = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with locks.alone(self.path):
+                holding.set()
+                done.wait(20)
+
+        somebody = threading.Thread(target=hold)
+        somebody.start()
+        try:
+            self.assertTrue(holding.wait(10))
+            with mock.patch.object(locks, "WAIT_S", 0.2), self.assertRaises(OSError):
+                learning.record(self.project, "potions-01", self.document())
+            self.assertEqual(self.path.read_bytes(), before)
+        finally:
+            done.set()
+            somebody.join(10)
         learning.record(self.project, "potions-01", self.document())
-        self.assertFalse(lock.exists())
+        self.assertTrue(self.read_votes("potions-01")["hypotheses"])
 
     def test_two_that_record_at_once_leave_one_whole_answer(self) -> None:
         errors = []
