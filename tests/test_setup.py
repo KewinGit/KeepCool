@@ -126,7 +126,6 @@ class Create(Case):
     def test_it_makes_only_what_is_needed(self) -> None:
         made = setup.create(self.project, language="it", home=self.home)
         config = formats.read(self.keepcool / "keepcool.json", "config")
-        self.assertEqual(config["parts"], {"generation": False, "pixel_art": False})
         self.assertEqual(config["pages"], {"language": "it"})
         self.assertEqual(config["rounds_without_approval"], 3)
         self.assertEqual(rules.load(self.project), [])

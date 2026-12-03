@@ -109,7 +109,7 @@ def create(project: "str | Path", *, language: "str | None" = None, home: "str |
 def _set_up_project(root: Path, names: "dict[str, Path]", language: "str | None", made: "list[str]", already: "list[str]", notes: "list[str]") -> None:
     """What create() does inside the project, with the lock held: read everything, then write what is missing."""
     config = formats.read(names["config"], "config") if names["config"].is_file() else None
-    wanted = {"parts": {"generation": False, "pixel_art": False}, "pages": {"language": language or "en"}, "rounds_without_approval": 3}
+    wanted = {"pages": {"language": language or "en"}, "rounds_without_approval": 3}
     if names["rules"].is_file():
         rules.load(root)
     else:

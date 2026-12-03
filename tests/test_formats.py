@@ -17,7 +17,6 @@ from keepcool.formats import FormatError, Kind
 
 SAMPLES = {
     "config": {
-        "parts": {"generation": False, "pixel_art": False},
         "folders": {"rounds": "keepcool/rounds"},
         "models": [],
         "commands": {"draw": {"run": ["python", "tools/draw.py", "{out}"]}},

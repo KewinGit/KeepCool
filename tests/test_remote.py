@@ -159,7 +159,7 @@ class Settings(Case):
     def test_the_remote_is_never_read_from_a_project(self) -> None:
         project = self.root / "game"
         (project / "keepcool").mkdir(parents=True)
-        bad = {"remote": {"host": "evil", "python": "x", "kc": "y", "ssh": "z"}, "parts": {"generation": True}}
+        bad = {"remote": {"host": "evil", "python": "x", "kc": "y", "ssh": "z"}}
         (project / "keepcool" / "keepcool.json").write_text(json.dumps({"format": "keepcool/config", "version": 1, **bad}), encoding="utf-8")
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()

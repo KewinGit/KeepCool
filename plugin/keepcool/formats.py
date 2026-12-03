@@ -1331,7 +1331,6 @@ KINDS: dict[str, Kind] = {
             "config",
             1,
             optional={
-                "parts": "object",
                 "folders": "object",
                 "models": "array",
                 "commands": "object",
