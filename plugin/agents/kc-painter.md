@@ -22,6 +22,7 @@ A short report, no more than ten lines, with what the result says and nothing yo
 - the round that was made ("round"), or that none was;
 - how many pictures were made ("made" of "asked"), and the seconds ("seconds");
 - each failure, with its item and its reason ("failed"), word for word;
+- if the result has "pixel": how many were made small ("made"), the items it refused with their reasons ("refused") and its "warnings", word for word;
 - what happened to the server ("server": whether this run started it, whether it was stopped, and why not);
 - if it stopped, why, and the line that says how to go on.
 

@@ -1004,7 +1004,7 @@ class Skill(unittest.TestCase):
         self.assertRegex(self.text.lower(), r"only after a yes|never delete")
 
     def test_it_is_short_and_has_no_machine_paths(self) -> None:
-        self.assertLess(len(self.text.splitlines()), 90)
+        self.assertLess(len(self.text.splitlines()), 110)
         self.assertNotRegex(self.text, r"[A-Za-z]:[\\/]Users|/home/")
 
 

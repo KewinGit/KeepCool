@@ -150,6 +150,7 @@ class Item:
     file: "Path | None" = None
     frames: "list[tuple[Path, int]]" = field(default_factory=list)
     sheet: "dict | None" = None
+    large: "Path | None" = None  # a larger version of the picture of file, which travels with the item
     id: "str | None" = None
     extra: dict = field(default_factory=dict)
 
@@ -249,7 +250,10 @@ def _listed(folder: Path, entries: "list[dict]") -> "list[Item]":
     return items
 
 
-_KNOWN = ("id", "subject", "family", "file", "frames", "sheet", "ms", "type")
+_KNOWN = ("id", "subject", "family", "file", "frames", "sheet", "ms", "type", "large")
+
+#: What a larger version of a picture may be: a still that pixel art is made from, so not an animation, a drawing or a sound.
+LARGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 
 
 def _entry(folder: Path, entry: dict) -> Item:
@@ -262,10 +266,14 @@ def _entry(folder: Path, entry: dict) -> Item:
         raise RoundError('one of "file", "frames" and "sheet" is needed, and only one')
     extra = {name: value for name, value in entry.items() if name not in _KNOWN}
     item = Item(subject="", family=entry.get("family"), type="animation", id=entry.get("id"), extra=extra)
+    if "large" in entry and "file" not in entry:
+        raise RoundError('"large" goes with a "file", and not with "frames" or a "sheet"')
     if "file" in entry:
         item.file = _inside(folder, entry["file"])
         item.type = FILES[item.file.suffix.lower()][1]
         first = item.file
+        if "large" in entry:
+            item.large = _large(folder, entry["large"])
     elif "frames" in entry:
         frames = entry["frames"]
         if not isinstance(frames, list) or not frames or not all(isinstance(frame, dict) for frame in frames):
@@ -277,6 +285,17 @@ def _entry(folder: Path, entry: dict) -> Item:
         first = item.sheet["file"]
     item.subject = (entry.get("subject") or _TRY.sub("", first.stem) or first.stem).strip()
     return item
+
+
+def _large(folder: Path, name: Any) -> Path:
+    """The larger version of a picture: a picture in the folder of the list, checked as the picture is."""
+    try:
+        path = _inside(folder, name, image=True)
+        if path.suffix.lower() not in LARGE_SUFFIXES:
+            raise RoundError(f"{name}: a larger version is a PNG, JPEG or WebP picture")
+    except RoundError as error:
+        raise RoundError(f'"large": {error}') from None
+    return path
 
 
 def _sheet(folder: Path, sheet: Any, ms: Any) -> dict:
@@ -960,6 +979,9 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
         if item.file is not None:
             entry["file"] = f"images/{identifier}{item.file.suffix.lower()}"
             _put(ready / entry["file"], item.file)
+        if item.large is not None:
+            entry["large"] = f"images/{identifier}-large{item.large.suffix.lower()}"
+            _put(ready / entry["large"], item.large)
         if frames:
             entry["type"] = "animation"
             entry["frames"] = []

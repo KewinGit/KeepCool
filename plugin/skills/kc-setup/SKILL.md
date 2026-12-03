@@ -80,10 +80,21 @@ Do this only when the person says the project should draw pictures with ComfyUI,
 3. The models. The folder where ComfyUI keeps them is not known by itself: ask for it, and write it once with `python "${CLAUDE_PLUGIN_ROOT}/kc.py" comfy config --models-folder FOLDER`. A starter model is offered: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models starter` lists them, with their licences; the person chooses, and `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models add --starter KEY` puts the chosen one in the list of the project. Then `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models list` says what is there and what is left to download.
 4. Download only after a yes. Show, for each model to fetch, its weight and its licence (a licence that is not for commercial use, or that is not known, comes with its warning), and wait for the yes. Then `python "${CLAUDE_PLUGIN_ROOT}/kc.py" models download --file FILE --yes-to FILE=BYTES`, with the name and the exact size that were shown. What comes back says what was downloaded and what failed. When it is set up, the kc-generate skill takes over: a recipe, a plan, a yes, and the drawing.
 
+## 6. Pixel art (only if the person wants it)
+
+Do this only when the person wants pictures made small as pixel art (their pictures are large and the game wants small ones), or asks for it. If they do not, say nothing about it.
+
+1. See where it stands: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" pixel status`. It says whether the chain can run and with which Python, and if not, why not.
+2. If it cannot run, ask: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" pixel setup` installs nothing and says what would be installed (Pillow and numpy, from pypi.org, checked by hash), about how much it downloads and weighs on the disk, and where (a folder of its own in the .keepcool folder of the person: the Python of the machine is never touched). Tell the person that in plain words and ask for a yes. After the yes, run `python "${CLAUDE_PLUGIN_ROOT}/kc.py" pixel setup --yes`. If the person has a Python with both libraries already, `pixel use --python PATH` uses it instead.
+3. The settings are written by you, in the style (or a recipe) of the project, as a `"pixel"` part: a size, and which steps are on. Ask for the size of the small pictures and what should be done (take away the background, keep the subject, reduce, limit the colours, clean). Nothing is made small until a step is on.
+4. To choose how a picture is made small, put the same pictures through every method: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" pixel compare --project . --style <style> --in <a large picture> --out <a folder outside the project>` (more than one `--in` is fine). It writes one folder for each method; the person looks at the pictures of those folders side by side and says which one is best. Then `python "${CLAUDE_PLUGIN_ROOT}/kc.py" pixel choose --style <style> --method <method> [--family <family>]` keeps the choice in the style, and nothing else of the style changes. `pixel methods` lists the methods.
+5. From then on the kc-generate skill makes each picture small as it is drawn, and `pixel again` makes a round small once more.
+
 ## Never
 
 - Never delete, move or edit anything in `keepcool/rounds` yourself: only `setup clean`, and only after a yes.
 - Never clean a round that `weight` does not show as cleanable, and never ask the person to override it; `why_not` says why it stays.
 - Never accept a starter rule the person did not choose, and never import a guide without a yes to the list.
 - Never download a model without a yes to its weight and licence, and never put a start command from a file of a project in the config of the machine.
+- Never install the pixel art environment without a yes to what `pixel setup` said, and never choose a method for the person.
 - Never open a window or a browser.

@@ -34,9 +34,19 @@ The workflow `text-to-image` comes with the plugin; `retouch` too. Words in Engl
 4. Show the person the plan in a few plain lines, in their words: how many pictures ("images"), at most how many with the redoing ("at_most"), how long ("estimate": "unknown" if it has no earlier rounds to go by), what changed since the last round ("changes"), which rules add words ("rules"), and which models are missing ("models"). No table, no list of every picture.
 5. The drawing uses the graphics card: wait for a yes to exactly these numbers. A yes to another number, or to what the plan did not show, is not a yes. If the person wants other things, make a new plan and show that.
 6. After the yes, hand the long work to the kc-painter agent: tell it the folder of the project, the id of the plan, the number of images that was said yes to, and the path of `kc.py`. It runs `generate run --plan <id> --images <number>` and answers with a short report. If the command refuses because the plan is not what would be drawn now (something changed since it was shown), make a new plan and ask again.
-7. Tell the person what the report says: the round, how many were made, what failed and why. A round exists even if some pictures failed. If nothing was made, say why, and do not make a round of nothing.
+7. Tell the person what the report says: the round, how many were made, what failed and why, and what the pixel art chain did if it is on (below). A round exists even if some pictures failed. If nothing was made, say why, and do not make a round of nothing.
 8. Go on with the kc-review skill from its step 2 (rules, checks, the kc-reviewer agent, redoing, page). Redoing what does not pass is at most twice for each subject, with `generate redo`, inside the yes that was given: the plan already says the most it may take. Never open a page before kc-review says so.
 9. When the round is done (the page is open and nothing more will be redone), stop ComfyUI if this run started it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" comfy stop`. It refuses while the queue has anything in it, and it never stops a server that somebody else started. Say so if it was left running.
+
+## Pixel art
+
+If the style or the recipe has a `"pixel"` part with a step turned on (the steps are background, subject, reduce, palette and clean; a size alone turns nothing on), each picture that is drawn is also made small: the drawn picture is kept as the large one, and the small one is what the person is shown. Nothing else changes when it is off. The chain runs once after the last picture of a pass is drawn, so the graphics card is free, and before the round is made.
+
+- The plan says it if the environment of the chain is not set up on this machine ("pixel art is on for this recipe ..."): tell the person, and offer the pixel art section of kc-setup. Without it the drawing still goes on and the round has the pictures as drawn.
+- A project command inside a step runs only if the person approved it (`python "${CLAUDE_PLUGIN_ROOT}/kc.py" trust`); if not, the pictures stay as drawn and the report says so.
+- The report has a "pixel" part: how many pictures were made small ("made"), which were not and why ("refused", each with its item), and what the chain warned of ("warnings"). Tell the person in plain words: a picture that was refused (for example a grid that is not found) is in the round as it was drawn, large, and no picture is lost. Offer the redoing only if the person wants another picture, not for this.
+- To make the pictures of a round small again without drawing anything (the settings or the method changed, or the environment was set up after the drawing): `python "${CLAUDE_PLUGIN_ROOT}/kc.py" pixel again --round <round> [--method <method>]`. It makes a new round with the same items from their large pictures, and leaves the old round as it was. It is a plain new round, not one that replaces the old. Tell the person its name and what it refused.
+- Redoing passes the redone pictures through the chain too, and the items that are not redone keep both of their pictures.
 
 ## Redoing
 

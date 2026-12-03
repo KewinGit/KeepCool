@@ -36,6 +36,14 @@ moment the system says it began, as server.py does for the server), and a second
 The claim is made with the lock of the state held, and only for that moment, because a lock held for the whole run would keep
 anything else out of the file for just as long. A run that was killed leaves a claim of a process that is gone, which counts for nothing.
 
+Pixel art: if the settings of a job (pixel.settings_for: its style, family, subject and recipe) turn the chain on, the pictures of a pass
+are made small once, after the last of them is drawn (so the graphics card is free, and a server that is to be stopped is stopped first) and
+before the round is made. The drawn picture stays in the folder of the pass and is the "large" of the item; the small one is written in
+pass-N/small and is its "file". What was applied is in origin["pixel"]. A picture that the chain refuses, a chain that fails, a project command
+that nobody approved, an environment that is not set up: the round is made all the same, with the picture as it was drawn, and the result's
+"pixel" ({"made", "refused": [{"item", "why"}], "warnings"}) says what happened. The plan has a fingerprint of these settings ("pixel"), and notes
+it if the environment is not there. A plan made before this existed has none, and holds as long as the chain is off.
+
 The server is stopped at the end only if this run started it, its queue is empty, and keep_server is not true. The default is to
 keep it when the round will probably be drawn again: always after a run, and after a redo while a redone subject has a pass left.
 The skill stops it with "comfy stop" when the round is done.
@@ -61,7 +69,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import comfy, formats, locks, models, recipes, rounds, rules, server
+from . import comfy, formats, locks, models, pixel, recipes, rounds, rules, server, trust
 
 #: The folder of the plans, in the keepcool folder of the project. It is kept out of git (see setup.py).
 FOLDER = "generated"
@@ -131,8 +139,27 @@ def _essence(job: dict) -> dict:
     return {name: value for name, value in job.items() if name not in ("changes", "since")}
 
 
+def _pixel_of(root: Path, job: dict, memo: "dict | None" = None) -> dict:
+    """The pixel art settings that apply to a job if they turn the chain on, else {}: what is not on is not part of what is drawn.
+
+    Settings that cannot be read count as off here (the recipe was read already, so this is rare): a picture is never lost for them.
+    """
+    key = (job["style"], job["family"], job["subject"], job["recipe"]["name"])
+    if memo is not None and key in memo:
+        return memo[key]
+    try:
+        settings, _ = pixel.settings_for(root, *key)
+    except (pixel.PixelError, formats.FormatError, OSError):
+        settings = {}
+    settings = settings if pixel.is_on(settings, job["family"]) else {}
+    if memo is not None:
+        memo[key] = settings
+    return settings
+
+
 def _parts(root: Path, jobs: "list[dict]") -> "dict[str, str]":
     """The fingerprints of what a drawing depends on, each apart, so that a plan that is not true can say what changed."""
+    memo: dict = {}
     styles = {name: recipes.sha256_of(root / "keepcool" / "styles" / f"{name}.json") for name in sorted({job["style"] for job in jobs if job["style"]})}
     return {
         "recipe": _digest(sorted({job["recipe"]["sha256"] for job in jobs})),
@@ -141,6 +168,7 @@ def _parts(root: Path, jobs: "list[dict]") -> "dict[str, str]":
         "rules": _digest([[job["item"], job["rules"]] for job in jobs]),
         "models": _digest(sorted({name for job in jobs for name in job["models"]})),
         "jobs": _digest([_essence(job) for job in jobs]),
+        "pixel": _digest([[job["item"], _pixel_of(root, job, memo)] for job in jobs]),
     }
 
 
@@ -151,6 +179,7 @@ _PARTS_SAY = {
     "rules": "the rules that add words",
     "models": "the models it needs",
     "jobs": "the pictures themselves (words, parameters, seeds)",
+    "pixel": "the pixel art settings",
 }
 
 
@@ -293,13 +322,25 @@ def plan(
         "rules": _rules_adding_words(jobs),
         "changes": found["changes"],
         "missing": found["missing"],
-        "notes": found["notes"],
+        "notes": [*found["notes"], *_pixel_notes(root, jobs, home)],
     }
     if label:
         document["label"] = label
     folder = _make_folder(root, document)
     formats.create(folder / "plan.json", "plan", document)
     return {**{name: value for name, value in document.items() if name != "jobs"}, "jobs": [{"item": job["item"], "subject": job["subject"], "seed": job["seed"]} for job in jobs], "path": str(folder / "plan.json")}
+
+
+def _pixel_notes(root: Path, jobs: "list[dict]", home: "str | Path | None") -> "list[str]":
+    """What a person should know before saying yes: the chain is on for this recipe, and cannot run on this machine yet."""
+    memo: dict = {}
+    if any(_pixel_of(root, job, memo) for job in jobs) and pixel.in_use(home) is None:
+        return [_NO_PIXEL_ENVIRONMENT + " Until then each picture goes into the round as it is drawn, and python kc.py pixel again makes them small afterwards."]
+    return []
+
+
+#: The words for a recipe that has the pixel art chain on, on a machine that has no environment for it.
+_NO_PIXEL_ENVIRONMENT = "pixel art is on for this recipe and its environment is not set up: run python kc.py pixel setup (it says what it would install and how much, and installs nothing without a yes)."
 
 
 def _make_folder(root: Path, document: dict) -> Path:
@@ -332,7 +373,9 @@ def _check_true(root: Path, document: dict) -> "list[dict]":
         parts = _parts(root, jobs)
     except (recipes.RecipeError, formats.FormatError, rules.RulesError, OSError) as error:
         raise GenerateError(f"the plan {document['id']} is not what would be drawn now: {error} Make a new plan and show it again.") from None
-    changed = [name for name in parts if parts[name] != document["digests"].get(name)]
+    legacy = "pixel" not in document["digests"]  # a plan made before the chain was part of drawing: its jobs had none
+    chain_now = legacy and parts.pop("pixel") != _digest([[job["item"], {}] for job in jobs])
+    changed = [name for name in parts if parts[name] != document["digests"].get(name)] + (["pixel"] if chain_now else [])
     if changed or _digest(parts) != document["digest"] or [job["item"] for job in jobs] != [job["item"] for job in document["jobs"]]:
         what = ", ".join(_PARTS_SAY.get(name, name) for name in changed) or "the pictures themselves"
         raise GenerateError(f"the plan {document['id']} is not what would be drawn now: {what} changed since it was made. A yes covers exactly what was shown, so make a new plan and show it again.")
@@ -561,6 +604,53 @@ class _Painter:
         made = sum(1 for one in self.one["items"] if one["state"] == "done")
         self.say(f"{made} of {len(self.one['items'])} made: {each['item']}" + (f" ({seconds:g} s)" if seconds is not None else ""))
 
+    def reduce(self, drawing_is_over: "Callable[[], None]") -> None:
+        """Makes the pictures that were drawn small, if the pixel art settings of their jobs turn the chain on: once for the pass, after the last
+        picture (the graphics card is free by then) and before the round is made. drawing_is_over is called just before the chain is first run.
+
+        A picture that the chain cannot make small, or a chain that cannot run, never loses the picture: it goes into the round as it was drawn,
+        and the pass says so (its "pixel": the warnings, and on each item the reason, in "pixel_refused"). What is there from an earlier run
+        (an item with its small picture) is not made again; what was refused is tried again.
+        """
+        memo: dict = {}
+        groups: "dict[str, tuple[dict, dict, list[dict]]]" = {}
+        for each in self.one["items"]:
+            job = self.jobs[each["item"]]
+            settings = _pixel_of(self.root, job, memo) if each["state"] == "done" else {}
+            if settings and not (each.get("small") and (self.folder.parent / each["small"]).is_file()):
+                groups.setdefault(_digest([job["family"], settings]), (job, settings, []))[2].append(each)
+        if not groups:
+            return
+        warnings = self.one.setdefault("pixel", {"warnings": []})["warnings"]
+        if pixel.in_use(self.home) is None:
+            if _NO_PIXEL_ENVIRONMENT_RUN not in warnings:
+                warnings.append(_NO_PIXEL_ENVIRONMENT_RUN)
+            self.save()
+            return
+        drawing_is_over()
+        allowed = trust.allowed(self.root, Path(self.home) if self.home is not None else None)
+        for job, settings, pending in groups.values():
+            self.say(f"making {len(pending)} pictures small")
+            try:
+                made = pixel.process(self.root, job["style"], job["family"], job["subject"], [self.folder / Path(each["file"]).name for each in pending], self.folder / "small", self.home, allowed, settings=settings)
+            except (pixel.PixelError, formats.FormatError, rounds.RoundError, OSError) as error:
+                for each in pending:
+                    each["pixel_refused"] = str(error)
+                self.say(f"the pictures could not be made small and stay as they were drawn: {error}")
+                self.save()
+                continue
+            small = {Path(name).stem: name for name in made["files"]}
+            for each in pending:
+                name = Path(each["file"]).name
+                if name in made["refused"] or Path(name).stem not in small:
+                    each["pixel_refused"] = made["refused"].get(name) or "the chain made no picture of it"
+                    continue
+                each.pop("pixel_refused", None)
+                each["small"] = Path(small[Path(name).stem]).relative_to(self.folder.parent).as_posix()
+                each["pixel"] = {**pixel.applied(settings, job["family"]), "numbers": _copy(made["numbers"].get(name, {}))}
+            warnings.extend(text for text in made["warnings"] if text not in warnings)
+            self.save()
+
     def fail(self, each: dict, reason: str) -> None:
         each.update(state="failed", reason=reason)
         each.pop("job", None)
@@ -580,9 +670,15 @@ class _Painter:
                     self.forget_job(each)
 
 
+#: What a run says when the chain is on and this machine has no environment for it (the plan said so already).
+_NO_PIXEL_ENVIRONMENT_RUN = "pixel art is on for this recipe and its environment is not set up, so the pictures went into the round as they were drawn: run python kc.py pixel setup, then python kc.py pixel again on the round to make them small."
+
+
 def _origin(job: dict, each: dict, plan_id: str, version: "str | None", extra: "dict | None" = None) -> dict:
     origin = recipes.origin_of(job)
     origin["plan"] = plan_id
+    if each.get("small"):
+        origin["pixel"] = each["pixel"]
     if version:
         origin["comfyui"] = version
     if "seconds" in each:
@@ -670,6 +766,23 @@ def _stopped_result(one: dict, why: str, how: str) -> dict:
     }
 
 
+def _files_of(each: dict) -> dict:
+    """The "file" (and "large") of an item of a sources.json, from where the pass folder has its pictures: the small one and the drawn one, or only the drawn one."""
+    drawn = Path(each["file"])
+    if each.get("small"):
+        return {"file": Path(each["small"]).relative_to(drawn.parent).as_posix(), "large": drawn.name}
+    return {"file": drawn.name}
+
+
+def _pixel_told(one: dict) -> dict:
+    """What the chain did in a pass: how many pictures it made small, which it could not (the item and why), and what it warned of."""
+    return {
+        "made": sum(1 for each in one["items"] if each.get("small")),
+        "refused": [{"item": each["item"], "why": each["pixel_refused"]} for each in one["items"] if each.get("pixel_refused") and each["state"] == "done"],
+        "warnings": list(one["pixel"]["warnings"]),
+    }
+
+
 def _drawn(one: dict, name: "str | None", extra: dict) -> dict:
     return {
         "stopped": False,
@@ -680,6 +793,7 @@ def _drawn(one: dict, name: "str | None", extra: dict) -> dict:
         "asked": len(one["items"]),
         "failed": [{"item": each["item"], "reason": each.get("reason", "")} for each in one["items"] if each["state"] == "failed"],
         "seconds": round(sum(each.get("seconds", 0) for each in one["items"]), 2),
+        **({"pixel": _pixel_told(one)} if "pixel" in one else {}),
         **extra,
     }
 
@@ -718,6 +832,13 @@ def _go(
         pass_folder = folder / f"pass-{one['number']}"
         pass_folder.mkdir(exist_ok=True)
         began = time.monotonic()
+        ended: "list[dict]" = []
+
+        def end_server() -> None:
+            """The pictures are drawn: ComfyUI is not needed for what comes next, so it goes now if it is to go, and does not wait for the chain."""
+            if not ended:
+                ended.append(_end_server(home, one, keep_when_auto if keep is None else keep, say))
+
         with _terminating():
             painter = None
             try:
@@ -728,6 +849,7 @@ def _go(
                 painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s)
                 painter.save()
                 painter.draw()
+                painter.reduce(end_server)
                 name = _finish(root, pass_folder, document, one, painter, entries(one, {"version": painter.version}), create(one), home)
             except KeyboardInterrupt:
                 if painter is not None:
@@ -750,7 +872,7 @@ def _go(
         if name is None:
             result.update(stopped=True, why="no picture was made", to_go_on=how_to_go_on, server=_server_left(one, "the run is not finished, so the server is left as it is"))
         else:
-            result["server"] = _end_server(home, one, keep_when_auto if keep is None else keep, say)
+            result["server"] = ended[0] if ended else _end_server(home, one, keep_when_auto if keep is None else keep, say)
         formats.write(state_path, "run", state)
         result["spent"] = sum(_committed(each) for each in state["passes"])
         result["at_most"] = document["at_most"]
@@ -796,7 +918,7 @@ def run(
 
     def entries(one: dict, extra: dict) -> "list[dict]":
         return [
-            {"id": each["item"], "subject": job["subject"], "family": document["family"], "file": Path(each["file"]).name, "origin": _origin(job, each, document["id"], extra["version"])}
+            {"id": each["item"], "subject": job["subject"], "family": document["family"], **_files_of(each), "origin": _origin(job, each, document["id"], extra["version"])}
             for each in one["items"]
             if each["state"] == "done"
             for job in [next(job for job in one["jobs"] if job["item"] == each["item"])]
@@ -964,7 +1086,7 @@ def redo(
         for identifier, old in items.items():
             if identifier in made:
                 job = next(job for job in one["jobs"] if job["item"] == identifier)
-                out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], "file": Path(made[identifier]["file"]).name,
+                out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], **_files_of(made[identifier]),
                             "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])})})
             else:
                 out.append(_kept(earlier["folder"], old, kept_folder, document["family"]))
@@ -1008,7 +1130,7 @@ def _how(change: dict) -> str:
 
 def _carried(old: dict) -> dict:
     """What an item of the round says besides its picture and its origin: its title and whatever else the project put there."""
-    return {name: value for name, value in old.items() if name not in ("id", "type", "subject", "file", "frames", "origin", "before")}
+    return {name: value for name, value in old.items() if name not in ("id", "type", "subject", "file", "frames", "large", "origin", "before")}
 
 
 def _kept(round_folder: Path, old: dict, into: Path, family: str) -> dict:
@@ -1029,6 +1151,8 @@ def _kept(round_folder: Path, old: dict, into: Path, family: str) -> dict:
         entry["frames"] = [{"file": copied(frame["file"]), "ms": frame["ms"]} for frame in old["frames"]]
     else:
         entry["file"] = copied(old["file"])
+        if old.get("large"):
+            entry["large"] = copied(old["large"])
     if isinstance(old.get("origin"), dict):
         entry["origin"] = {name: value for name, value in old["origin"].items() if name != "file"}
     return entry

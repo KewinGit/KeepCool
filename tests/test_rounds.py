@@ -1504,6 +1504,69 @@ class Command(Case):
                 self.assertIn(words, err)
 
 
+class LargeVersion(Case):
+    """An item may have a larger version of its picture, which travels with it: the small one is what is judged, the large one is what is kept."""
+
+    def listed_with(self, **more: object) -> None:
+        self.put("small.png", png(RED))
+        self.put("big.png", png(BLUE, 8, 8))
+        self.listed({"id": "potion", "subject": "potion", "family": "potions", "file": "small.png", "large": "big.png", **more})
+
+    def test_the_large_picture_is_copied_into_the_round_next_to_the_file_and_the_round_stays_sound(self) -> None:
+        self.listed_with()
+        item = self.make()["items"][0]
+        self.assertEqual((item["file"], item["large"]), ("images/potion.png", "images/potion-large.png"))
+        self.assertEqual((self.folder / item["large"]).read_bytes(), png(BLUE, 8, 8))
+        self.assertEqual((self.folder / item["file"]).read_bytes(), png(RED))
+        self.assertNotIn("large", item["origin"])
+        formats.read(self.folder / "round.json", "round")
+
+    def test_an_item_without_a_large_picture_is_as_it_was(self) -> None:
+        self.put("a.png")
+        self.assertNotIn("large", self.make()["items"][0])
+
+    def test_a_large_picture_that_is_not_in_the_folder_of_the_list_is_refused(self) -> None:
+        self.put("small.png")
+        (self.project / "secret.png").write_bytes(png(BLUE))
+        for name in ("../secret.png", "/etc/x.png", "C:/x.png"):
+            self.listed({"id": "potion", "file": "small.png", "large": name})
+            self.refused('"large"')
+
+    def test_a_large_picture_that_is_not_there_is_refused(self) -> None:
+        self.put("small.png")
+        self.listed({"id": "potion", "file": "small.png", "large": "gone.png"})
+        self.refused('"large"', "gone.png", "there is no such file")
+
+    def test_a_large_picture_that_is_not_a_picture_of_its_name_is_refused(self) -> None:
+        self.put("small.png")
+        self.put("big.png", "this is text")
+        self.listed({"id": "potion", "file": "small.png", "large": "big.png"})
+        self.refused('"large"', "big.png", "the content does not")
+
+    def test_a_large_picture_that_is_a_sound_or_an_animation_is_refused(self) -> None:
+        self.put("small.png")
+        self.put("big.wav", wav())
+        self.put("big.gif", gif((0, 50), (1, 50)))
+        for name in ("big.wav", "big.gif"):
+            self.listed({"id": "potion", "file": "small.png", "large": name})
+            self.refused('"large"', name)
+
+    def test_a_large_picture_goes_with_a_file_and_not_with_frames(self) -> None:
+        self.put("walk-1.png")
+        self.put("big.png")
+        self.listed({"id": "walk", "frames": [{"file": "walk-1.png"}], "large": "big.png"})
+        self.refused('"large"')
+
+    def test_a_large_picture_that_is_a_link_to_a_file_outside_is_refused(self) -> None:
+        self.put("small.png")
+        outside = self.project / "outside" / "secret.png"
+        outside.parent.mkdir()
+        outside.write_bytes(png(BLUE))
+        link_to(outside, self.art / "big.png")
+        self.listed({"id": "potion", "file": "small.png", "large": "big.png"})
+        self.refused('"large"', "big.png", "outside the folder")
+
+
 class ReplacingCase(Case):
     """The means to replace a round with another, one nobody has seen."""
 

@@ -5,6 +5,7 @@ import contextlib
 import copy
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from keepcool import formats, generate, recipes, rounds, server
+from keepcool import formats, generate, pictures, pixel, recipes, rounds, server
 from keepcool.comfy import Comfy
 from keepcool.generate import GenerateError
 
@@ -22,6 +23,7 @@ from . import fake_comfy
 from .fake_comfy import FakeComfy
 from .pictures_for_tests import png
 from .test_checks import front_matter
+from .test_pixel import GREEN_PNG, Stand
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin"
@@ -484,6 +486,262 @@ class Running(Case):
         before = len(self.fake.executions)
         result = self.run_it(made)
         self.assertEqual((result["round"], len(self.fake.executions)), ("potions-01", before))
+
+
+class PixelArt(Case):
+    """The pixel art chain as a part of drawing: the picture that is drawn stays as the large one, and the round has the small one."""
+
+    ON = {"size": {"height": 2}, "steps": {"reduce": {"method": "dominant"}}}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.stand = Stand(self.home)
+        patch = mock.patch.object(pixel, "_run", self.stand)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.environment()
+        self.style(pixel=self.ON)
+
+    def environment(self) -> None:
+        formats.write(self.home / "config.json", "machine", {"pixel": {"python": str(self.home / "python")}})
+
+    def style(self, **more: object) -> None:
+        self.put("styles", "flat", {"prompt": "flat colours", "negative": "photo", **more}, "style")
+
+    def items(self, name: str) -> "dict[str, dict]":
+        return {item["id"]: item for item in self.round(name)["items"]}
+
+    def test_the_small_picture_is_the_file_of_the_item_and_the_drawn_one_is_kept_as_its_large_one(self) -> None:
+        made, result = self.drawn()
+        self.assertEqual(result["pixel"], {"made": 4, "refused": [], "warnings": []})
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        for item in self.round("potions-01")["items"]:
+            self.assertEqual((folder / item["file"]).read_bytes(), GREEN_PNG)
+            self.assertNotEqual((folder / item["large"]).read_bytes(), GREEN_PNG)
+            self.assertEqual(item["origin"]["pixel"], {"method": "dominant", "steps": ["reduce"], "numbers": {"reduce": {"did": True}}})
+        pass_folder = self.project / "keepcool" / "generated" / made["id"] / "pass-1"
+        self.assertEqual(len(list((pass_folder / "small").glob("*.png"))), 4)
+        self.assertEqual(len(list(pass_folder.glob("*.png"))), 4)  # the drawn ones are where they were
+        self.assertEqual(len(self.stand.jobs), 1)  # once for the pass, not once for each picture
+        self.assertEqual(len(self.stand.jobs[0]["pictures"]), 4)
+        plan_folder = pass_folder.parent
+        by_id = {item["id"]: item for item in self.round("potions-01")["items"]}
+        for each in self.state(made)["passes"][0]["items"]:
+            self.assertTrue(each["small"].startswith("pass-1/small/"))
+            self.assertEqual((folder / by_id[each["item"]]["large"]).read_bytes(), (plan_folder / each["file"]).read_bytes())
+            self.assertEqual((folder / by_id[each["item"]]["file"]).read_bytes(), (plan_folder / each["small"]).read_bytes())
+
+    def test_the_chain_runs_after_the_last_picture_is_drawn_and_before_the_round_is_made(self) -> None:
+        order: "list[str]" = []
+        real = rounds.create
+        self.stand.on_job = lambda: order.append(f"chain after {len(self.fake.history)} drawn")
+        with mock.patch("keepcool.generate.rounds.create", side_effect=lambda *a, **k: order.append("round") or real(*a, **k)):
+            self.drawn()
+        self.assertEqual(order, ["chain after 4 drawn", "round"])
+
+    def test_the_server_that_this_run_started_is_stopped_before_the_chain_runs(self) -> None:
+        self.started = True
+        self.stand.on_job = lambda: self.assertEqual(len(self.stopped), 1)
+        made, result = self.drawn(keep_server=False)
+        self.assertEqual((len(self.stand.jobs), result["server"]["stopped"]), (1, True))
+
+    def test_with_nothing_on_nothing_is_changed(self) -> None:
+        for pixel_settings in ({}, {"size": {"height": 2}}, {"size": {"height": 2}, "steps": {"reduce": False}}):
+            with self.subTest(pixel_settings):
+                self.style(**({"pixel": pixel_settings} if pixel_settings else {}))
+                folder = self.project / "keepcool" / "rounds"
+                shutil.rmtree(folder, ignore_errors=True)
+                shutil.rmtree(self.project / "keepcool" / "generated", ignore_errors=True)
+                made, result = self.drawn()
+                self.assertNotIn("pixel", result)
+                for item in self.round(result["round"])["items"]:
+                    self.assertNotIn("large", item)
+                    self.assertNotIn("pixel", item["origin"])
+        self.assertEqual(self.stand.jobs, [])
+
+    def test_a_picture_that_the_chain_refuses_goes_in_as_it_was_drawn_and_the_result_says_so(self) -> None:
+        self.stand.refuse = {"keepcool-red-potion-2_00001_.png"}
+        made, result = self.drawn()
+        self.assertEqual(result["pixel"]["made"], 3)
+        self.assertEqual(result["pixel"]["refused"], [{"item": "red-potion-2", "why": "no grid here"}])
+        self.assertTrue(any("keepcool-red-potion-2_00001_.png" in text and "no grid here" in text for text in result["pixel"]["warnings"]), result["pixel"])
+        items = self.items(result["round"])
+        self.assertNotIn("large", items["red-potion-2"])
+        self.assertNotIn("pixel", items["red-potion-2"]["origin"])
+        self.assertNotEqual((self.project / "keepcool" / "rounds" / "potions-01" / items["red-potion-2"]["file"]).read_bytes(), GREEN_PNG)
+        self.assertIn("large", items["red-potion-1"])
+
+    def test_the_warnings_of_the_chain_are_in_the_result(self) -> None:
+        self.stand.warnings = {"keepcool-red-potion-1_00001_.png": ["two pieces"]}
+        made, result = self.drawn()
+        self.assertIn("keepcool-red-potion-1_00001_.png: two pieces", result["pixel"]["warnings"])
+
+    def test_a_chain_that_fails_as_a_whole_does_not_lose_the_pictures(self) -> None:
+        with mock.patch("keepcool.generate.pixel.process", side_effect=pixel.PixelError("the program broke")):
+            made, result = self.drawn()
+        self.assertEqual((result["round"], result["made"], result["pixel"]["made"]), ("potions-01", 4, 0))
+        self.assertEqual(sorted(entry["item"] for entry in result["pixel"]["refused"]), ["blue-potion-1", "blue-potion-2", "red-potion-1", "red-potion-2"])
+        self.assertIn("the program broke", result["pixel"]["refused"][0]["why"])
+        self.assertTrue(all("large" not in item for item in self.round("potions-01")["items"]))
+
+    def test_a_plan_says_that_the_environment_is_missing_and_the_round_is_still_made_with_one_clear_message(self) -> None:
+        (self.home / "config.json").unlink()
+        made = self.plan()
+        self.assertTrue(any("pixel art is on" in note and "python kc.py pixel setup" in note for note in made["notes"]), made["notes"])
+        result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"], result["round"]), (False, 4, "potions-01"))
+        self.assertEqual((result["pixel"]["made"], result["pixel"]["refused"]), (0, []))
+        self.assertEqual(len(result["pixel"]["warnings"]), 1)
+        self.assertIn("pixel setup", result["pixel"]["warnings"][0])
+        self.assertTrue(all("large" not in item for item in self.round("potions-01")["items"]))
+
+    def test_a_plan_with_the_environment_ready_has_no_such_note(self) -> None:
+        self.assertFalse(any("environment" in note for note in self.plan()["notes"]))
+
+    def test_a_command_of_the_project_that_nobody_approved_does_not_run_and_the_pictures_are_kept(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": {"tiny": {"run": [sys.executable, "-c", "pass"]}}})
+        self.style(pixel={"size": {"height": 2}, "steps": {"background": {"command": "tiny"}, "reduce": {}}})
+        made, result = self.drawn()
+        self.assertEqual(result["pixel"]["made"], 0)
+        self.assertIn("not been approved", result["pixel"]["refused"][0]["why"])
+        self.assertEqual(result["made"], 4)
+        self.assertEqual(self.stand.jobs, [])
+
+    def test_a_yes_given_to_a_plan_does_not_hold_after_the_pixel_settings_changed(self) -> None:
+        made = self.plan()
+        self.style(pixel={**self.ON, "size": {"height": 3}})
+        message = self.refused(lambda: self.run_it(made), "pixel art")
+        self.assertIn("make a new plan", message)
+        self.assertEqual(len(self.fake.executions), 0)
+
+    def test_nor_after_the_chain_was_turned_on_or_off_or_another_method_was_chosen(self) -> None:
+        self.style()
+        made = self.plan()
+        self.style(pixel=self.ON)
+        self.refused(lambda: self.run_it(made), "pixel art")
+        self.style(pixel={**self.ON, "methods": {"default": "average"}})
+        again = self.plan()
+        self.style(pixel={**self.ON, "methods": {"default": "dominant"}})
+        self.refused(lambda: self.run_it(again), "pixel art")
+
+    def test_the_settings_of_a_recipe_count_too(self) -> None:
+        self.style()
+        self.recipe(pixel=self.ON)
+        made, result = self.drawn()
+        self.assertEqual(result["pixel"]["made"], 4)
+
+    def test_a_plan_made_before_the_pixel_art_was_there_still_reads_and_runs(self) -> None:
+        self.style()
+        made = self.plan()
+        path = self.project / "keepcool" / "generated" / made["id"] / "plan.json"
+        document = formats.read(path, "plan")
+        parts = {name: value for name, value in document["digests"].items() if name != "pixel"}
+        formats.write(path, "plan", {**document, "digests": parts, "digest": generate._digest(parts)})
+        result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"]), (False, 4))
+        self.assertNotIn("pixel", result)
+
+    def test_such_a_plan_does_not_hold_if_the_chain_is_on_now(self) -> None:
+        self.style()
+        made = self.plan()
+        path = self.project / "keepcool" / "generated" / made["id"] / "plan.json"
+        document = formats.read(path, "plan")
+        parts = {name: value for name, value in document["digests"].items() if name != "pixel"}
+        formats.write(path, "plan", {**document, "digests": parts, "digest": generate._digest(parts)})
+        self.style(pixel=self.ON)
+        self.refused(lambda: self.run_it(made), "pixel art")
+
+    def test_a_run_that_stopped_after_the_chain_goes_on_without_making_the_small_pictures_again(self) -> None:
+        made = self.plan(subjects=["red potion"])
+        with mock.patch("keepcool.generate.rounds.create", side_effect=rounds.RoundError("no luck")):
+            self.refused(lambda: self.run_it(made), "no luck")
+        self.assertEqual(len(self.stand.jobs), 1)
+        before = len(self.fake.executions)
+        result = self.run_it(made)
+        self.assertEqual((result["round"], len(self.fake.executions), len(self.stand.jobs)), ("potions-01", before, 1))
+        self.assertEqual(result["pixel"]["made"], 2)
+        for item in self.round("potions-01")["items"]:
+            self.assertIn("large", item)
+
+    def test_a_run_that_stopped_before_the_chain_ran_makes_it_when_it_goes_on(self) -> None:
+        self.fake.explode["red-potion-2"] = ["error"]
+        made = self.plan(subjects=["red potion"])
+        result = self.run_it(made)
+        self.assertEqual((result["made"], len(result["failed"])), (1, 1))
+        self.assertEqual(result["pixel"]["made"], 1)
+        self.assertIn("large", self.round("potions-01")["items"][0])
+
+    def test_redoing_passes_the_redone_item_through_the_chain_and_keeps_the_others_as_they_were(self) -> None:
+        made, first = self.drawn()
+        old = self.items(first["round"])
+        self.stand.jobs.clear()
+        result = self.redo_it(first["round"], {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual((result["round"], result["pixel"]["made"]), ("potions-02", 1))
+        self.assertEqual(len(self.stand.jobs), 1)
+        self.assertEqual(len(self.stand.jobs[0]["pictures"]), 1)
+        new = self.items("potions-02")
+        base_old, base_new = self.project / "keepcool" / "rounds" / first["round"], self.project / "keepcool" / "rounds" / "potions-02"
+        for kept in ("red-potion-2", "blue-potion-1", "blue-potion-2"):
+            self.assertEqual((base_new / new[kept]["file"]).read_bytes(), (base_old / old[kept]["file"]).read_bytes())
+            self.assertEqual((base_new / new[kept]["large"]).read_bytes(), (base_old / old[kept]["large"]).read_bytes(), kept)
+            self.assertEqual(new[kept]["origin"]["pixel"], old[kept]["origin"]["pixel"])
+        redone = new["red-potion-1"]
+        self.assertEqual((base_new / redone["file"]).read_bytes(), GREEN_PNG)
+        self.assertNotEqual((base_new / redone["large"]).read_bytes(), (base_old / old["red-potion-1"]["large"]).read_bytes())
+        self.assertEqual(redone["origin"]["pixel"]["steps"], ["reduce"])
+        self.assertEqual(redone["origin"]["pass"], 2)
+
+    def test_a_redone_item_that_the_chain_refuses_has_no_large_picture_of_the_old_one(self) -> None:
+        made, first = self.drawn()
+        self.stand.refuse = {"keepcool-red-potion-1_00002_.png"}
+        result = self.redo_it(first["round"], {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual([entry["item"] for entry in result["pixel"]["refused"]], ["red-potion-1"])
+        again = self.items("potions-02")["red-potion-1"]
+        self.assertNotIn("large", again)
+        self.assertNotEqual((self.project / "keepcool" / "rounds" / "potions-02" / again["file"]).read_bytes(), GREEN_PNG)
+
+    def test_the_state_of_a_run_says_the_small_picture_as_a_path_inside_the_folder_of_the_plan(self) -> None:
+        made, result = self.drawn()
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        state = formats.read(path, "run")
+        state["passes"][0]["items"][0]["small"] = "../outside.png"
+        with self.assertRaises(formats.FormatError) as caught:
+            formats.write(path, "run", state)
+        self.assertIn("small", str(caught.exception))
+
+    def test_an_item_with_both_pictures_is_approved_with_both(self) -> None:
+        from keepcool import approvals
+
+        made, first = self.drawn()
+        item = self.items(first["round"])["red-potion-1"]
+        folder = self.project / "keepcool" / "rounds" / first["round"]
+        document = {"round": first["round"], "family": "potions", "kind": "choose"}
+        plan = approvals._plan(self.project, folder.resolve(), {**document, "items": [item]}, {"id": "red-potion-1"})
+        self.assertEqual(sorted(name for _, name in plan["copies"]), ["item.png", "large.png"])
+        self.assertEqual(set(plan["files"]), {"file", "large"})
+
+
+class PixelArtEndToEnd(Case):
+    """The real chain, in the Python that is running the tests, if it has Pillow and numpy."""
+
+    def setUp(self) -> None:
+        try:
+            import numpy  # noqa: F401
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow and numpy are not installed here")
+        super().setUp()
+        formats.write(self.home / "config.json", "machine", {"pixel": {"python": sys.executable}})
+        self.put("styles", "flat", {"prompt": "flat colours", "negative": "photo", "pixel": {"size": {"height": 2}, "steps": {"reduce": {"method": "dominant"}}}}, "style")
+
+    def test_a_drawn_picture_comes_out_small_with_the_large_one_beside_it(self) -> None:
+        made, result = self.drawn()
+        self.assertEqual((result["pixel"]["made"], result["pixel"]["refused"]), (4, []), result["pixel"])
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        for item in self.round("potions-01")["items"]:
+            small, large = pictures.read_png((folder / item["file"]).read_bytes()), pictures.read_png((folder / item["large"]).read_bytes())
+            self.assertEqual((small.width, small.height, large.width, large.height), (2, 2, 4, 4))
+            self.assertEqual(item["origin"]["pixel"]["method"], "dominant")
 
 
 class Stopping(Case):

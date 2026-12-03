@@ -1079,8 +1079,9 @@ def _pass_problems(position: int, one: dict) -> list[str]:
             problems.append(f'{there}: "item" must be a text with something in it')
         if each.get("state") not in ITEM_STATES:
             problems.append(f'{there}: "state" must be one of {", ".join(ITEM_STATES)}, found {_show(each.get("state"))}')
-        if "file" in each and not is_project_path(each["file"]):
-            problems.append(f'{there}: "file" must be a path inside the folder of the plan, found {_show(each["file"])}')
+        for name in ("file", "small"):
+            if name in each and not is_project_path(each[name]):
+                problems.append(f'{there}: "{name}" must be a path inside the folder of the plan, found {_show(each[name])}')
         for name in ("job", "reason"):
             if name in each and not isinstance(each[name], str):
                 problems.append(f'{there}: "{name}" must be a text, found {_show(each[name])}')

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Callable
 from unittest import mock
 
 from keepcool import formats, pixel, rounds
@@ -35,6 +36,7 @@ class Stand:
         self.refuse: "set[str]" = set()
         self.warnings: "dict[str, list[str]]" = {}
         self.fail_pip = False
+        self.on_job: "Callable[[], None] | None" = None  # called when a job comes, before it is answered
 
     def __call__(self, arguments: "list[str]", timeout: int, cwd: "Path | None" = None) -> "tuple[int, str]":
         self.calls.append(list(arguments))
@@ -52,6 +54,8 @@ class Stand:
         if arguments[1:4] == ["-m", "pixelart", "run"]:
             job = json.loads(Path(arguments[4]).read_text(encoding="utf-8"))
             self.jobs.append(job)
+            if self.on_job:
+                self.on_job()
             results = []
             for picture in job["pictures"]:
                 if picture["name"] in self.refuse:
@@ -706,6 +710,137 @@ class Comparing(Case):
         self.style(pixel={"size": {"height": 32}, "steps": {"reduce": {"method": {"command": "shrink"}}}})
         self.compare(which=["average"])
         self.assertEqual(self.stand.jobs[0]["settings"]["steps"]["reduce"], {})
+
+
+class Again(Case):
+    """The pictures of a round made small once more, from their large versions, with no drawing: a new round."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment()
+        self.style(pixel={"size": {"height": 32}, "steps": {"reduce": {"method": "dominant"}}})
+        art = self.project / "art"
+        art.mkdir()
+        self.big = png(b"\0\0\xff\xff", 8, 8)
+        (art / "potion.png").write_bytes(png(RED))
+        (art / "potion-big.png").write_bytes(self.big)
+        (art / "vial.png").write_bytes(png(RED, 6, 6))
+        (art / "gem.png").write_bytes(png(RED, 5, 5))
+        for number in (1, 2):
+            (art / f"walk-{number}.png").write_bytes(png(RED))
+        origin = {"style": "flat", "plan": "plan-20261231093000-0a1b"}
+        formats.write(
+            art / "sources.json",
+            "sources",
+            {
+                "items": [
+                    {"id": "potion", "subject": "potion", "family": "potions", "file": "potion.png", "large": "potion-big.png", "title": "A potion", "origin": origin},
+                    {"id": "vial", "subject": "vial", "family": "potions", "file": "vial.png", "origin": origin},
+                    {"id": "gem", "subject": "gem", "family": "potions", "file": "gem.png", "origin": origin},
+                    {"id": "walk", "subject": "walk", "family": "potions", "frames": [{"file": "walk-1.png", "ms": 90}, {"file": "walk-2.png", "ms": 110}], "origin": origin},
+                ]
+            },
+        )
+        self.first = rounds.create(self.project, kind="choose", source={"folder": "art"}, family="potions", label="first")
+
+    def again(self, **more: object) -> dict:
+        arguments = {"project": self.project, "round_name": "potions-01", "home": self.home, "allowed": lambda command: False}
+        arguments.update(more)
+        return pixel.again(**arguments)  # type: ignore[arg-type]
+
+    def items(self, name: str) -> "dict[str, dict]":
+        return {item["id"]: item for item in rounds.read(self.project / "keepcool" / "rounds" / name)["items"]}
+
+    def test_a_new_round_has_the_same_items_with_the_small_pictures_made_from_the_large_ones(self) -> None:
+        old_bytes = (self.first / "round.json").read_bytes()
+        done = self.again()
+        self.assertEqual((done["round"], done["of"], done["made"], done["refused"]), ("potions-02", "potions-01", 3, []))
+        self.assertIn("new round", done["note"])
+        new = rounds.read(self.project / "keepcool" / "rounds" / "potions-02")
+        self.assertEqual([item["id"] for item in new["items"]], ["potion", "vial", "gem", "walk"])
+        self.assertEqual((new["kind"], new["family"]), ("choose", "potions"))
+        folder = self.project / "keepcool" / "rounds" / "potions-02"
+        items = {item["id"]: item for item in new["items"]}
+        self.assertEqual((folder / items["potion"]["file"]).read_bytes(), GREEN_PNG)
+        self.assertEqual((folder / items["potion"]["large"]).read_bytes(), self.big)
+        self.assertEqual(items["potion"]["title"], "A potion")
+        self.assertEqual((folder / items["vial"]["large"]).read_bytes(), png(RED, 6, 6))  # it had no large one: the picture it had is the large one now
+        self.assertEqual((folder / items["vial"]["file"]).read_bytes(), GREEN_PNG)
+        self.assertEqual(items["potion"]["origin"]["pixel"]["steps"], ["reduce"])
+        self.assertEqual(items["potion"]["origin"]["pixel"]["method"], "dominant")
+        self.assertEqual((items["potion"]["origin"]["again"], items["potion"]["origin"]["plan"]), ({"of": "potions-01"}, "plan-20261231093000-0a1b"))
+        self.assertEqual([frame["ms"] for frame in items["walk"]["frames"]], [90, 110])
+        self.assertEqual([entry["item"] for entry in done["skipped"]], ["walk"])
+        self.assertEqual((self.first / "round.json").read_bytes(), old_bytes)
+
+    def test_the_chain_is_given_the_large_pictures_and_not_the_small_ones(self) -> None:
+        given: "dict[str, bytes]" = {}
+
+        def look() -> None:
+            for picture in self.stand.jobs[-1]["pictures"]:
+                given[picture["name"]] = Path(picture["frames"][0]["file"]).read_bytes()
+
+        self.stand.on_job = look
+        self.again()
+        self.assertEqual(given, {"potion.png": self.big, "vial.png": png(RED, 6, 6), "gem.png": png(RED, 5, 5)})
+
+    def test_a_picture_that_the_chain_refuses_comes_over_as_it_was(self) -> None:
+        self.stand.refuse = {"gem.png"}
+        done = self.again()
+        self.assertEqual((done["made"], done["refused"]), (2, [{"item": "gem", "why": "no grid here"}]))
+        folder = self.project / "keepcool" / "rounds" / "potions-02"
+        gem = self.items("potions-02")["gem"]
+        self.assertEqual((folder / gem["file"]).read_bytes(), png(RED, 5, 5))
+        self.assertNotIn("large", gem)
+        self.assertNotIn("pixel", gem["origin"])
+
+    def test_the_method_asked_for_is_the_one_used(self) -> None:
+        self.again(method="average")
+        self.assertEqual(self.stand.jobs[0]["method"], "average")
+
+    def test_the_method_that_a_person_chose_is_the_one_used_without_one_asked_for(self) -> None:
+        self.style(pixel={"size": {"height": 32}, "steps": {"reduce": {}}, "methods": {"default": "grid"}})
+        self.again()
+        self.assertEqual(self.stand.jobs[0]["method"], "grid")
+
+    def test_a_round_whose_pictures_have_no_pixel_art_on_makes_no_round(self) -> None:
+        self.style()
+        with self.assertRaises(PixelError) as caught:
+            self.again()
+        self.assertIn("not on", str(caught.exception))
+        self.assertEqual([path.name for path in (self.project / "keepcool" / "rounds").iterdir()], ["potions-01"])
+
+    def test_without_an_environment_it_says_what_to_do_and_makes_no_round(self) -> None:
+        (self.home / "config.json").unlink()
+        with self.assertRaises(PixelError) as caught:
+            self.again()
+        self.assertIn("pixel setup", str(caught.exception))
+        self.assertEqual([path.name for path in (self.project / "keepcool" / "rounds").iterdir()], ["potions-01"])
+
+    def test_a_round_that_is_not_there_is_told(self) -> None:
+        for name in ("potions-09", "../potions-01", ""):
+            with self.assertRaises(PixelError) as caught:
+                self.again(round_name=name)
+            self.assertIn("no round", str(caught.exception))
+
+    def test_a_command_of_the_project_runs_only_if_it_is_approved(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": {"tiny": {"run": [sys.executable, "-c", "pass"]}}})
+        self.style(pixel={"size": {"height": 32}, "steps": {"background": {"command": "tiny"}, "reduce": {}}})
+        with self.assertRaises(PixelError) as caught:
+            self.again()
+        self.assertIn("not been approved", str(caught.exception))
+        self.assertEqual([path.name for path in (self.project / "keepcool" / "rounds").iterdir()], ["potions-01"])
+
+    def test_the_command_line_does_it_and_says_it_in_json(self) -> None:
+        out, error = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(error):
+            code = pixel.main(["again", "--project", str(self.project), "--round", "potions-01", "--method", "average", "--home", str(self.home)])
+        self.assertEqual((code, error.getvalue()), (0, ""))
+        self.assertEqual(json.loads(out.getvalue())["round"], "potions-02")
+        self.assertEqual(self.stand.jobs[0]["method"], "average")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(error):
+            self.assertEqual(pixel.main(["again", "--project", str(self.project), "--round", "nope", "--home", str(self.home)]), 1)
+        self.assertIn("no round", error.getvalue())
 
 
 class TheCommandLine(Case):

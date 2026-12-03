@@ -29,6 +29,7 @@ that a command can stand in for any step.
 
 Commands (JSON out), python kc.py pixel ...:
     setup [--yes]  status  use --python PATH | --clear  methods
+    again --project P --round R [--method M]    the pictures of a round made small once more, from their large versions: a new round
     run --project P --style S [--family F] [--subject X] [--recipe R] --in FILE|FOLDER (more than once) --out FOLDER [--method M]
     compare --project P --style S ... --in ... --out FOLDER [--methods a,b,c]
     choose --project P --style S [--family F] --method M
@@ -47,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -339,6 +341,19 @@ def chosen_method(settings: dict, family: "str | None") -> "str | None":
     """The method that a person chose in the style, for the family if there is one for it, else the default."""
     methods_said = settings.get("methods") or {}
     return (methods_said.get("families") or {}).get(family) or methods_said.get("default") if family else methods_said.get("default")
+
+
+def is_on(settings: dict, family: "str | None" = None, method: "str | None" = None) -> bool:
+    """Whether settings turn the chain on, which is to say that a step is on (a size alone does nothing): the way process() decides."""
+    return bool(_steps_on(settings, method or chosen_method(settings, family)))
+
+
+def applied(settings: dict, family: "str | None", method: "str | None" = None) -> dict:
+    """What the chain does with settings, short enough for the origin of a picture: {"method": the one that reduces (None if a command of the project does), "steps": the names of the steps that run}."""
+    chosen = method or chosen_method(settings, family)
+    reducing = (settings.get("steps") or {}).get("reduce")
+    said = chosen or (reducing.get("method") if isinstance(reducing, dict) else None)
+    return {"method": said if isinstance(said, str) else None, "steps": [name for name, _ in _steps_on(settings, chosen)]}
 
 
 def choose(project: "str | Path", style: str, method: str, family: "str | None" = None) -> dict:
@@ -679,6 +694,114 @@ def _process(project: Path, settings: dict, steps: "list[tuple[str, Any]]", fami
     }
 
 
+def again(project: "str | Path", round_name: str, home: "str | Path | None", allowed: "Callable[[dict], bool]", method: "str | None" = None) -> dict:
+    """Makes the pictures of a round small once more, from their large versions, with the settings as they are now (or with method): a new round.
+
+    No picture is drawn. The new round has the same items with the same ids. An item that has a large picture is made small from it; one that
+    has none is made small from its file, which then is its large picture. Each item takes the settings that its origin points to (its style and
+    recipe). An animation, an item that the chain refused, and one for which the chain is not on come over as they were, and are listed. It is a
+    plain new round (<family>-NN) and not one that replaces the old: only a round that nobody has seen can be replaced, and this is also for those
+    that have been seen. The old round is not touched, and each new item says in its origin which round it came from ("again").
+    """
+    project = Path(project).resolve()
+    folder = project / "keepcool" / "rounds" / round_name
+    if not round_name or rounds.slug(round_name) != round_name or not (folder / "round.json").is_file():
+        raise PixelError(f'there is no round "{round_name}" in this project')
+    document = rounds.read(folder)
+    if in_use(home) is None:
+        raise PixelError("the pixel art chain needs its environment (Pillow and numpy): run pixel setup to see what it would install, then pixel setup --yes; or pixel use --python PATH")
+    family = document["family"]
+    keep, groups, skipped = {}, {}, []  # item -> [source, settings]; settings -> items
+    for item in document["items"]:
+        found = None
+        if item.get("frames"):
+            skipped.append({"item": item["id"], "why": "an animation is not made small here"})
+        elif not isinstance(item.get("file"), str):
+            skipped.append({"item": item["id"], "why": "it has no file"})
+        else:
+            origin = item.get("origin") if isinstance(item.get("origin"), dict) else {}
+            style = origin.get("style") if isinstance(origin.get("style"), str) else None
+            recipe = (origin.get("recipe") or {}).get("name") if isinstance(origin.get("recipe"), dict) else None
+            try:
+                settings, _ = settings_for(project, style, family, item["subject"], recipe)
+            except PixelError as error:
+                skipped.append({"item": item["id"], "why": str(error)})
+                continue
+            if is_on(settings, family, method):
+                found = settings
+            else:
+                skipped.append({"item": item["id"], "why": "the pixel art chain is not on for it"})
+        if found is not None:
+            groups.setdefault(json.dumps([family, found], sort_keys=True), (found, []))[1].append(item)
+    if not groups:
+        raise PixelError("the pixel art chain is not on for any picture of this round: " + "; ".join(f"{entry['item']}: {entry['why']}" for entry in skipped))
+    with tempfile.TemporaryDirectory(prefix="keepcool-again-") as parent:
+        work = Path(parent) / f"{round_name}-pixel-again"
+        for name in ("large", "small", "kept"):
+            (work / name).mkdir(parents=True)
+        reduced, refused, warnings = {}, [], []
+        for settings, items in groups.values():
+            copies = []
+            for item in items:
+                source = _in_round(folder, item.get("large") or item["file"])
+                copies.append(work / "large" / f"{item['id']}{source.suffix.lower()}")
+                shutil.copyfile(source, copies[-1])
+            made = process(project, None, family, items[0]["subject"], copies, work / "small", home, allowed, method, settings=settings)
+            small = {Path(name).stem: name for name in made["files"]}
+            for item, copy_of in zip(items, copies):
+                if copy_of.name in made["refused"] or copy_of.stem not in small:
+                    refused.append({"item": item["id"], "why": made["refused"].get(copy_of.name) or "the chain made no picture of it"})
+                    continue
+                reduced[item["id"]] = {"small": f"small/{copy_of.stem}.png", "large": f"large/{copy_of.name}", "pixel": {**applied(settings, family, method), "numbers": made["numbers"].get(copy_of.name, {})}}
+            warnings += [text for text in made["warnings"] if text not in warnings]
+        if not reduced:
+            raise PixelError("no picture was made small: " + "; ".join(f"{entry['item']}: {entry['why']}" for entry in refused))
+        listed = []
+        for item in document["items"]:
+            carried = {name: value for name, value in item.items() if name not in ("id", "type", "subject", "file", "frames", "large", "origin", "before")}
+            origin = dict(item["origin"]) if isinstance(item.get("origin"), dict) else {}
+            entry = {**carried, "id": item["id"], "subject": item["subject"], "family": family}
+            if item["id"] in reduced:
+                said = reduced[item["id"]]
+                entry.update(file=said["small"], large=said["large"])
+                origin.update(pixel=said["pixel"], again={"of": round_name})
+            elif item.get("frames"):
+                entry["frames"] = [{"file": _carry(folder, frame["file"], work / "kept" / item["id"] / f"{position:03d}{Path(frame['file']).suffix}", work), "ms": frame["ms"]} for position, frame in enumerate(item["frames"])]
+            else:
+                entry["file"] = _carry(folder, item["file"], work / "kept" / f"{item['id']}{Path(item['file']).suffix}", work)
+                if item.get("large"):
+                    entry["large"] = _carry(folder, item["large"], work / "kept" / f"{item['id']}-large{Path(item['large']).suffix}", work)
+            if origin:
+                entry["origin"] = origin
+            listed.append(entry)
+        formats.write(work / "sources.json", "sources", {"items": listed, **({"sequences": document["sequences"]} if document.get("sequences") else {})})
+        made_round = rounds.create(project, kind=document["kind"], source={"folder": str(work), "family": family}, family=family, label=f"pixel art again, of {round_name}", home=home)
+    return {
+        "round": made_round.name,
+        "of": round_name,
+        "made": len(reduced),
+        "refused": refused,
+        "skipped": skipped,
+        "warnings": warnings,
+        "note": f"this is a new round, {made_round.name}, and does not replace {round_name}, which is as it was",
+    }
+
+
+def _in_round(folder: Path, name: Any) -> Path:
+    """A picture that round.json names: a regular file inside the folder of the round, no link."""
+    path = folder / str(name)
+    if not isinstance(name, str) or not formats.is_project_path(name) or path.is_symlink() or not path.resolve().is_relative_to(folder.resolve()) or not path.is_file():
+        raise PixelError(f"{name}: not a picture inside the round")
+    return path
+
+
+def _carry(folder: Path, name: str, target: Path, work: Path) -> str:
+    """Copies a file of the round next to the others of the new round, and says where it is, by a name inside work."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(_in_round(folder, name), target)
+    return target.relative_to(work).as_posix()
+
+
 def compare(
     project: "str | Path",
     style: str,
@@ -750,9 +873,10 @@ def main(arguments: "list[str] | None" = None) -> int:
         ("run", "make pictures small, as the style or the recipe says"),
         ("compare", "the same pictures with each method, a folder for each"),
         ("choose", "keep the method that was chosen, in the style"),
+        ("again", "make the pictures of a round small once more, from their large versions: a new round"),
     ):
         one = actions.add_parser(action, help=words)
-        if action in ("setup", "status", "use", "run", "compare"):
+        if action in ("setup", "status", "use", "run", "compare", "again"):
             one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
         if action == "setup":
             one.add_argument("--yes", action="store_true", help="install: without it nothing is installed")
@@ -760,6 +884,9 @@ def main(arguments: "list[str] | None" = None) -> int:
             group = one.add_mutually_exclusive_group(required=True)
             group.add_argument("--python", help="a Python that has Pillow and numpy")
             group.add_argument("--clear", action="store_true", help="go back to the separate environment")
+        if action == "again":
+            one.add_argument("--project", default=".", help="the folder of the project")
+            one.add_argument("--round", required=True, help="the round whose pictures are made small again")
         if action in ("run", "compare", "choose"):
             one.add_argument("--project", default=".", help="the folder of the project")
             one.add_argument("--style", required=True, help="the style")
@@ -769,7 +896,7 @@ def main(arguments: "list[str] | None" = None) -> int:
             one.add_argument("--recipe", help="the recipe, if not the one that its family and style say")
             one.add_argument("--in", dest="inputs", action="append", required=True, help="a picture, or a folder that is the frames of an animation; may be repeated")
             one.add_argument("--out", required=True, help="the folder to write into")
-        if action == "run":
+        if action in ("run", "again"):
             one.add_argument("--method", help="a method, in place of the one the settings give")
         if action == "compare":
             one.add_argument("--methods", help="the methods to compare, separated by commas (all if not given)")
@@ -777,7 +904,7 @@ def main(arguments: "list[str] | None" = None) -> int:
             one.add_argument("--method", required=True, help="the method")
     options = parser.parse_args(arguments)
     home = getattr(options, "home", None)
-    if options.action in ("run", "compare"):
+    if options.action in ("run", "compare", "again"):
         allowed = trust.allowed(options.project, Path(home) if home else None)
     if options.action == "setup":
         return _json(lambda: setup(home, options.yes))
@@ -789,6 +916,8 @@ def main(arguments: "list[str] | None" = None) -> int:
         return _json(methods)
     if options.action == "run":
         return _json(lambda: process(options.project, options.style, options.family, options.subject, options.inputs, options.out, home, allowed, options.method, options.recipe))
+    if options.action == "again":
+        return _json(lambda: again(options.project, options.round, home, allowed, options.method))
     if options.action == "compare":
         which = [name.strip() for name in options.methods.split(",") if name.strip()] if options.methods else None
         return _json(lambda: compare(options.project, options.style, options.family, options.subject, options.inputs, options.out, home, allowed, which, options.recipe))
