@@ -20,7 +20,10 @@ you confirm.
 
 Claude Code drives it: install the plugin, open your project and ask, for
 example, "judge the icons in `out/icons`". The pages are served only on your
-machine. ComfyUI is optional, and needed only to generate. It may run on another machine that you reach with ssh (`python plugin/kc.py remote config ...`): KeepCool starts it there and reaches it through a tunnel, and downloads its models there.
+machine. ComfyUI is optional, and needed only to generate. It may run on
+another machine that you reach with ssh (`python plugin/kc.py remote config ...`):
+KeepCool starts it there, reaches it through a tunnel, and downloads its models
+there. If that machine runs Windows, somebody must be logged in on it.
 
 ## Install from a local clone
 
