@@ -1,4 +1,4 @@
-"""Says, at the start of a session, how many answered pages of the project are waiting to be collected.
+"""Says, at the start of a session, how many answered pages of the project, of rounds and of proposals, are waiting to be collected.
 
 Run by session-start.sh with the JSON that Claude Code sends the hook on stdin. It looks for the project
 from the folder the session starts in: that folder, or the nearest one above it, that holds
@@ -14,6 +14,9 @@ import sys
 
 #: Pages about a round have these kinds. The page of the commands, for example, is not waiting for a collector.
 ROUND_KINDS = ("explore", "choose", "verdict")
+
+#: The page where a rule, or a direction of taste, is decided.
+PROPOSAL_KIND = "rule"
 
 #: At most this many rounds are named in the message.
 MOST_NAMED = 10
@@ -37,29 +40,44 @@ def same(first, second):
 
 
 def waiting_in(project, home):
-    """The rounds of this project whose page was answered and not collected, oldest first."""
+    """The rounds and the proposals of this project whose page was answered and not collected, oldest first: two lists."""
     folder = os.path.join(home, "pages")
-    found = []
+    found, proposals = [], []
     for name in sorted(os.listdir(folder)):
         if not name.endswith(".json"):
             continue
         try:
             with open(os.path.join(folder, name), encoding="utf-8-sig") as opened:
                 page = json.load(opened)
-            if page["state"] == "sent" and page["kind"] in ROUND_KINDS and same(page["project"], project):
-                found.append(os.path.basename(os.path.dirname(page["answers"])))
+            if page["state"] == "sent" and page["kind"] in ROUND_KINDS + (PROPOSAL_KIND,) and same(page["project"], project):
+                (proposals if page["kind"] == PROPOSAL_KIND else found).append(os.path.basename(os.path.dirname(page["answers"])))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue  # a page file that is not whole is nobody's page
-    return found
+    return found, proposals
 
 
-def message(rounds):
+def named(names):
+    return ", ".join(names[:MOST_NAMED]) + (f" and {len(names) - MOST_NAMED} more" if len(names) > MOST_NAMED else "")
+
+
+def message(rounds, proposals=()):
+    """What Claude is told: one sentence for the rounds and one for the proposals, whichever there are."""
+    sentences = []
     count = len(rounds)
-    named = ", ".join(rounds[:MOST_NAMED]) + (f" and {count - MOST_NAMED} more" if count > MOST_NAMED else "")
-    return (
-        f"KeepCool: {count} round{'' if count == 1 else 's'} of this project {'was' if count == 1 else 'were'} answered "
-        f"in a page and {'is' if count == 1 else 'are'} waiting to be collected ({named}). Use the kc-review skill to collect {'it' if count == 1 else 'them'}."
-    )
+    if count:
+        sentences.append(
+            f"KeepCool: {count} round{'' if count == 1 else 's'} of this project {'was' if count == 1 else 'were'} answered "
+            f"in a page and {'is' if count == 1 else 'are'} waiting to be collected ({named(rounds)}). Use the kc-review skill to collect {'it' if count == 1 else 'them'}."
+        )
+    count = len(proposals)
+    if count:
+        door = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kc.py")
+        sentences.append(
+            f"KeepCool: {count} proposal{'' if count == 1 else 's'} of a rule or of taste in this project {'was' if count == 1 else 'were'} answered "
+            f"in a page and {'is' if count == 1 else 'are'} waiting to be collected ({named(proposals)}). Collect {'it' if count == 1 else 'each'} with: "
+            f'python "{door}" proposal collect <id>.'
+        )
+    return " ".join(sentences)
 
 
 def main():
@@ -69,9 +87,9 @@ def main():
         project = project_of(cwd if isinstance(cwd, str) and cwd else os.getcwd())
         if project is None:
             return
-        rounds = waiting_in(project, os.path.join(os.path.expanduser("~"), ".keepcool"))
-        if rounds:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message(rounds)}}))
+        rounds, proposals = waiting_in(project, os.path.join(os.path.expanduser("~"), ".keepcool"))
+        if rounds or proposals:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message(rounds, proposals)}}))
     except Exception:  # a hook must never fail a session
         return
 

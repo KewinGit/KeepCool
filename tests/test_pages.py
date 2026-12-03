@@ -5,6 +5,7 @@ Needs Playwright with its Chromium; without it these tests are skipped.
 
 import json
 import re
+import shutil
 import tempfile
 import threading
 import unittest
@@ -12,10 +13,12 @@ from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
 
-from keepcool import formats, pages, rounds, scenes, trust, votes
+from keepcool import formats, pages, proposals, rounds, rules, scenes, trust, votes
 from keepcool.pageserver import PageServer
 
 from .pictures_for_tests import BLUE, GREEN, RED, png, tone, wav
+from .proposals_for_tests import AFTER, CHECK, GUIDANCE, PROJECT, STYLE, garden, propose
+from .test_review import call
 
 try:
     from playwright.sync_api import sync_playwright
@@ -792,6 +795,477 @@ class Texts(Case):
                 self.assertEqual(words[0], "Send")
                 self.assertGreater(words[1], 100)
 
+
+class Rule(Case):
+    """The page where a proposed rule, and the directions of taste that come with it, are decided."""
+
+    def setUp(self) -> None:  # not the one of a round: a proposal needs a garden of its own, and a server that starts after prepare()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.project = garden(self.root)
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"language": "en", "reasons": ["bent stem"]}})
+        self.proposal_id = "r-002"
+        propose(self.project)
+        self.problems: "list[str]" = []
+        self.addCleanup(self.no_problems)
+
+    def start(self) -> None:
+        folder, _ = proposals.build(self.project, self.proposal_id, proposals.read(self.project, self.proposal_id), title="Proposed rule")
+        self.answers = folder / "answers.json"
+        self.server = proposals.ProposalServer(proposal=proposals.read(self.project, self.proposal_id), proposal_id=self.proposal_id, project=self.project, title="Proposed rule", home=self.root / "home")
+        self.server.start()
+        thread = threading.Thread(target=self.server.serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(self.server.stop)
+
+    def at_both_sizes(self, check: Any, prepare: Any = None) -> None:
+        """Runs check(page) on a phone and on a desk, each with a new proposal, since a page that was sent is over."""
+        for name, size in SIZES:
+            with self.subTest(name):
+                if name != SIZES[0][0]:
+                    self.doCleanups()
+                    self.setUp()
+                if prepare:
+                    prepare()
+                self.start()
+                page = self.open(size)
+                self.no_sideways_scroll(page)
+                check(page)
+                self.no_sideways_scroll(page)
+
+    def taste_only(self) -> None:
+        self.proposal_id = "t-001"
+        propose(self.project, "t-001", rule=None, scopes=None, acts=None, evidence=None, contradicts=None)
+
+    def decide(self, page: Any, name: str) -> None:
+        page.locator(f".actions [data-a={name}]").click()
+
+    def count(self, page: Any) -> str:
+        return page.locator(".bar-count").text_content()
+
+    def send_it(self, page: Any) -> "tuple[dict, list[str]]":
+        """Sends, answering the question, and returns what arrived and the lines the question showed."""
+        page.locator(".bar-actions .btn").click()
+        lines = page.locator(".sheet .dlgline").all_text_contents()
+        page.locator(".sheet .primary").click()
+        page.wait_for_selector(".sentbanner")
+        return formats.read(self.answers, "answers")["answers"], lines
+
+    def test_accepting_the_rule_as_it_is(self) -> None:
+        def check(page: Any) -> None:
+            self.assertEqual(page.locator("h1").text_content(), "Same defect in 2 rounds")
+            self.assertIn("plants-01 (2), plants-02 (1): 3 rejected", page.locator(".lead").text_content())
+            self.assertEqual(page.locator(".ruletext").text_content(), "Petals are never darker than the leaves.")
+            self.assertEqual(page.locator(".guess").text_content(), "The petals come out darker than the leaves in every round.")
+            self.assertTrue(page.locator(".bar-actions .btn").is_disabled())
+            self.assertEqual(self.count(page), "Rule: to decide · Taste: 0 of 1 decided")
+            self.decide(page, "accept")
+            self.assertEqual(page.locator(".rulebox .state").text_content(), "Rule accepted")
+            self.assertIn("holds for family plants · acts as words added to the prompt", page.locator(".rulebox .after p").text_content())
+            self.assertEqual(self.count(page), "Rule: accepted · Taste: 0 of 1 decided")
+            self.assertEqual(page.evaluate("document.activeElement.textContent"), "Change answer")
+            self.assertFalse(page.locator(".bar-actions .btn").is_disabled())
+            answers, lines = self.send_it(page)
+            self.assertEqual(answers, {"rule": {"decision": "accept", "not_evidence": []}})
+            self.assertEqual(lines[0], "Rule accepted")
+            self.assertIn("“Petals are never darker than the leaves.”", lines[1])
+            self.assertEqual(page.locator(".sentbanner b").text_content(), "Sent.")
+            self.assertEqual(page.locator(".actions").count(), 0)  # read only: nothing to press
+            self.assertIn("Rule accepted", page.locator(".sentrule").text_content())
+
+        self.at_both_sizes(check)
+
+    def test_the_scope_and_the_way_of_acting_can_be_another_of_those_offered(self) -> None:
+        def check(page: Any) -> None:
+            self.assertEqual(page.locator(".chips[role=radiogroup] label").all_text_contents(), ["family plants", "project", "style watercolour"])
+            options = page.locator(".opts label")
+            self.assertEqual([option.locator("b").text_content() for option in options.all()], ["Words added to the prompt", "Guidance for Claude", "Check of the project"])
+            self.assertIn("Adds “pale petals” · avoids “dark petals”", options.nth(0).text_content())
+            self.assertIn("Command palette", options.nth(2).text_content())
+            page.locator(".chips label", has_text="style watercolour").click()
+            options.nth(2).click()
+            self.decide(page, "accept")
+            self.assertIn("holds for style watercolour · acts as check of the project", page.locator(".rulebox .after p").text_content())
+            answers, _ = self.send_it(page)
+            self.assertEqual(answers["rule"], {"decision": "accept", "scope": STYLE, "acts": CHECK, "not_evidence": []})
+
+        self.at_both_sizes(check)
+
+    def test_changing_the_text_of_the_rule(self) -> None:
+        def check(page: Any) -> None:
+            self.decide(page, "change")
+            area = page.locator("#rule-text")
+            self.assertEqual(area.input_value(), "Petals are never darker than the leaves.")
+            self.assertEqual(page.evaluate("document.activeElement.id"), "rule-text")
+            area.fill("  ")
+            self.assertTrue(page.locator(".panel .btn.primary").is_disabled())
+            area.fill("Petals are pale.")
+            page.locator(".chips label", has_text="project").click()
+            page.locator(".panel .btn.primary").click()
+            self.assertEqual(page.locator(".rulebox .state").text_content(), "Rule changed and accepted")
+            self.assertIn("“Petals are pale.” · holds for project", page.locator(".rulebox .after p").text_content())
+            page.locator(".linkbtn", has_text="Change answer").click()  # the answer can be given again: the text written is still there
+            self.decide(page, "change")
+            self.assertEqual(page.locator("#rule-text").input_value(), "Petals are pale.")
+            page.locator(".panel .btn", has_text="Cancel").click()
+            self.assertEqual(page.locator(".panel").count(), 0)
+            self.assertTrue(page.locator(".bar-actions .btn").is_disabled())
+            self.decide(page, "change")
+            page.locator(".panel .btn.primary").click()
+            answers, _ = self.send_it(page)
+            self.assertEqual(answers["rule"], {"decision": "change", "text": "Petals are pale.", "scope": PROJECT, "not_evidence": []})
+
+        self.at_both_sizes(check)
+
+    def test_the_defect_is_another_one(self) -> None:
+        def check(page: Any) -> None:
+            self.decide(page, "other")
+            report = page.locator(".panel .btn.primary")
+            self.assertTrue(report.is_disabled(), "it needs words or a reason")
+            page.locator(".panel .chip", has_text="bent stem").click()  # a reason of the project, next to the common ones
+            self.assertFalse(report.is_disabled())
+            page.locator(".panel .chip", has_text="shadow").click()
+            page.locator("#defect-text").fill("the stem leans")
+            page.locator(".panel .chip", has_text="bent stem").click()  # and off again
+            report.click()
+            self.assertEqual(page.locator(".rulebox .state").text_content(), "Another defect reported: the stem leans (shadow)")
+            self.assertEqual(self.count(page), "Rule: another defect · Taste: 0 of 1 decided")
+            answers, _ = self.send_it(page)
+            self.assertEqual(answers, {"rule": {"decision": "other", "defect": "the stem leans (shadow)", "not_evidence": []}})
+
+        self.at_both_sizes(check)
+
+    def test_the_defect_can_be_only_a_reason(self) -> None:
+        def check(page: Any) -> None:
+            self.decide(page, "other")
+            page.locator(".panel .chip", has_text="bent stem").click()
+            page.locator(".panel .btn.primary").click()
+            self.assertEqual(self.send_it(page)[0]["rule"]["defect"], "bent stem")
+
+        self.at_both_sizes(check)
+
+    def test_no_rule_with_and_without_a_reason(self) -> None:
+        def check(page: Any) -> None:
+            self.decide(page, "none")
+            self.assertIn("It will not be proposed again without new evidence.", page.locator(".panel").text_content())
+            page.locator("#why-text").fill("it is a matter of taste")
+            page.locator(".panel .btn.primary").click()
+            self.assertEqual(page.locator(".rulebox .state").text_content(), "No rule. It will not be proposed again without new evidence.")
+            self.assertIn("Reason: it is a matter of taste", page.locator(".rulebox .after").text_content())
+            self.assertEqual(self.send_it(page)[0], {"rule": {"decision": "none", "why": "it is a matter of taste", "not_evidence": []}})
+
+        self.at_both_sizes(check)
+
+        def without(page: Any) -> None:
+            self.decide(page, "none")
+            page.locator(".panel .btn.primary").click()
+            self.assertEqual(self.send_it(page)[0], {"rule": {"decision": "none", "not_evidence": []}})
+
+        self.doCleanups()
+        self.setUp()
+        self.start()
+        without(self.open(PHONE))
+
+    def test_evidence_is_shown_by_round_and_can_be_marked_not_relevant(self) -> None:
+        def prepare() -> None:
+            shutil.rmtree(self.project / "keepcool" / "rounds" / "plants-02")  # nothing is left of this one: only its name
+
+        def check(page: Any) -> None:
+            self.assertEqual(page.locator(".rgroup h3").all_text_contents(), ["plants-01 · 2 rejected", "plants-02 · 1 rejected"])
+            self.assertEqual(page.locator(".rgroup").nth(0).locator(".ev").count(), 2)
+            self.assertEqual(page.locator(".ev.nopic b").text_content(), "Blue flower 1")
+            page.locator(".ev").first.click()  # large, with two verdicts and nothing else
+            self.assertEqual(page.locator(".ov .verd .btn").all_text_contents(), ["Valid evidence", "Not relevant"])
+            self.assertEqual(page.locator(".ov .tabs button").all_text_contents(), ["Large", "Real size"])
+            self.assertEqual(page.locator(".ov .big-title strong").text_content(), "Red flower")
+            page.locator(".ov .verd [data-v=irrelevant]").click()
+            page.locator(".ov .snav.r").evaluate("button => button.click()")  # on to the next of its round
+            self.assertEqual(page.locator(".ov .big-title strong").text_content(), "Sway")
+            page.locator(".ov .verd [data-v=valid]").click()
+            page.keyboard.press("Escape")
+            self.assertEqual(page.locator(".ov").count(), 0)
+            tiles = page.locator(".rgroup").nth(0).locator(".ev")
+            self.assertEqual([tiles.nth(0).get_attribute("data-v"), tiles.nth(1).get_attribute("data-v")], ["irrelevant", "valid"])
+            self.assertIn("not relevant", tiles.nth(0).get_attribute("aria-label"))
+            page.locator(".ev.nopic .btn", has_text="Not relevant").click()
+            self.assertEqual(page.locator(".ev.nopic").get_attribute("data-v"), "irrelevant")
+            self.decide(page, "accept")
+            answers, _ = self.send_it(page)
+            self.assertEqual(answers["rule"]["not_evidence"], [{"round": "plants-01", "item": "red-flower-1"}, {"round": "plants-02", "item": "blue-flower-1"}])
+            self.assertIn("Marked as not relevant: Red flower, Blue flower 1", page.locator(".sentrule").text_content())
+
+        self.at_both_sizes(check, prepare)
+
+    def test_evidence_that_moves_moves_and_a_verdict_can_be_taken_back(self) -> None:
+        page = self.open_rule()
+        first = page.locator(".ev canvas").nth(1)
+        picture = first.evaluate("canvas => canvas.toDataURL()")
+        page.wait_for_function("([canvas, before]) => canvas.toDataURL() !== before", arg=[first.element_handle(), picture])  # the frames play
+        page.locator(".ev").nth(0).click()
+        page.locator(".ov .verd [data-v=irrelevant]").click()
+        page.locator(".ov .verd [data-v=irrelevant]").click()  # the same button again takes it back
+        page.keyboard.press("Escape")
+        self.assertIsNone(page.locator(".ev").nth(0).get_attribute("data-v"))
+        self.decide(page, "accept")
+        self.assertEqual(self.send_it(page)[0]["rule"]["not_evidence"], [])
+
+    def open_rule(self, size: dict = DESK) -> Any:
+        self.start()
+        return self.open(size)
+
+    def test_a_contradiction_with_another_rule_is_a_warning_that_says_what_the_other_says(self) -> None:
+        def check(page: Any) -> None:
+            warning = page.locator(".warnbox")
+            self.assertEqual(warning.count(), 1)
+            self.assertTrue(warning.is_visible())
+            self.assertEqual(warning.get_attribute("role"), "note")
+            self.assertIn("This may contradict the rule r-001", warning.text_content())
+            self.assertEqual(warning.locator("q").text_content(), "Every flower stands on its own stem.")
+            self.assertIn("A bunch of flowers on one stem is allowed by one and not by the other.", warning.text_content())
+
+        self.at_both_sizes(check)
+
+    def test_a_direction_of_taste_is_a_diff_that_can_be_accepted(self) -> None:
+        def check(page: Any) -> None:
+            card = page.locator(".taste")
+            self.assertEqual(card.locator("h3").text_content(), "Direction of taste")
+            self.assertEqual(card.locator("code").text_content(), "style.md · petals")
+            self.assertEqual(card.locator(".dl.del span:last-child").all_text_contents(), ["Petals are bright."])
+            self.assertEqual(card.locator(".dl.add span:last-child").all_text_contents(), ["Petals are pale.", "Bees are never drawn."])
+            self.assertEqual(card.locator(".dl.same span:last-child").all_text_contents(), ["Stems are green.", "Leaves are glossy."])
+            card.locator("[data-a=accept]").click()
+            self.assertEqual(card.locator(".state").text_content(), "Accepted: the text changes as shown.")
+            self.assertEqual(self.count(page), "Rule: to decide · Taste: 1 of 1 decided")
+            answers, lines = self.send_it(page)  # the rule is left undecided: it is not asked
+            self.assertEqual(answers, {"taste": {"g1": {"decision": "accept"}}})
+            self.assertEqual(lines, ["style.md · petals: Accepted: the text changes as shown."])
+
+        self.at_both_sizes(check)
+
+    def test_a_direction_of_taste_can_be_changed(self) -> None:
+        def check(page: Any) -> None:
+            card = page.locator(".taste")
+            card.locator("[data-a=change]").click()
+            area = card.locator("textarea")
+            self.assertEqual(area.input_value(), AFTER)
+            area.fill("")
+            self.assertTrue(card.locator(".btn.primary").is_disabled())
+            area.fill("Petals are pale.\nStems are green.")
+            card.locator(".btn.primary").click()
+            self.assertEqual(card.locator(".state").text_content(), "Accepted with your changes.")
+            self.assertEqual(card.locator(".dl.add span:last-child").all_text_contents(), ["Petals are pale."])  # the diff shows what will be sent
+            self.assertEqual(card.locator(".dl.del span:last-child").all_text_contents(), ["Petals are bright.", "Leaves are glossy."])
+            self.assertEqual(self.send_it(page)[0], {"taste": {"g1": {"decision": "change", "after": "Petals are pale.\nStems are green."}}})
+
+        self.at_both_sizes(check)
+
+    def test_a_direction_of_taste_can_be_refused_and_the_answer_given_again(self) -> None:
+        def check(page: Any) -> None:
+            card = page.locator(".taste")
+            card.locator("[data-a=none]").click()
+            self.assertEqual(card.locator(".state").text_content(), "No change to this text.")
+            card.locator(".linkbtn").click()
+            self.assertEqual(card.locator("[data-a]").count(), 3)
+            self.assertTrue(page.locator(".bar-actions .btn").is_disabled())
+            card.locator("[data-a=none]").click()
+            self.decide(page, "none")
+            page.locator(".panel .btn.primary").click()
+            self.assertEqual(self.send_it(page)[0], {"rule": {"decision": "none", "not_evidence": []}, "taste": {"g1": {"decision": "none"}}})
+
+        self.at_both_sizes(check)
+
+    def test_with_taste_alone_there_is_only_the_cards(self) -> None:
+        def check(page: Any) -> None:
+            self.assertEqual(page.locator("h1").text_content(), "A direction of taste")
+            for gone in (".rulebox", ".ev", ".guess", ".actions", ".warnbox"):
+                self.assertEqual(page.locator(gone).count(), 0, gone)
+            self.assertEqual(page.locator(".taste").count(), 1)
+            self.assertEqual(self.count(page), "Taste: 0 of 1 decided")
+            page.locator(".taste [data-a=accept]").click()
+            self.assertEqual(self.send_it(page)[0], {"taste": {"g1": {"decision": "accept"}}})
+
+        self.at_both_sizes(check, self.taste_only)
+
+    def test_the_draft_is_found_again_in_another_browser(self) -> None:
+        def check(page: Any) -> None:
+            page.locator(".chips label", has_text="project").click()
+            page.locator(".ev").first.click()
+            page.locator(".ov .verd [data-v=irrelevant]").click()
+            page.keyboard.press("Escape")
+            self.decide(page, "change")
+            page.locator("#rule-text").fill("Petals are pale.")
+            page.locator(".panel .btn.primary").click()
+            page.locator(".taste [data-a=none]").click()
+            self.saved(page)
+            other = self.open(PHONE if page.viewport_size["width"] > 500 else DESK)  # a browser that never saw the page
+            self.assertEqual(other.locator(".rulebox .state").text_content(), "Rule changed and accepted")
+            self.assertIn("“Petals are pale.” · holds for project", other.locator(".rulebox .after p").text_content())
+            self.assertEqual(other.locator(".ev").first.get_attribute("data-v"), "irrelevant")
+            self.assertEqual(other.locator(".taste .state").text_content(), "No change to this text.")
+            self.assertEqual(self.count(other), "Rule: changed · Taste: 1 of 1 decided")
+            self.assertFalse(other.locator(".bar-actions .btn").is_disabled())
+            answers, _ = self.send_it(other)
+            self.assertEqual(answers["rule"], {"decision": "change", "text": "Petals are pale.", "scope": PROJECT, "not_evidence": [{"round": "plants-01", "item": "red-flower-1"}]})
+            self.assertEqual(answers["taste"], {"g1": {"decision": "none"}})
+
+        self.at_both_sizes(check)
+
+    def test_a_page_with_nothing_decided_cannot_be_sent(self) -> None:
+        def check(page: Any) -> None:
+            button = page.locator(".bar-actions .btn")
+            self.assertTrue(button.is_disabled())
+            button.click(force=True)
+            self.assertEqual(page.locator(".sheet").count(), 0)  # nothing is asked, since there is nothing to send
+            self.decide(page, "accept")
+            self.assertFalse(button.is_disabled())
+            page.locator(".linkbtn", has_text="Change answer").click()
+            self.assertTrue(button.is_disabled())
+            self.assertFalse(self.answers.exists())
+
+        self.at_both_sizes(check)
+
+    def test_what_the_question_says_is_what_is_sent_also_if_a_newer_draft_arrives_meanwhile(self) -> None:
+        page = self.open_rule()
+        other = self.open(PHONE)
+        self.decide(page, "accept")
+        self.saved(page)
+        page.locator(".bar-actions .btn").click()
+        self.assertEqual(page.locator(".sheet .dlgline").first.text_content(), "Rule accepted")
+        # Another browser changes its mind while the question is open, and its draft is the newer one.
+        other.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.assertEqual(other.locator(".rulebox .state").text_content(), "Rule accepted")
+        other.locator(".linkbtn", has_text="Change answer").click()
+        self.decide(other, "none")
+        other.locator(".panel .btn.primary").click()
+        self.saved(other)
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.locator(".sheet", has_text="changed in another window").wait_for()  # the question was closed, and this is told
+        self.assertEqual(page.locator(".sheet .dlgmsg").text_content(), "The answers changed in another window, so nothing was sent. Look at them again and send.")
+        self.assertFalse(self.answers.exists(), "nothing was sent")
+        page.locator(".sheet .primary").click()
+        self.assertEqual(page.locator(".rulebox .state").text_content(), "No rule. It will not be proposed again without new evidence.")
+        answers, lines = self.send_it(page)  # and what is sent now is what the question says now
+        self.assertEqual((answers, lines[0]), ({"rule": {"decision": "none", "not_evidence": []}}, "No rule. It will not be proposed again without new evidence."))
+
+    def test_a_page_sent_from_another_browser_is_told_as_sent(self) -> None:
+        page = self.open_rule()
+        other = self.open(PHONE)
+        self.decide(other, "accept")
+        self.send_it(other)
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.locator(".sentbanner").wait_for()
+        self.assertIn("already been sent", page.locator(".sentbanner").text_content())
+        self.assertIn("Rule accepted", page.locator(".sentrule").text_content())
+
+    def test_a_page_that_was_closed_says_so_and_takes_nothing(self) -> None:
+        page = self.open_rule()
+        self.decide(page, "accept")
+        self.saved(page)
+        call(self.server.url, "POST", "api/cancel", {"code": call(self.server.url)[1]["code"]})
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.locator("h1", has_text="This page was closed").wait_for()
+        self.assertEqual(page.locator(".bar").count(), 0)
+        self.assertEqual(page.locator("button").all_text_contents(), ["Reload"])
+
+    def test_a_page_that_expired_says_so(self) -> None:
+        self.start()
+        self.server._expires = 0.0  # time passed
+        self.server.tick()
+        context = self.browser.new_context(**PHONE)
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.goto(self.server.url)
+        page.locator("h1", has_text="This page has expired").wait_for()
+        self.assertEqual(page.locator(".bar, .actions").count(), 0)
+
+    def test_what_the_project_wrote_is_text_and_never_markup(self) -> None:
+        attack = '<img src="http://example.invalid/x.png" onerror="document.title=\'pwn\'"><script>document.title="pwn"</script><b>bold</b>'
+
+        def prepare() -> None:
+            listed = rules.load(self.project)
+            next(rule for rule in listed if rule["id"] == "r-002")["text"] = "Rule " + attack
+            rules.save(self.project, listed)
+            other = {"level": "subject", "name": attack, "family": attack}
+            propose(self.project, guess="Guess " + attack, scopes=[other, PROJECT], acts=[{"as": "prompt", "prompt": attack, "negative": attack}, GUIDANCE], contradicts=[{"rule": attack, "text": "Why " + attack}],
+                    taste=[{"id": "g1", "file": attack, "field": attack, "before": attack, "after": "After " + attack}])
+            formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"language": "en", "reasons": [attack]}})
+
+        def made_of_markup(page: Any) -> int:
+            return page.locator("body img, body script, b b, .ruletext b, .guess b, code b, q b").count()
+
+        def check(page: Any) -> None:
+            self.assertEqual(page.locator(".ruletext").text_content(), "Rule " + attack)
+            self.assertEqual(page.locator(".guess").text_content(), "Guess " + attack)
+            self.assertIn(attack, page.locator(".chips[role=radiogroup] label").first.text_content())
+            self.assertEqual(page.locator(".taste code").text_content(), f"{attack} · {attack}")
+            self.assertIn(attack, page.locator(".warnbox").text_content())
+            self.assertEqual(page.locator(".opts label").first.locator(".detail").text_content(), f"Adds “{attack}” · avoids “{attack}”")
+            self.decide(page, "other")
+            self.assertEqual(page.locator(".panel .chip", has_text="<img").count(), 1)
+            page.locator(".panel .chip", has_text="<img").click()
+            page.locator(".panel .btn.primary").click()
+            self.assertEqual(made_of_markup(page), 0, "markup was made of the text")
+            self.assertEqual(page.title(), "Proposed rule · KeepCool")
+            answers, _ = self.send_it(page)
+            self.assertEqual(answers["rule"]["defect"], attack)
+            self.assertEqual(made_of_markup(page), 0)
+            self.assertEqual(page.title(), "Proposed rule · KeepCool")
+
+        self.at_both_sizes(check, prepare)
+
+    def test_it_is_usable_with_the_keyboard(self) -> None:
+        page = self.open_rule()
+        page.locator("input[name=scope]").first.focus()
+        page.keyboard.press("ArrowDown")  # a radio: the arrows move the choice
+        self.assertTrue(page.locator("input[name=scope]").nth(1).is_checked())
+        page.locator(".ev").first.focus()
+        page.keyboard.press("Enter")
+        self.assertEqual(page.locator(".ov").count(), 1)
+        self.assertEqual(page.evaluate("document.activeElement.getAttribute('aria-label')"), "Close")
+        page.keyboard.press("Escape")
+        self.assertEqual(page.evaluate("document.activeElement.className"), "ev")  # back where it was
+        page.locator(".actions [data-a=accept]").focus()
+        page.keyboard.press("Enter")
+        self.assertEqual(page.evaluate("document.activeElement.textContent"), "Change answer")
+        page.locator(".taste [data-a=change]").focus()
+        page.keyboard.press("Space")
+        self.assertEqual(page.evaluate("document.activeElement.tagName"), "TEXTAREA")
+        page.keyboard.press("Tab")  # Save
+        page.keyboard.press("Enter")
+        page.locator(".bar-actions .btn").focus()
+        page.keyboard.press("Enter")
+        self.assertEqual(page.locator(".sheet .primary").evaluate("button => document.activeElement === button"), True)
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".sentbanner")
+        answers = formats.read(self.answers, "answers")["answers"]
+        self.assertEqual(answers["rule"], {"decision": "accept", "scope": PROJECT, "not_evidence": []})
+        self.assertEqual(answers["taste"], {"g1": {"decision": "change", "after": AFTER}})
+
+    def test_on_a_phone_everything_that_can_be_pressed_is_large_enough(self) -> None:
+        page = self.open_rule(PHONE)
+        self.decide(page, "other")
+        small = """() => [...document.querySelectorAll('button, label.pick, label.opt, textarea, input:not([type=radio]), summary')]
+            .filter((element) => element.offsetParent !== null && !element.closest('.sr'))
+            .map((element) => [element.tagName + '.' + element.className, element.getBoundingClientRect().height, element.getBoundingClientRect().width])
+            .filter(([, height, width]) => height < 44 || width < 44)"""
+        self.assertEqual(page.evaluate(small), [])
+        page.locator(".ev").first.click()
+        self.assertEqual(page.evaluate(small), [])
+        page.keyboard.press("Escape")
+        self.decide(page, "none")
+        self.assertEqual(page.evaluate(small), [])
+
+    def test_the_page_speaks_the_language_of_the_project(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"language": "it"}})
+        page = self.open_rule(PHONE)
+        self.assertEqual(page.locator("h1").text_content(), "Stesso difetto in 2 giri")
+        self.assertEqual(page.locator(".k").first.text_content(), "Secondo me:")
+        self.assertEqual(page.locator(".actions .btn").all_text_contents(), ["Accetta", "Cambia", "Il difetto è un altro", "Niente regola"])
+        self.assertEqual(page.locator(".taste h3").text_content(), "Direzione di gusto")
+        self.assertEqual(self.count(page), "Regola: da decidere · Gusto: 0 su 1 decisi")
+        self.assertEqual(page.locator("html").get_attribute("lang"), "it")
 
 class Build(unittest.TestCase):
     def setUp(self) -> None:

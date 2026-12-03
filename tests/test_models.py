@@ -990,7 +990,7 @@ class Starter(Case):
     def test_the_file_is_written_with_its_lock_held(self) -> None:
         formats.write(self.path, "config", {})
         with locks.alone(self.path):
-            with self.assertRaises(TimeoutError):
+            with self.assertRaises(locks.Busy):
                 models.add(self.project, "sdxl-base")
         self.assertNotIn("models", formats.read(self.path, "config"))
 

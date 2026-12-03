@@ -104,6 +104,31 @@ class Hook(unittest.TestCase):
         self.assertIn("plants-02", text)
         self.assertIn("kc-review", text)
 
+    def test_a_proposal_that_was_answered_is_said_with_its_id_and_the_command_that_collects_it(self) -> None:
+        self.page("p-1", "sent", kind="rule", round="r-007")
+        text = self.said(self.run_hook())
+        self.assertIn("1 proposal", text)
+        self.assertIn("r-007", text)
+        self.assertIn("proposal collect <id>", text)
+        self.assertIn(str(PLUGIN / "kc.py"), text)
+        self.assertNotIn("kc-review", text)
+
+    def test_rounds_and_proposals_are_each_said_once(self) -> None:
+        self.page("p-1", "sent", round="plants-02")
+        self.page("p-2", "sent", kind="rule", round="t-003")
+        self.page("p-3", "sent", kind="rule", round="r-004")
+        text = self.said(self.run_hook())
+        self.assertIn("1 round of this project was answered", text)
+        self.assertIn("2 proposals", text)
+        self.assertEqual((text.count("plants-02"), text.count("t-003"), text.count("r-004")), (1, 1, 1))
+
+    def test_a_proposal_that_was_collected_or_is_open_is_not_said(self) -> None:
+        self.page("p-1", "collected", kind="rule", round="r-007")
+        self.page("p-2", "open", kind="rule", round="r-008")
+        other = self.make_project("secret-game")
+        self.page("p-3", "sent", project=other, kind="rule", round="r-099")
+        self.silent(self.run_hook())
+
     def test_several_rounds_are_counted_and_named(self) -> None:
         self.page("p-1", "sent", round="plants-02")
         self.page("p-2", "sent", round="trees-01", kind="verdict")

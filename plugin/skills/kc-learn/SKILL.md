@@ -46,9 +46,9 @@ For each defect or note that is due, and for each direction of taste:
    - Read the active rules first: if the new one contradicts one of them, name it in "contradicts".
    - A direction of taste is never a rule: it is a change to one text in a file of `keepcool/styles` or `keepcool/recipes`: `{"id": "t1", "file": "styles/icons.json", "field": "prompt", "before": <its exact text now>, "after": ...}`. It may go alone, with "guess" and "taste" only. If the project has no such file, say it in words instead.
 2. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn propose --file <document>` gives the id of the proposal.
-3. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" proposal open --id <id>` opens its page. Give the person the address in one line, and go on with the rest of the work: a proposal never holds up anything else.
+3. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" proposal open <id> --title "<a short title>" --lead "<one line that says what came back, and how often>"` opens its page. Give the person the address in one line, and go on with the rest of the work: a proposal never holds up anything else.
 
-When the person says they have answered, or a session starts with a note about it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" proposal collect`. Say in one line what was decided. If they said the defect is another one, look at the pictures again with those words in mind.
+When the person says they have answered, or a session starts with a note about it: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" proposal waiting` lists what was answered, and `proposal collect <id>` applies it. Say in one line what was decided. If they said the defect is another one, look at the pictures again with those words in mind.
 
 A rejected rule is not proposed again without new evidence: the commands refuse it, and you do not look for a way around.
 

@@ -1113,6 +1113,14 @@ KINDS: dict[str, Kind] = {
         Kind("draft", 1, required={"page": "string", "revision": "integer", "saved": "timestamp", "draft": "object"}),
         # The answers of a page, written once by its server where the page file says, when the person sends them.
         Kind("answers", 1, required={"page": "string", "sent": "timestamp", "answers": "object"}),
+        # data.json next to the page of a proposal: all the page needs to show it.
+        Kind(
+            "ruleview",
+            1,
+            required={"title": "string", "project": "string", "language": "string", "proposal": "string", "guess": "string"},
+            optional={"lead": "string", "rule": "object", "scopes": "array", "acts": "array", "evidence": "array", "contradicts": "array", "taste": "array", "reasons": "array"},
+            object_lists=("scopes", "acts", "evidence", "contradicts", "taste"),
+        ),
     )
 }
 

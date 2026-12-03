@@ -37,9 +37,12 @@ from .trust import default_home
 #: A round is cleanable when it was voted more than this many days ago.
 DAYS = 30
 
-#: The line that keeps the rounds out of git, and the other ways of writing the same thing.
-_IGNORED = "rounds/"
-_IGNORED_AS = ("rounds/", "/rounds/", "rounds", "/rounds")
+#: The lines that keep the rounds, and the folders of the pages of proposals, out of git, each with the other ways of
+#: writing the same thing. The file of a proposal (proposals/<id>.json) is not ignored: it is part of the history of the rules.
+_IGNORED = (
+    ("rounds/", ("rounds/", "/rounds/", "rounds", "/rounds")),
+    ("proposals/*/", ("proposals/*/", "/proposals/*/", "proposals/*", "/proposals/*")),
+)
 
 #: A page file says "open" until the person answers and "sent" until the answers are collected: both keep their round.
 _LIVE_PAGES = ("open", "sent")
@@ -58,7 +61,7 @@ def create(project: "str | Path", *, language: "str | None" = None, home: "str |
     """Sets up a project and this machine. Says what was made and what was there already.
 
     The project's keepcool folder gets keepcool.json (generation and pixel art off, the language of the pages, three
-    rounds without approval), rules.json (no rules yet) and .gitignore with a line for rounds/. Anything that is there is
+    rounds without approval), rules.json (no rules yet) and .gitignore with a line for rounds/ and one for the folders of the pages of proposals. Anything that is there is
     kept as it is: a line already in .gitignore is not added again, and a keepcool.json that exists is not rewritten
     (if it speaks another language than the one asked, a note says so). The language is "en" or "it", "en" if none.
     Then the project is added to the list in config.json of the .keepcool folder of the user (home), once.
@@ -148,13 +151,15 @@ def _read_text(path: Path) -> "str | None":
 
 
 def _add_ignore(path: Path) -> bool:
-    """Adds the line for the rounds unless the file has it. True if it was added."""
+    """Adds the lines that keep the rounds and the pages of proposals out of git, unless the file has them. True if any was added."""
     text = _read_text(path) or ""
-    if any(line.strip() in _IGNORED_AS for line in text.splitlines()):
+    present = {line.strip() for line in text.splitlines()}
+    missing = [line for line, forms in _IGNORED if not present.intersection(forms)]
+    if not missing:
         return False
     end = "\r\n" if "\r\n" in text else "\n"
     gap = "" if not text or text.endswith("\n") else end
-    formats._replace(path, (text + gap + _IGNORED + end).encode("utf-8"))
+    formats._replace(path, (text + gap + "".join(line + end for line in missing)).encode("utf-8"))
     return True
 
 

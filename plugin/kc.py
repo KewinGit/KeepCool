@@ -13,13 +13,14 @@ COMMANDS = {
     "trust": "list the commands of a project, or open the page where they are approved",
     "review": "open the page of a round, collect what was answered",
     "check": "run the checks of the rules on a round, or say which rules hold for it",
+    "proposal": "open the page where a proposed rule is decided, collect what was answered",
     "approve": "keep what was approved, carry it into the product",
     "models": "the models a project needs: what is there, downloading them, which are not needed any more",
     "learn": "what the answers say: hypotheses, rules to propose, whether a rule helps",
     "recipe": "check a recipe, plan what it would draw, list recipes, styles and workflows",
 }
 
-MODULES = {"round": "rounds", "approve": "approvals", "check": "checks", "learn": "learning", "recipe": "recipes"}
+MODULES = {"round": "rounds", "approve": "approvals", "check": "checks", "learn": "learning", "proposal": "proposals", "recipe": "recipes"}
 
 
 def main(arguments: "list[str]") -> int:
