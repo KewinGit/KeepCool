@@ -498,6 +498,7 @@ def main(arguments: "list[str] | None" = None) -> int:
             for what in ("list", "download"):
                 kind = kinds.add_parser(what)
                 kind.add_argument("--project", default=".", help="the folder of the project")
+                kind.add_argument("--home", default=argparse.SUPPRESS, help="the .keepcool folder of the user, if not the usual one")
                 if what == "list":
                     kind.add_argument("--check", action="store_true", help="compute the fingerprints again")
                 else:

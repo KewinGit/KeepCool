@@ -300,6 +300,10 @@ class Tunnel(Case):
         self.assertEqual([(each["file"], each["state"]) for each in result["models"]], [("alpha.safetensors", "missing")])
         self.assertEqual(result["models_folder"], str(folder.resolve()))
         self.assertNotIn(str(project), json.dumps(result))
+        for arguments in (["models", "list", "--project", str(project), "--home", str(self.home)], ["models", "--home", str(self.home), "list", "--project", str(project)]):
+            with self.subTest(arguments=arguments), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(remote.main(arguments), 0)
+                self.assertEqual(json.loads(out.getvalue())["models"], result["models"])
         with self.assertRaises(remote.RemoteError) as caught:  # the yes is the one of models.py: the name and the exact size
             remote.models_of(self.home, "download", project, files=["alpha.safetensors"], yes_to=["alpha.safetensors=11"])
         self.assertIn("weighs 10 bytes", str(caught.exception))
@@ -443,6 +447,7 @@ class Generating(Case):
         put("recipes", "potions", {"family": "potions", "style": "flat", "workflow": "fake", "subjects": [{"name": "red potion", "prompt": "a red potion"}], "seeds": [1, 2],
                                    "parameters": {"width": 512, "height": 512, "steps": 5, "checkpoint": "alpha.safetensors"}}, "recipe")
         made = generate.plan(project, "potions", home=self.home)
+        self.assertTrue(any("remote models list" in note for note in made["models"]["notes"]) or not made["models"]["needed"], made["models"])
         said: "list[str]" = []
         result = generate.run(project, made["id"], made["images"], home=self.home, say=said.append, keep_server=False)
         self.assertFalse(result["stopped"], result)

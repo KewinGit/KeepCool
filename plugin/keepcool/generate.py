@@ -248,6 +248,9 @@ def _models_info(root: Path, jobs: "list[dict]", home: "str | Path | None", mode
     info: dict = {"needed": needed, "missing": [], "unlisted": [], "notes": []}
     if not needed:
         return info
+    if models_folder is None and remote.in_use(home):
+        info["notes"].append("The models are on the other machine, and were not looked at for this plan: python kc.py remote models list says which are there.")
+        return info
     try:
         report = models.report(root, home=home, models_folder=models_folder)
     except (models.ModelsError, formats.FormatError, OSError) as error:
