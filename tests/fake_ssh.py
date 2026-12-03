@@ -61,6 +61,8 @@ def forward(client: socket.socket, onward: socket.socket) -> None:
 if "-N" in arguments:
     _, local, _, remote = arguments[arguments.index("-L") + 1].split(":")
     listener = socket.socket()
+    if os.name != "nt":  # as ssh does: the port of a tunnel that ended a moment ago can be taken again. On Windows the option would let two programs share it
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         listener.bind(("127.0.0.1", int(local)))
     except OSError as error:

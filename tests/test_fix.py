@@ -587,7 +587,9 @@ class Showing(Voted):
         self.assertIn("retouch", one["why"])
 
     def test_a_large_version_makes_it_redone(self) -> None:
-        self.make_round(large="images/potion-large.png")
+        (self.art / "source").mkdir(parents=True)
+        (self.art / "source" / "potion-large.png").write_bytes(pictures.write_png(self.original))
+        self.make_round(large="potion-large.png")
         self.assertEqual(self.show()["items"][0]["how"], "redo")
 
     def test_a_command_of_the_project_is_told_with_what_it_runs(self) -> None:

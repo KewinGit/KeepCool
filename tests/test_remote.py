@@ -82,7 +82,7 @@ class Case(unittest.TestCase):
         self.b = self.root / "b"  # the home folder of the other machine
         self.bhome = self.b / ".keepcool"
         self.bin = self.root / "bin"
-        self.control = self.root / "ssh"
+        self.control = self.root / "ssh-state"
         for one in (self.home, self.bhome, self.bin, self.control):
             one.mkdir(parents=True)
         self.port, self.local = free_port(), free_port()
