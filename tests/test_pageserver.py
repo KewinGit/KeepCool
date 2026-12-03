@@ -439,6 +439,16 @@ class Closing(Case):
         self.call("POST", "/api/cancel", self.signed())
         self.assertEqual(self.page.page_file.read_bytes(), before)
 
+    def test_the_server_does_not_end_under_an_answer_still_being_sent(self) -> None:
+        self.page.linger_s = 0
+        thread = self.threads[self.page.id]
+        with self.page.answering():
+            self.assertEqual(self.page.change("cancel", self.signed())[0], 200)
+            thread.join(1)
+            self.assertTrue(thread.is_alive(), "an answer is under way: the server waits for it")
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
     def test_the_server_stays_for_a_while_after_closing_and_then_ends(self) -> None:
         self.call("POST", "/api/submit", self.signed(answers={"a": 1}))
         self.clock.now += self.linger_s - 1

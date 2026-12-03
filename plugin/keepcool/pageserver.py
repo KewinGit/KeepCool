@@ -38,6 +38,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import secrets
@@ -55,6 +56,10 @@ from . import formats
 
 HOSTS = ("127.0.0.1", "localhost")
 MAX_BODY = 1024 * 1024
+
+#: How long serve() waits, at the end, for the answers still being written. Without the wait the
+#: process could end under the very request that closed the page, and "Send" would look failed.
+LAST_ANSWERS_S = 5
 
 #: Only these kinds of file are served. A name that ends otherwise is not found.
 TYPES = {
@@ -158,6 +163,8 @@ class PageServer:
         self._httpd: "_Server | None" = None
         self._serving = False
         self._stop = threading.Event()
+        self._answering = 0
+        self._idle = threading.Condition()
 
     def start(self) -> None:
         """Takes a port and writes the page file. Nothing is written if the page cannot open."""
@@ -194,7 +201,25 @@ class PageServer:
                 if self._closed_at is not None and self._clock() >= self._closed_at + self.linger_s:
                     break
         finally:
-            self._httpd.server_close()
+            self._httpd.server_close()  # no new connections; the answers under way are given time to finish
+            with self._idle:
+                self._idle.wait_for(lambda: self._answering == 0, timeout=LAST_ANSWERS_S)
+
+    @contextlib.contextmanager
+    def answering(self) -> Any:
+        """Marks a request as being answered, from the moment it is read to the last byte sent back.
+
+        The request threads are daemons, so that a stuck connection cannot keep the process alive;
+        this count is what lets serve() wait for the ones that are really finishing.
+        """
+        with self._idle:
+            self._answering += 1
+        try:
+            yield
+        finally:
+            with self._idle:
+                self._answering -= 1
+                self._idle.notify_all()
 
     def stop(self) -> None:
         self._stop.set()
@@ -322,13 +347,14 @@ def _handler_for(page: PageServer) -> type:
 
         def _answer(self, method: str) -> None:
             """Routes the request. Whatever goes wrong inside becomes a 500 that says nothing about the inside."""
-            try:
-                self._route(method)
-            except Exception:
+            with page.answering():
                 try:
-                    self._json(500, {"error": "The page server could not do this. Nothing was changed; try again."})
-                except OSError:
-                    pass
+                    self._route(method)
+                except Exception:
+                    try:
+                        self._json(500, {"error": "The page server could not do this. Nothing was changed; try again."})
+                    except OSError:
+                        pass
 
         def _route(self, method: str) -> None:
             """Who may ask comes first, then what is asked: the state, a change, or a file of the page."""
