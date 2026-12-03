@@ -160,6 +160,14 @@ KINDS: dict[str, Kind] = {
             choices={"kind": ROUND_KINDS},
             object_lists=("items",),
         ),
+        # data.json next to the page of a round: all the page needs to show it.
+        Kind(
+            "view",
+            1,
+            required={"title": "string", "project": "string", "language": "string", "round": "object"},
+            optional={"lead": "string", "reasons": "array", "places": "object", "checks": "object", "redone": "array"},
+            object_lists=("redone",),
+        ),
         # keepcool/votes/<round>.json in the project: what the person chose, and the unconfirmed hypotheses on the rejects.
         Kind(
             "votes",

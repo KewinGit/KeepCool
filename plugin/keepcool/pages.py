@@ -1,0 +1,69 @@
+"""Puts together the page of a round, in the folder of the round itself.
+
+The page is plain HTML and JavaScript, copied from the pages folder of the plugin next to the pictures,
+plus data.json: the round, the words of its head and the preferences the project has declared under
+"pages" in keepcool.json:
+
+    "pages": {"language": "it", "reasons": ["dull glass", "stick shape"]}
+
+The same folder is then served by keepcool.pageserver.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+from . import formats, rounds
+
+ASSETS = Path(__file__).resolve().parent / "pages"
+
+#: The rounds this version has a page for.
+KINDS = ("choose", "verdict")
+
+
+def preferences(project: "str | Path") -> dict:
+    """The "pages" part of keepcool.json. Empty, if the project has not declared any."""
+    path = Path(project) / "keepcool" / "keepcool.json"
+    return formats.read(path, "config").get("pages", {}) if path.is_file() else {}
+
+
+def build(
+    project: "str | Path",
+    folder: "str | Path",
+    *,
+    title: str,
+    lead: "str | None" = None,
+    language: "str | None" = None,
+    places: "dict | None" = None,
+    checks: "dict | None" = None,
+    redone: "list | None" = None,
+) -> Path:
+    """Writes the page of a round into its folder, which is returned ready to be served."""
+    project, folder = Path(project).resolve(), Path(folder).resolve()
+    document = rounds.read(folder)
+    if document["kind"] not in KINDS:
+        raise rounds.RoundError(f'there is no page yet for a round of kind "{document["kind"]}".')
+    wanted = preferences(project)
+    reasons = wanted.get("reasons", [])
+    if not isinstance(reasons, list) or not all(isinstance(reason, str) and reason.strip() for reason in reasons):
+        raise rounds.RoundError('"reasons" under "pages" in keepcool.json must be a list of texts.')
+    view: dict = {
+        "title": title,
+        "project": project.name,
+        "language": language or wanted.get("language") or "en",
+        "round": document,
+        "reasons": reasons,
+    }
+    if lead:
+        view["lead"] = lead
+    for name, value in (("places", places), ("checks", checks), ("redone", redone)):
+        if value:
+            view[name] = value
+    for asset in sorted(ASSETS.iterdir()):
+        if asset.is_file():
+            shutil.copyfile(asset, folder / asset.name)
+    formats.write(folder / "data.json", "view", view)
+    return folder

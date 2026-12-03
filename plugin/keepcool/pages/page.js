@@ -1,0 +1,249 @@
+/* What every round page is made of: the head, the bar at the bottom, the note, the pictures redone before
+showing, the choices with their draft, and what was sent once it is sent. */
+
+import { ask, bySubject, h, icon, reasonChips } from './kit.js';
+import { Screen } from './motion.js';
+import { textsFor } from './texts.js';
+import { readState, Sync } from './sync.js';
+import { openBig } from './big.js';
+import { buildChoose } from './choose.js';
+import { buildVerdict } from './verdict.js';
+
+const BUILDERS = { choose: buildChoose, verdict: buildVerdict };
+
+const EMPTY = { choices: {}, approved: {}, reasons: {}, marks: {}, flags: {}, note: '', step: 1 };
+
+/** The choices of the person, every change saved. Everything on the page reads them from here. */
+class Choices {
+  constructor(draft, onChange) {
+    this.load(draft);
+    this.onChange = onChange;
+  }
+
+  load(draft) {
+    Object.assign(this, JSON.parse(JSON.stringify(EMPTY)));
+    for (const name of Object.keys(EMPTY)) if (draft && draft[name] !== undefined) this[name] = draft[name];
+  }
+
+  asDraft() {
+    return Object.fromEntries(Object.keys(EMPTY).map((name) => [name, this[name]]));
+  }
+
+  get(id) { return this.choices[id] || null; }
+
+  set(id, value) {
+    if (value) this.choices[id] = value; else delete this.choices[id];
+    if (value !== 'reject') delete this.reasons[id];
+    if (value !== 'almost') delete this.marks[id];
+    if (value !== 'like') delete this.approved[id];
+    this.onChange();
+  }
+
+  setReasons(id, chosen) {
+    if (chosen.length) this.reasons[id] = [...chosen]; else delete this.reasons[id];
+    this.onChange();
+  }
+
+  setMarks(id, marks) {
+    this.marks[id] = marks;
+    this.onChange();
+  }
+
+  flagsOf(id) { return this.flags[id] || {}; }
+
+  setFlag(id, frame, note) {
+    const flags = { ...this.flagsOf(id) };
+    if (note === undefined) delete flags[frame]; else flags[frame] = note;
+    if (Object.keys(flags).length) this.flags[id] = flags; else delete this.flags[id];
+    this.onChange();
+  }
+
+  clear() {
+    this.load(null);
+    this.onChange();
+  }
+}
+
+/** What is sent: one entry for every item something was said about, and the note. */
+function answersOf(page) {
+  const { choices, items } = page;
+  const entries = [];
+  for (const { id } of items) {
+    const entry = { id };
+    const choice = choices.get(id);
+    if (choice) entry.choice = choice === 'approve' ? 'like' : choice;
+    if (choice === 'approve' || (choice === 'like' && choices.approved[id] && page.approving)) entry.approved = true;
+    if (choice === 'reject' && choices.reasons[id]) entry.reasons = choices.reasons[id];
+    if (choice === 'almost' && choices.marks[id]) entry.almost = choices.marks[id];
+    const flags = Object.entries(choices.flagsOf(id)).map(([frame, note]) => ({ frame: Number(frame), ...(note ? { note } : {}) }));
+    if (flags.length) entry.frames = flags.sort((one, other) => one.frame - other.frame);
+    if (Object.keys(entry).length > 1) entries.push(entry);
+  }
+  const answers = { round: page.data.round.round, kind: page.data.round.kind, items: entries };
+  if (choices.note.trim()) answers.note = choices.note.trim();
+  return answers;
+}
+
+function head(page) {
+  const { words, data } = page;
+  const { round } = data;
+  const source = round.source || {};
+  const origins = round.items.map((item) => item.origin || {});
+  const all = (name) => [...new Set(origins.flatMap((origin) => origin[name] || []))];
+  const rows = [
+    [words.label, [round.round, round.label].filter(Boolean).join(' · ')],
+    [words.family, round.family],
+    [words.made, new Date(round.created).toLocaleString(data.language || undefined)],
+    [words.source, source.path],
+    [words.command, (source.run || []).join(' ')],
+    [words.commit, (source.commit || '').slice(0, 12)],
+    [words.uncommitted, (round.uncommitted || []).join(', ')],
+    [words.models, all('models').join(', ')],
+    [words.prompt, all('prompt').slice(0, 1).join('')],
+    [words.comfyui, all('comfyui').join(', ')],
+  ].filter(([, value]) => value);
+  return h('header', {},
+    h('p', { class: 'kline' }, ['KeepCool', data.project, round.round].filter(Boolean).join(' · ')),
+    h('h1', {}, data.title),
+    h('p', { class: 'lead' }, data.lead || (round.kind === 'verdict' ? words.leadVerdict : words.leadChoose)),
+    (round.uncommitted || []).length ? h('p', { class: 'uncommitted' }, icon('warn'), words.uncommittedLine) : '',
+    h('details', { class: 'det' }, h('summary', {}, words.roundDetails),
+      h('dl', {}, rows.map(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])),
+      h('button', { class: 'linkbtn', type: 'button', onclick: async () => {
+        if (await ask(words.resetAsk, { yes: words.resetYes, no: words.cancel })) { page.choices.clear(); page.rebuild(); }
+      } }, words.reset)));
+}
+
+/** The versions that were redone before the person saw them: closed, never gone. */
+export function redoneSection(page) {
+  const list = page.data.redone || [];
+  if (!list.length) return '';
+  return h('details', { class: 'dis' }, h('summary', {}, page.words.redone(list.length)),
+    h('div', { class: 'redone' }, list.map((entry) => {
+      const screen = new Screen({ ...entry, full: entry.title || entry.subject });
+      screen.fit(96, 132);
+      return h('div', { class: 'rif' }, h('div', { class: 'th' }, screen.element),
+        h('div', {}, h('b', {}, entry.title || entry.subject), h('span', {}, entry.why), entry.how ? h('span', { class: 'mut' }, entry.how) : ''));
+    })));
+}
+
+export function noteField(page) {
+  const { words, choices } = page;
+  const field = h('textarea', { id: 'note', placeholder: words.noteHint, oninput: () => { choices.note = field.value; page.saved(); } });
+  field.value = choices.note;
+  return [h('label', { class: 'fl', for: 'note' }, words.note), field];
+}
+
+/** The automatic checks that did not pass on an item. */
+export const checksOf = (page, id) => (page.data.checks || {})[id] || [];
+
+function bar(page) {
+  const { words } = page;
+  page.count = h('div', { class: 'bar-count', 'aria-live': 'polite' });
+  page.status = h('div', { class: 'bar-status', role: 'status' });
+  page.actions = h('div', { class: 'bar-actions' });
+  page.onStatus = (what) => {
+    page.status.textContent = what === 'saving' ? '' : words[what];
+    page.status.classList.toggle('bad', what === 'notSaved');
+  };
+  return h('footer', { class: 'bar' }, h('div', { class: 'bar-in' }, h('div', { class: 'bar-text' }, page.count, page.status), page.actions));
+}
+
+/** Sends, after a question: there is no way back from it. */
+async function send(page) {
+  const { words } = page;
+  if (!await ask(words.sendAsk, { lines: [page.count.textContent], yes: words.send, no: words.cancel })) return;
+  for (const button of page.actions.querySelectorAll('button')) button.disabled = true;
+  const done = await page.sync.submit(answersOf(page));
+  if (done === true) return;
+  page.refresh();
+  ask(words.sendFailed, { lines: [typeof done === 'string' ? done : ''], yes: words.ok });
+}
+
+/** After the sending: what was sent, and nothing else to do. */
+function sentView(page, state, here) {
+  const { words, items } = page;
+  const answers = state.answers || { items: [] };
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const groups = { approved: [], like: [], almost: [], reject: [], none: [] };
+  for (const entry of answers.items || []) if (byId.has(entry.id)) groups[entry.approved ? 'approved' : entry.choice || 'none'].push(entry);
+  const chips = new Map(page.chips.map(({ code, name }) => [code, name]));
+  const sections = Object.entries(groups).filter(([, list]) => list.length).map(([name, list]) => h('section', { class: 'subj', 'data-group': name },
+    h('header', {}, h('h2', {}, words.groups[name]), h('small', {}, String(list.length))),
+    h('div', { class: 'sentgrid' }, list.map((entry) => {
+      const item = byId.get(entry.id);
+      const screen = new Screen(item);
+      screen.fit(96, 96);
+      const said = [...(entry.reasons || (entry.almost && entry.almost.reasons) || []).map((code) => chips.get(code) || code), entry.almost && entry.almost.text,
+        ...(entry.frames || []).map((frame) => words.frameMarked(frame.frame + 1) + (frame.note ? `: ${frame.note}` : ''))].filter(Boolean);
+      return h('div', { class: 'rif' }, h('div', { class: 'th' }, item.type === 'audio' ? icon('sound') : screen.element),
+        h('div', {}, h('b', {}, item.full), said.map((line) => h('span', { class: 'mut' }, line))));
+    }))));
+  const note = answers.note ? [h('h2', { class: 'fl' }, words.note), h('p', { class: 'quote' }, answers.note)] : [];
+  return h('div', { class: 'page' },
+    h('header', {}, h('p', { class: 'kline' }, ['KeepCool', page.data.project, page.data.round.round].filter(Boolean).join(' · ')), h('h1', {}, page.data.title)),
+    h('div', { class: 'sentbanner', role: 'status' }, h('b', {}, words.sentTitle + '.'), ' ', here ? words.sentLead : words.sentOther),
+    sections.length ? sections : h('p', { class: 'empty' }, note.length ? words.noChoices : words.nothingSent), note);
+}
+
+function messageView(title, lead, words) {
+  return h('div', { class: 'page' }, h('h1', {}, title), h('p', { class: 'lead' }, lead),
+    h('button', { class: 'btn', type: 'button', onclick: () => location.reload() }, words.reload));
+}
+
+async function start() {
+  let data, state;
+  try {
+    [data, state] = await Promise.all([fetch('data.json', { cache: 'no-store' }).then((response) => response.json()), readState()]);
+  } catch (unreachable) {
+    const words = textsFor(navigator.language);
+    document.body.replaceChildren(messageView('KeepCool', words.noServer, words));
+    return;
+  }
+  const words = textsFor(data.language);
+  document.documentElement.lang = data.language || 'en';
+  document.title = `${data.title} · KeepCool`;
+  const subjects = bySubject(data.round.items, words);
+  const page = { data, words, subjects, items: data.round.items, chips: reasonChips(data, words), approving: false };
+
+  const showClosed = (closed, here) => {
+    for (const layer of document.querySelectorAll('.ov,.scrim')) layer.remove();
+    document.body.classList.remove('lock');
+    if (closed.state === 'sent') document.body.replaceChildren(sentView(page, closed, here));
+    else document.body.replaceChildren(messageView(words[`${closed.state}Title`], words[`${closed.state}Lead`], words));
+    window.scrollTo(0, 0);
+  };
+  if (state.state !== 'open') { showClosed(state, false); return; }
+
+  const footer = bar(page);
+  page.sync = new Sync(state, {
+    onStatus: page.onStatus,
+    onClosed: showClosed,
+    onNewer: (draft) => { page.choices.load(draft); page.rebuild(); },
+  });
+  page.choices = new Choices(page.sync.draft, () => { page.saved(); page.refresh(); });
+  page.saved = () => page.sync.save(page.choices.asDraft());
+  page.send = () => send(page);
+  page.big = (item, options = {}) => openBig({
+    items: options.items || [item], index: options.items ? options.items.indexOf(item) : 0, frame: options.frame, draw: options.draw,
+    page: {
+      words, chips: page.chips, places: data.places, verdicts: page.verdicts,
+      get: (id) => page.choices.get(id), set: (id, value) => page.choices.set(id, value),
+      reasons: (id) => page.choices.reasons[id] || [], setReasons: (id, chosen) => page.choices.setReasons(id, chosen),
+      marks: (id) => page.choices.marks[id], setMarks: (id, marks) => page.choices.setMarks(id, marks),
+      flags: (id) => page.choices.flagsOf(id), setFlag: (id, frame, note) => page.choices.setFlag(id, frame, note),
+      onClose: options.onClose,
+    },
+  });
+  page.rebuild = () => {
+    const top = window.scrollY;
+    const main = h('main', { class: 'work' });
+    document.body.replaceChildren(h('div', { class: 'page' }, head(page), main), footer);
+    BUILDERS[data.round.kind](page, main);
+    page.refresh();
+    window.scrollTo(0, top);
+  };
+  page.rebuild();
+}
+
+start();

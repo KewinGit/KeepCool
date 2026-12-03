@@ -43,6 +43,17 @@ SAMPLES = {
         "uncommitted": [],
         "items": [{"id": "red-potion-1", "type": "image", "subject": "red-potion", "file": "images/red-potion-1.png"}],
     },
+    "view": {
+        "title": "Potions, round 2",
+        "lead": "Which ones to keep?",
+        "project": "game",
+        "language": "en",
+        "round": {"round": "potions-02", "kind": "choose", "items": []},
+        "reasons": ["dull glass"],
+        "places": {"red-potion-1": {"file": "places/red-potion-1.png"}},
+        "checks": {"red-potion-1": [{"text": "two objects"}]},
+        "redone": [{"subject": "red-potion", "file": "images/old.png", "why": "two objects"}],
+    },
     "votes": {
         "round": "potions-02",
         "kind": "choose",

@@ -1,0 +1,164 @@
+"""From the answers of a page to the votes of a round, in the project.
+
+The votes of a round are one file, keepcool/votes/<round>.json, that goes into git. It has every item of
+the round with what the person said of it, which may be nothing, and where the item came from, because
+the round itself is not in git and may be cleaned away. An item is:
+
+    {"id": ..., "type": ..., "subject": ..., "choice": "like" | "reject" | "almost", "approved": true,
+     "reasons": [...], "almost": {"marks": [...], "text": ..., "reasons": [...], "frame": ...},
+     "frames": [{"frame": ..., "note": ...}], "thumbnail": "<round>/<id>.png", "origin": {...}}
+
+with only the fields that say something. The "hypotheses" on the rejects are written later, by Claude,
+and stay apart from what the person said.
+
+Of each reject a small picture is kept next to the votes, unless keepcool.json says "thumbnails": false.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from . import formats, rounds
+
+CHOICES = ("like", "reject", "almost")
+LONGEST_TEXT = 4000
+
+
+class VotesError(ValueError):
+    """The answers are not those of this round, or not written as a page writes them."""
+
+
+def write(project: "str | Path", folder: "str | Path", answers_file: "str | Path | None" = None) -> Path:
+    """Writes the votes of a round from its answers. FileExistsError if the round has been voted already."""
+    project, folder = Path(project).resolve(), Path(folder).resolve()
+    document = rounds.read(folder)
+    received = formats.read(answers_file or folder / "answers.json", "answers")
+    said = _checked(received["answers"], document)
+    target = project / "keepcool" / "votes" / f"{document['round']}.json"
+    if target.exists():
+        raise FileExistsError(f"{target}: this round has been voted already.")
+    votes: dict = {"round": document["round"], "kind": document["kind"], "family": document["family"], "sent": received["sent"]}
+    if received["answers"].get("note"):
+        votes["note"] = received["answers"]["note"]
+    votes["items"] = []
+    for item in document["items"]:
+        entry = {name: item[name] for name in ("id", "type", "subject", "title") if name in item}
+        entry.update(said.get(item["id"], {}))
+        if entry.get("choice") == "reject" and _wants_thumbnails(project):
+            frames = entry.get("frames", [])
+            small = rounds.thumbnail(folder, item, frames[0]["frame"] if frames else 0)
+            if small:
+                path = target.with_suffix("") / f"{item['id']}.png"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(small)
+                entry["thumbnail"] = path.relative_to(target.parent).as_posix()
+        if item.get("origin"):
+            entry["origin"] = item["origin"]
+        votes["items"].append(entry)
+    votes["hypotheses"] = []
+    formats.create(target, "votes", votes)
+    return target
+
+
+def _wants_thumbnails(project: Path) -> bool:
+    path = project / "keepcool" / "keepcool.json"
+    return not path.is_file() or formats.read(path, "config").get("thumbnails", True)
+
+
+def _checked(answers: dict, document: dict) -> "dict[str, dict]":
+    """What was said of each item, by id. Anything a page would not have written is refused."""
+    if answers.get("round") != document["round"]:
+        raise VotesError(f"these are the answers of the round {answers.get('round')!r}, not of {document['round']!r}.")
+    known = {item["id"]: item for item in document["items"]}
+    entries = answers.get("items")
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        raise VotesError('"items" must be a list of objects.')
+    if not isinstance(answers.get("note", ""), str):
+        raise VotesError('"note" must be a text.')
+    said: "dict[str, dict]" = {}
+    for entry in entries:
+        identifier = entry.get("id")
+        if not isinstance(identifier, str) or identifier not in known:
+            raise VotesError(f"the round has no item {identifier!r}.")
+        if identifier in said:
+            raise VotesError(f"there are two answers about {identifier!r}.")
+        try:
+            said[identifier] = _entry(entry, known[identifier])
+        except VotesError as error:
+            raise VotesError(f"{identifier}: {error}") from None
+    return said
+
+
+def _entry(entry: dict, item: dict) -> dict:
+    """What was said of one item, with only the fields that say something."""
+    kept: dict = {}
+    choice = entry.get("choice")
+    if choice is not None:
+        if choice not in CHOICES:
+            raise VotesError(f"{choice!r} is not a choice")
+        kept["choice"] = choice
+    if entry.get("approved"):
+        if entry["approved"] is not True or choice != "like":
+            raise VotesError("only what is liked can be approved")
+        kept["approved"] = True
+    if entry.get("reasons"):
+        kept["reasons"] = _texts(entry["reasons"])
+    if entry.get("almost") is not None:
+        kept["almost"] = _almost(entry["almost"], item)
+    if entry.get("frames"):
+        kept["frames"] = [_frame(flag, item) for flag in _objects(entry["frames"])]
+    return kept
+
+
+def _almost(almost: Any, item: dict) -> dict:
+    """The marks drawn on an item that is almost right. Places go from 0 to 1 across the picture."""
+    if not isinstance(almost, dict):
+        raise VotesError('"almost" must be an object')
+    marks = []
+    for mark in _objects(almost.get("marks", [])):
+        places: "dict[str, Any]" = {name: mark.get(name) for name in ("x0", "y0", "x1", "y1")}
+        if mark.get("type") not in ("rectangle", "line") or not all(type(place) in (int, float) and 0 <= place <= 1 for place in places.values()):
+            raise VotesError("a mark is a rectangle or a line inside the picture")
+        marks.append({"type": mark["type"], **places})
+    kept: dict = {"marks": marks}
+    if almost.get("text"):
+        kept["text"] = _text(almost["text"])
+    if almost.get("reasons"):
+        kept["reasons"] = _texts(almost["reasons"])
+    if almost.get("frame") is not None:
+        kept["frame"] = _position(almost["frame"], item)
+    return kept
+
+
+def _frame(flag: dict, item: dict) -> dict:
+    kept: dict = {"frame": _position(flag.get("frame"), item)}
+    if flag.get("note"):
+        kept["note"] = _text(flag["note"])
+    return kept
+
+
+def _position(value: Any, item: dict) -> int:
+    if type(value) is not int or not 0 <= value < len(item.get("frames", [])):
+        raise VotesError(f"it has no frame {value!r}")
+    return value
+
+
+def _objects(value: Any) -> "list[dict]":
+    if not isinstance(value, list) or not all(isinstance(element, dict) for element in value):
+        raise VotesError("expected a list of objects")
+    return value
+
+
+def _texts(value: Any) -> "list[str]":
+    if not isinstance(value, list):
+        raise VotesError("expected a list of texts")
+    return [_text(element) for element in value]
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > LONGEST_TEXT:
+        raise VotesError(f"expected a text of at most {LONGEST_TEXT} characters")
+    return value

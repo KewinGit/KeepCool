@@ -1,0 +1,444 @@
+"""The pages as a person uses them, in a real browser, on a phone (390 pixels) and on a desk (1440).
+
+Needs Playwright with its Chromium; without it these tests are skipped.
+"""
+
+import re
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+
+from keepcool import formats, pages, rounds, votes
+from keepcool.pageserver import PageServer
+
+from .pictures_for_tests import BLUE, GREEN, RED, png, wav
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None  # type: ignore[assignment]
+
+PHONE = {"viewport": {"width": 390, "height": 844}, "has_touch": True}
+DESK = {"viewport": {"width": 1440, "height": 900}}
+SIZES = (("phone", PHONE), ("desk", DESK))
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is not installed")
+class Case(unittest.TestCase):
+    kind = "choose"
+    playwright: Any
+    browser: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        assert sync_playwright is not None
+        cls.playwright = sync_playwright().start()
+        cls.addClassCleanup(cls.playwright.stop)
+        try:
+            cls.browser = cls.playwright.chromium.launch()
+        except Exception as error:  # the library is there, the browser is not
+            raise unittest.SkipTest(f"no browser: {error}") from None
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.project = self.root / "garden"
+        art = self.project / "art"
+        art.mkdir(parents=True)
+        items = []
+        for subject, colour in (("red-flower", RED), ("blue-flower", BLUE)):
+            for number in (1, 2, 3):
+                name = f"{subject}-{number}.png"
+                (art / name).write_bytes(png(colour, 16, 16))
+                items.append({"file": name, "subject": subject, "origin": {"seed": number * 11}})
+        for name, colour in (("s1.png", RED), ("s2.png", GREEN), ("s3.png", BLUE)):
+            (art / name).write_bytes(png(colour, 20, 30))
+        items.append({"id": "sway", "subject": "sway", "frames": [{"file": f"s{i}.png", "ms": 40} for i in (1, 2, 3)]})
+        (art / "rustle.wav").write_bytes(wav())
+        items.append({"file": "rustle.wav", "subject": "rustle"})
+        formats.write(art / "sources.json", "sources", {"items": items})
+        self.configure()
+        self.folder = rounds.create(self.project, kind=self.kind, source={"folder": "art"}, family="plants")
+        self.build()
+        self.answers = self.folder / "answers.json"
+        self.server = PageServer(page_dir=self.folder, title="Garden plants", kind=self.kind, project=self.project, answers=self.answers, home=self.root / "home")
+        self.server.start()
+        thread = threading.Thread(target=self.server.serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(self.server.stop)
+        self.problems: "list[str]" = []
+        self.addCleanup(self.no_problems)
+
+    def configure(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"language": "en", "reasons": ["bent stem"]}})
+
+    def build(self) -> None:
+        pages.build(self.project, self.folder, title="Garden plants", checks={"sway": [{"text": "The stem jumps", "frame": 2}]}, redone=[{"subject": "Red flower", "file": "images/red-flower-1.png", "why": "two objects"}])
+
+    def open(self, size: dict = DESK) -> Any:
+        """The page in a browser of its own. Anything the browser complains about fails the test."""
+        context = self.browser.new_context(**size)
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        page.on("console", lambda message: self.problems.append(message.text) if message.type in ("error", "warning") else None)
+        page.on("pageerror", lambda error: self.problems.append(str(error)))
+        page.on("request", lambda request: self.problems.append(request.url) if not request.url.startswith((self.server.url, "data:", "blob:")) else None)
+        page.goto(self.server.url)
+        page.wait_for_selector(".bar-actions .btn, .sentbanner")
+        return page
+
+    def no_problems(self) -> None:
+        # Reading a canvas over and over is what the tests do, not the page.
+        problems = [problem for problem in self.problems if "willReadFrequently" not in problem]
+        self.assertEqual(problems, [], "the browser complained")
+
+    def saved(self, page: Any) -> None:
+        page.locator(".bar-status", has_text="Draft saved").wait_for()
+
+    def send(self, page: Any, button: str) -> dict:
+        page.locator(".bar-actions .btn", has_text=button).click()
+        page.locator(".sheet .primary").click()
+        page.wait_for_selector(".sentbanner")
+        return formats.read(self.answers, "answers")["answers"]
+
+    def said(self, answers: dict) -> "dict[str, dict]":
+        return {entry["id"]: {name: value for name, value in entry.items() if name != "id"} for entry in answers["items"]}
+
+    def draw(self, page: Any) -> None:
+        box = page.locator(".media .ink").bounding_box()
+        page.mouse.move(box["x"] + box["width"] * 0.25, box["y"] + box["height"] * 0.25)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.75, box["y"] + box["height"] * 0.5, steps=3)
+        page.mouse.up()
+
+    def no_sideways_scroll(self, page: Any) -> None:
+        self.assertFalse(page.evaluate("document.documentElement.scrollWidth > innerWidth"), "the page is wider than the screen")
+
+
+class Choose(Case):
+    def test_a_whole_round_from_the_first_tap_to_the_votes(self) -> None:
+        for name, size in SIZES:
+            with self.subTest(name):
+                if name != SIZES[0][0]:  # a sent page is over: a new round for the second size
+                    self.doCleanups()
+                    self.setUp()
+                page = self.open(size)
+                self.no_sideways_scroll(page)
+
+                def tile(identifier: str) -> Any:
+                    return page.locator(f'.tile[data-id="{identifier}"]')
+
+                tile("red-flower-1").locator(".pic").click()
+                tile("red-flower-2").locator(".pic").click()
+                tile("red-flower-2").locator(".pic").click()
+                page.locator(".reasons .chip", has_text="out of style").click()
+                page.locator(".reasons .chip", has_text="bent stem").click()
+                for _ in range(3):
+                    tile("red-flower-3").locator(".pic").click()
+                tile("blue-flower-1").locator(".pic").click()
+                tile("blue-flower-2").locator(".pen").click()
+                self.draw(page)
+                page.locator(".drawbar input").fill("stem too long")
+                page.locator(".drawbar .chip", has_text="shadow").click()
+                self.no_sideways_scroll(page)
+                page.locator(".drawbar .primary").click()
+                self.assertEqual(page.locator(".bar-count").text_content(), "2 liked · 1 rejected · 1 almost")
+                self.assertEqual(tile("red-flower-2").locator(".rmark").text_content(), "2 reasons")
+                page.locator("#note").fill("brighter, please")
+                page.locator(".bar-actions .primary").click()
+                self.assertEqual(page.locator(".pic.wide:visible").count(), 2)
+                self.no_sideways_scroll(page)
+                page.locator(".pic.wide").first.click()
+                answers = self.send(page, "1 approved")
+                said = self.said(answers)
+                self.assertEqual(set(said), {"red-flower-1", "red-flower-2", "blue-flower-1", "blue-flower-2"})
+                self.assertEqual(said["red-flower-1"], {"choice": "like", "approved": True})
+                self.assertEqual(said["red-flower-2"], {"choice": "reject", "reasons": ["style", "bent stem"]})
+                self.assertEqual(said["blue-flower-1"], {"choice": "like"})
+                almost = said["blue-flower-2"]["almost"]
+                self.assertEqual((said["blue-flower-2"]["choice"], almost["text"], almost["reasons"]), ("almost", "stem too long", ["shadow"]))
+                self.assertEqual([(mark["type"], round(mark["x0"], 1), round(mark["y1"], 1)) for mark in almost["marks"]], [("rectangle", 0.2, 0.5)])
+                self.assertEqual(answers["note"], "brighter, please")
+                self.no_sideways_scroll(page)
+                written = formats.read(votes.write(self.project, self.folder), "votes")
+                self.assertEqual([item["id"] for item in written["items"] if item.get("approved")], ["red-flower-1"])
+
+    def test_sending_without_approving_approves_nothing_even_if_something_had_been_picked(self) -> None:
+        page = self.open()
+        page.locator(".pic").first.click()
+        page.locator(".bar-actions .primary").click()
+        page.locator(".pic.wide").first.click()
+        page.locator(".bar-actions .btn", has_text="Back").click()
+        self.assertEqual(self.said(self.send(page, "Send as it is")), {"red-flower-1": {"choice": "like"}})
+
+    def test_what_is_no_longer_liked_is_no_longer_approved(self) -> None:
+        page = self.open()
+        page.locator(".pic").nth(0).click()
+        page.locator(".pic").nth(1).click()
+        page.locator(".bar-actions .primary").click()
+        page.locator(".pic.wide").first.click()
+        page.locator(".bar-actions .btn", has_text="Back").click()
+        page.locator(".pic:visible").nth(0).click()
+        page.locator(".pic:visible").nth(0).click()
+        page.locator(".pic:visible").nth(0).click()
+        page.locator(".bar-actions .primary").click()
+        self.assertEqual(page.locator(".bar-count").text_content(), "0 approved of the 2 you like")
+
+    def test_a_draft_begun_in_a_browser_is_found_in_another(self) -> None:
+        first = self.open(PHONE)
+        first.locator(".pic").nth(0).click()
+        first.locator("#note").fill("from the phone")
+        self.saved(first)
+        second = self.open(DESK)
+        self.assertEqual(second.locator(".bar-count").text_content(), "1 liked · 0 rejected · 0 almost")
+        self.assertEqual(second.locator("#note").input_value(), "from the phone")
+        second.locator(".pic").nth(1).click()
+        self.saved(second)
+        first.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        first.locator(".bar-count", has_text="2 liked").wait_for()
+
+    def test_a_draft_survives_a_reload_even_if_the_server_did_not_get_it(self) -> None:
+        page = self.open()
+        real_change, refusing = self.server.change, [True]
+        self.server.change = lambda what, body: (500, {"error": "not now"}) if refusing else real_change(what, body)  # type: ignore[method-assign]
+        page.locator(".pic").nth(0).click()
+        page.locator(".bar-status", has_text="trying again").wait_for()
+        page.reload()
+        page.wait_for_selector(".bar-actions .btn")
+        self.assertEqual(page.locator(".bar-count").text_content(), "1 liked · 0 rejected · 0 almost")
+        self.assertFalse(self.server.draft_file.exists())
+        refusing.clear()
+        self.saved(page)
+        self.problems.clear()  # the browser says, rightly, that requests failed
+        self.assertEqual(formats.read(self.server.draft_file, "draft")["draft"]["choices"], {"red-flower-1": "like"})
+
+    def test_a_page_sent_from_elsewhere_shows_what_was_sent(self) -> None:
+        late = self.open()
+        self.server.change("submit", {"code": self.server.code, "answers": {"round": "plants-01", "kind": "choose", "items": [{"id": "sway", "choice": "reject", "reasons": ["bent stem"]}], "note": "no"}})
+        late.locator(".pic").first.click()
+        late.wait_for_selector(".sentbanner")
+        self.problems.clear()  # the refused draft
+        self.assertIn("already been sent", late.locator(".sentbanner").text_content())
+        self.assertEqual(late.locator("[data-group=reject] .rif b").all_text_contents(), ["Sway"])
+        self.assertIn("bent stem", late.locator("[data-group=reject]").text_content())
+        self.assertEqual(late.locator(".bar-actions").count(), 0)
+        again = self.open(PHONE)
+        self.assertEqual(again.locator(".quote").text_content(), "no")
+
+    def test_an_expired_page_says_so(self) -> None:
+        page = self.open()
+        self.server.change("cancel", {"code": self.server.code})
+        page.locator(".pic").first.click()
+        page.wait_for_selector("text=This page was closed")
+        self.problems.clear()
+        self.assertEqual(page.locator(".pic").count(), 0)
+
+    def test_the_large_view_goes_through_the_tries_and_judges(self) -> None:
+        page = self.open()
+        page.locator(".exp").first.click()
+        self.assertEqual(page.locator(".big-title small").text_content(), "seed 11 · 1 of 3")
+        self.assertEqual(page.locator(".tabs button").all_text_contents(), ["Large", "Real size"])
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("ArrowRight")
+        page.locator(".verd [data-v=reject]").click()
+        page.locator(".bigreasons .chip", has_text="colours").click()
+        page.locator(".tabs button", has_text="Real size").click()
+        page.wait_for_selector("text=Real size: 16 × 16 px")
+        self.assertEqual(page.locator(".stage .screen").evaluate("e => [e.offsetWidth, e.offsetHeight]"), [16, 16])
+        page.keyboard.press("Escape")
+        self.assertEqual(page.locator(".ov").count(), 0)
+        self.assertEqual(self.said(self.send(page, "Send as it is")), {"red-flower-3": {"choice": "reject", "reasons": ["colours"]}})
+
+    def test_holding_a_picture_enlarges_it_and_judges_nothing(self) -> None:
+        page = self.open(PHONE)
+        box = page.locator(".pic").first.bounding_box()
+        client = page.context.new_cdp_session(page)
+        spot = [{"x": box["x"] + 60, "y": box["y"] + 100}]
+        client.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": spot})
+        page.wait_for_selector(".ov")
+        client.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.wait_for_timeout(600)
+        self.assertEqual((page.locator(".ov").count(), page.locator(".tile[data-v]").count()), (1, 0))
+
+    def test_pixels_stay_square_and_large_pictures_fit(self) -> None:
+        page = self.open()
+        page.locator(".pic canvas.px").first.wait_for()
+        width, natural, sharp = page.locator(".pic canvas").first.evaluate("e => [e.offsetWidth, e.width, getComputedStyle(e).imageRendering]")
+        self.assertEqual((width % natural, natural, sharp), (0, 16, "pixelated"))
+        self.assertGreater(width, natural * 4)
+
+    def test_the_choices_can_be_cleared(self) -> None:
+        page = self.open()
+        page.locator(".pic").first.click()
+        page.locator("details.det summary").click()
+        page.locator("details.det .linkbtn").click()
+        page.locator(".sheet .primary").click()
+        page.locator(".bar-count", has_text="0 liked").wait_for()
+        self.assertEqual(page.locator(".tile[data-v]").count(), 0)
+
+    def test_a_click_by_mistake_on_send_can_be_taken_back(self) -> None:
+        page = self.open()
+        page.locator(".bar-actions .btn", has_text="Send as it is").click()
+        page.locator(".sheet .btn", has_text="Cancel").click()
+        self.assertFalse(self.answers.exists())
+        self.assertEqual(page.locator(".sheet").count(), 0)
+
+    def test_names_of_the_project_are_never_taken_for_markup(self) -> None:
+        document = formats.read(self.folder / "data.json", "view")
+        document["title"] = document["round"]["items"][0]["title"] = "<img src=x onerror=document.title='broken'>"
+        formats.write(self.folder / "data.json", "view", document)
+        page = self.open()
+        self.assertEqual(page.locator("h1").text_content(), document["title"])
+        self.assertNotEqual(page.title(), "broken")
+
+
+class Italian(Case):
+    def configure(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"language": "it"}})
+
+    def test_the_page_speaks_the_language_of_the_project(self) -> None:
+        page = self.open()
+        self.assertEqual(page.locator(".bar-actions .primary").text_content(), "Avanti: approva")
+        self.assertEqual(page.evaluate("document.documentElement.lang"), "it")
+
+
+class Verdict(Case):
+    kind = "verdict"
+
+    def test_a_whole_round_from_the_first_tap_to_the_votes(self) -> None:
+        for name, size in SIZES:
+            with self.subTest(name):
+                if name != SIZES[0][0]:
+                    self.doCleanups()
+                    self.setUp()
+                page = self.open(size)
+                self.no_sideways_scroll(page)
+
+                def card(identifier: str) -> Any:
+                    return page.locator(f'.card[data-id="{identifier}"]')
+
+                card("red-flower-1").locator("[data-a=approve]").click()
+                card("red-flower-2").locator("[data-a=reject]").click()
+                card("red-flower-2").locator(".chip", has_text="background").click()
+                card("sway").locator(".chk").click()
+                card("sway").locator(".fr").nth(2).click()
+                card("sway").locator(".flagnote input").fill("it jumps here")
+                self.no_sideways_scroll(page)
+                card("sway").locator("[data-a=inspect]").click()
+                page.locator(".pb .btn").nth(1).click()  # pause
+                while page.locator(".info b").text_content() != "Frame 2 of 3":
+                    page.locator(".pb .btn").nth(2).click()
+                page.locator(".flagbtn").click()
+                self.no_sideways_scroll(page)
+                page.locator(".verd [data-v=almost]").click()
+                self.draw(page)
+                page.locator(".drawbar .primary").click()
+                page.keyboard.press("Escape")
+                self.assertEqual(page.locator(".bar-count").text_content(), "1 approved · 1 rejected · 1 almost · 5 to see")
+                said = self.said(self.send(page, "Send"))
+                self.assertEqual(said["red-flower-1"], {"choice": "like", "approved": True})
+                self.assertEqual(said["red-flower-2"], {"choice": "reject", "reasons": ["background"]})
+                self.assertEqual(said["sway"]["frames"], [{"frame": 1}, {"frame": 2, "note": "it jumps here"}])
+                self.assertEqual((said["sway"]["choice"], said["sway"]["almost"]["frame"], len(said["sway"]["almost"]["marks"])), ("almost", 1, 1))
+                self.assertEqual(len(said), 3)
+                written = formats.read(votes.write(self.project, self.folder), "votes")
+                self.assertEqual([item["id"] for item in written["items"] if item.get("approved")], ["red-flower-1"])
+
+    def test_all_good_approves_the_rest_after_a_question(self) -> None:
+        page = self.open()
+        page.locator('.card[data-id="red-flower-2"] [data-a=reject]').click()
+        page.locator(".vgo").click()
+        self.assertIn("all 7", page.locator(".dlgmsg").text_content())
+        self.assertIn("1 of them", page.locator(".dlgline").text_content())
+        page.locator(".sheet .btn", has_text="Cancel").click()
+        self.assertEqual(page.locator(".card[data-v=approve]").count(), 0)
+        page.locator(".vgo").click()
+        page.locator(".sheet .primary").click()
+        self.assertEqual(page.locator(".card[data-v=approve]").count(), 7)
+        said = self.said(self.send(page, "Send"))
+        self.assertEqual(sorted(identifier for identifier, entry in said.items() if entry.get("approved")), ["blue-flower-1", "blue-flower-2", "blue-flower-3", "red-flower-1", "red-flower-3", "rustle", "sway"])
+        self.assertEqual(said["red-flower-2"], {"choice": "reject"})
+
+    def test_a_note_that_says_all_is_well_approves_nothing(self) -> None:
+        page = self.open()
+        page.locator("#note").fill("all good")
+        answers = self.send(page, "Send")
+        self.assertEqual((answers["items"], answers["note"]), ([], "all good"))
+
+    def test_what_moves_moves_and_stops_when_touched(self) -> None:
+        page = self.open()
+        card = page.locator('.card[data-id="sway"]')
+        card.scroll_into_view_if_needed()
+        pixel = "e => [...e.getContext('2d').getImageData(10, 10, 1, 1).data].join()"
+        canvas = card.locator(".play canvas").first
+        card.locator(".play canvas.px").first.wait_for()
+        seen = set()
+        for _ in range(60):
+            seen.add(canvas.evaluate(pixel))
+            page.wait_for_timeout(15)
+        self.assertEqual(seen, {"255,0,0,255", "0,255,0,255", "0,0,255,255"})
+        card.locator(".play").click()
+        now = canvas.evaluate(pixel)
+        page.wait_for_timeout(200)
+        self.assertEqual(canvas.evaluate(pixel), now)
+
+    def test_frames_one_by_one_and_slowly(self) -> None:
+        page = self.open()
+        page.locator('.card[data-id="sway"] [data-a=inspect]').click()
+        buttons = page.locator(".pb .btn")
+        buttons.nth(2).click()
+        before = page.locator(".info b").text_content()
+        page.wait_for_timeout(200)
+        self.assertEqual(page.locator(".info b").text_content(), before, "a step stops the motion")
+        self.assertEqual(page.locator(".trio figcaption").count(), 3)
+        buttons.nth(0).click()
+        self.assertNotEqual(page.locator(".info b").text_content(), before)
+        self.assertIn("40 ms", page.locator(".info").text_content())
+        buttons.nth(5).click()
+        self.assertEqual([button.get_attribute("aria-pressed") for button in buttons.all()[3:]], ["false", "false", "true"])
+
+
+class Build(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name).resolve() / "garden"
+        (self.project / "art").mkdir(parents=True)
+        (self.project / "art" / "a.png").write_bytes(png())
+
+    def test_the_page_of_a_round_is_in_its_folder(self) -> None:
+        folder = rounds.create(self.project, kind="choose", source={"folder": "art"}, family="plants")
+        self.assertEqual(pages.build(self.project, folder, title="Plants", lead="Two lines", language="it"), folder)
+        view = formats.read(folder / "data.json", "view")
+        self.assertEqual((view["title"], view["lead"], view["language"], view["project"], view["round"]["round"]), ("Plants", "Two lines", "it", "garden", "plants-01"))
+        for asset in pages.ASSETS.iterdir():
+            self.assertEqual((folder / asset.name).read_bytes(), asset.read_bytes())
+        self.assertNotIn(str(self.project), (folder / "data.json").read_text(encoding="utf-8"))
+
+    def test_preferences_not_written_as_they_should_are_refused(self) -> None:
+        folder = rounds.create(self.project, kind="choose", source={"folder": "art"}, family="plants")
+        for reasons in ("dull", [3], [""]):
+            with self.subTest(reasons=reasons):
+                formats.write(self.project / "keepcool" / "keepcool.json", "config", {"pages": {"reasons": reasons}})
+                with self.assertRaisesRegex(rounds.RoundError, "reasons"):
+                    pages.build(self.project, folder, title="Plants")
+
+    def test_every_language_has_every_word(self) -> None:
+        text = (pages.ASSETS / "texts.js").read_text(encoding="utf-8")
+        english, italian = text.split("const ITALIAN")
+
+        def names(part: str) -> "list[str]":
+            return sorted(set(re.findall(r"(?:^|[ {,])([a-zA-Z]+): (?=['({])", part)))
+
+        self.assertGreater(len(names(english)), 100)
+        self.assertEqual(names(english), names(italian.split("export const")[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()
