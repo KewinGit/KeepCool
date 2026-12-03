@@ -15,12 +15,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from keepcool import formats, generate, pictures, pixel, recipes, rounds, server
+from keepcool import formats, generate, inside, pictures, pixel, recipes, rounds, server
 from keepcool.comfy import Comfy
 from keepcool.generate import GenerateError
 
 from . import fake_comfy
 from .fake_comfy import FakeComfy
+from .links_for_tests import junction, link, link_folder
 from .pictures_for_tests import png
 from .test_checks import front_matter
 from .test_pixel import GREEN_PNG, Stand
@@ -530,6 +531,16 @@ class PixelArt(Case):
             self.assertTrue(each["small"].startswith("pass-1/small/"))
             self.assertEqual((folder / by_id[each["item"]]["large"]).read_bytes(), (plan_folder / each["file"]).read_bytes())
             self.assertEqual((folder / by_id[each["item"]]["file"]).read_bytes(), (plan_folder / each["small"]).read_bytes())
+
+    def test_a_small_folder_that_is_a_junction_is_not_written_through_and_the_pictures_stay_as_drawn(self) -> None:
+        outside = self.project.parent / "elsewhere"
+        outside.mkdir()
+        made = self.plan()
+        junction(outside, self.project / "keepcool" / "generated" / made["id"] / "pass-1" / "small")
+        result = self.run_it(made)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(len(result["pixel"]["refused"]), 4)
+        self.assertEqual(result["made"], 4)
 
     def test_the_chain_runs_after_the_last_picture_is_drawn_and_before_the_round_is_made(self) -> None:
         order: "list[str]" = []
@@ -1142,6 +1153,167 @@ class Malformed(Case):
         job = generate.read_plan(self.project, made["id"])["jobs"][0]
         self.put("workflows", "fake", {**WORKFLOW, "5": {**WORKFLOW["5"], "inputs": {**WORKFLOW["5"]["inputs"], "steps": 9}}})
         self.refused(lambda: generate._Painter.workflow_of(painter, job), "changed")
+
+
+class Hardening(Case):
+    """What a project, a state file or a server that answers badly must not be able to make a run do."""
+
+    def outside(self) -> Path:
+        folder = self.project.parent / "elsewhere"
+        folder.mkdir(exist_ok=True)
+        return folder
+
+    def second_save(self) -> None:
+        """A workflow that saves a picture of the mask too, from a node with a lower id than the one that is titled save."""
+        flow = {**WORKFLOW, "6": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "mask"}, "_meta": {"title": "debug-mask"}}, "7": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "x"}, "_meta": {"title": "save"}}}
+        self.put("workflows", "fake", flow)
+
+    def test_a_round_that_is_redone_cannot_put_a_file_outside_the_project_through_the_id_of_an_item(self) -> None:
+        made, name = self.drawn()[0], "potions-01"
+        path = self.project / "keepcool" / "rounds" / name / "round.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["items"][1]["id"] = "../" * 6 + "escaped"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        asked = len(self.fake.requests)
+        with self.assertRaises(GenerateError):
+            self.redo_it(name, {"red-potion-1": "too dark"}, prompt={"red-potion-1": "bright"})
+        self.assertEqual([each.name for each in self.project.parent.glob("escaped*")], [])
+        self.assertEqual(len(self.fake.requests), asked)
+
+    def test_a_link_for_the_folder_of_the_plans_is_not_followed_by_a_plan_or_a_run(self) -> None:
+        outside = self.outside()
+        for make in (link_folder, junction):
+            with self.subTest(make=make.__name__):
+                place = self.project / "keepcool" / "generated"
+                shutil.rmtree(place, ignore_errors=True)
+                if place.is_symlink() or place.exists():
+                    place.rmdir()
+                make(outside, place)
+                with self.assertRaises(OSError):
+                    self.plan()
+                self.assertEqual(list(outside.iterdir()), [])
+                place.rmdir()
+
+    def test_a_link_for_a_folder_of_a_pass_is_not_followed_and_nothing_is_drawn(self) -> None:
+        outside = self.outside()
+        made = self.plan()
+        junction(outside, self.project / "keepcool" / "generated" / made["id"] / "pass-1")
+        with self.assertRaises(OSError):
+            self.run_it(made)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_state_file_that_is_a_link_is_not_written_through(self) -> None:
+        outside = self.outside()
+        made = self.plan()
+        target = outside / "state.json"
+        target.write_text("mine", encoding="utf-8")
+        link(target, self.project / "keepcool" / "generated" / made["id"] / "state.json")
+        with self.assertRaises(OSError):
+            self.run_it(made)
+        self.assertEqual(target.read_text(encoding="utf-8"), "mine")
+
+    def test_the_jobs_of_a_pass_in_the_state_are_the_jobs_of_the_plan_and_no_others(self) -> None:
+        made = self.plan()
+        plan = generate.read_plan(self.project, made["id"])
+        jobs = plan["jobs"] + [{**plan["jobs"][0], "item": "extra-1", "seed": 99}]
+        one = {"number": 1, "action": "run", "state": "stopped", "started": formats.timestamp(), "retry": True, "items": [{"item": job["item"], "seed": job["seed"], "state": "waiting"} for job in jobs], "jobs": jobs}
+        formats.write(self.project / "keepcool" / "generated" / made["id"] / "state.json", "run", {"plan": made["id"], "client": "gsomebodyelse", "passes": [one]})
+        self.refused(lambda: self.run_it(made), "state")
+        self.assertEqual((self.fake.requests, self.fake.executions), ([], []))
+
+    def test_a_job_that_the_server_cannot_be_asked_about_once_is_looked_at_again_and_the_picture_is_drawn_once(self) -> None:
+        real = Comfy.wait
+        calls: "list[str]" = []
+
+        def flaky(client: Comfy, job: str, *arguments: object, **options: object) -> str:
+            calls.append(job)
+            if len(calls) == 1:
+                raise generate.comfy.ComfyError("The server answered with status 500.")
+            return real(client, job, *arguments, **options)
+
+        with mock.patch.object(generate, "LOOK_AGAIN_S", 0.01, create=True), mock.patch.object(Comfy, "wait", flaky):
+            made, result = self.drawn()
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(self.fake.made("red-potion-1"), 1)
+
+    def test_a_job_that_cannot_be_followed_is_taken_out_of_the_queue_before_it_is_called_failed(self) -> None:
+        cancelled: "list[str]" = []
+        real = Comfy.cancel
+
+        def watched(client: Comfy, job: str) -> str:
+            cancelled.append(job)
+            return real(client, job)
+
+        def broken(client: Comfy, job: str, *arguments: object, **options: object) -> str:
+            raise generate.comfy.ComfyError("The server answered with status 500.")
+
+        with mock.patch.object(generate, "LOOK_AGAIN_S", 0.01, create=True), mock.patch.object(Comfy, "wait", broken), mock.patch.object(Comfy, "cancel", watched):
+            result = self.run_it(self.plan())
+        self.assertTrue(result["stopped"])
+        self.assertEqual(len(cancelled), 4)
+
+    def test_a_job_that_is_not_ours_is_not_taken_out_of_the_queue_when_the_run_is_stopped(self) -> None:
+        made = self.plan()
+        plan = generate.read_plan(self.project, made["id"])
+        one = {"number": 1, "action": "run", "state": "stopped", "started": formats.timestamp(), "retry": True, "items": [{"item": job["item"], "seed": job["seed"], "state": "queued", "job": "someone-elses-job"} for job in plan["jobs"]], "jobs": plan["jobs"]}
+        formats.write(self.project / "keepcool" / "generated" / made["id"] / "state.json", "run", {"plan": made["id"], "client": generate._client_name(made["id"]), "passes": [one]})
+        cancelled: "list[str]" = []
+        with mock.patch.object(Comfy, "cancel", side_effect=lambda job: cancelled.append(job) or "removed"):
+            painter = generate._Painter(self.project, self.project, {}, self.project / "x", one, Comfy(self.fake.address), "name", self.home, self.said.append, 0)
+            painter.save = lambda: None  # type: ignore[method-assign]
+            painter.cancel()
+        self.assertEqual(cancelled, [])
+
+    def test_the_server_that_a_run_started_is_not_stopped_when_the_one_that_runs_now_is_another(self) -> None:
+        self.started = True
+        before = {"pid": 10, "began": "a", "address": "x", "log": "y"}
+        records = iter([before, {**before, "pid": 11, "began": "b"}, {**before, "pid": 11, "began": "b"}])
+        with mock.patch("keepcool.generate.server.read_record", side_effect=lambda home: next(records)):
+            result = self.run_it(self.plan(), keep_server=False)
+        self.assertFalse(result["server"]["stopped"])
+        self.assertEqual(self.stopped, [])
+
+    def test_a_server_that_is_not_stopped_is_not_said_to_be_stopped(self) -> None:
+        self.started = True
+        with mock.patch("keepcool.generate.server.stop", return_value={"stopped": False, "reason": "the process that KeepCool started is gone"}):
+            result = self.run_it(self.plan(), keep_server=False)
+        self.assertFalse(result["server"]["stopped"])
+        self.assertIn("gone", result["server"]["why"])
+
+    def test_the_picture_of_the_node_titled_save_is_kept_and_not_the_one_of_a_node_with_a_lower_id(self) -> None:
+        self.second_save()
+        made, result = self.drawn()
+        names = [item["file"] for item in self.round("potions-01")["items"]]
+        self.assertTrue(all("mask" not in name for name in names), names)
+
+    def test_a_job_that_saved_more_than_one_picture_says_so(self) -> None:
+        self.second_save()
+        self.drawn()
+        self.assertTrue(any("2 pictures" in line for line in self.said), self.said)
+
+    def test_a_run_that_stopped_after_the_round_was_made_does_not_make_a_second_round_of_the_same_pictures(self) -> None:
+        made = self.plan()
+        real = rounds.create
+
+        def then_stops(*arguments: object, **options: object) -> Path:
+            real(*arguments, **options)  # type: ignore[arg-type]
+            raise KeyboardInterrupt
+
+        with mock.patch.object(rounds, "create", then_stops):
+            first = self.run_it(made)
+        self.assertTrue(first["stopped"])
+        second = self.run_it(made)
+        self.assertEqual(second["round"], "potions-01")
+        self.assertEqual(sorted(each.name for each in (self.project / "keepcool" / "rounds").iterdir()), ["potions-01"])
+
+    def test_a_round_with_a_width_that_is_not_a_number_does_not_stop_the_plan(self) -> None:
+        self.drawn()
+        path = self.project / "keepcool" / "rounds" / "potions-01" / "round.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["items"][0]["origin"]["parameters"]["width"] = []
+        path.write_text(json.dumps(document), encoding="utf-8")
+        self.plan(include_approved=True)
+
 
 
 class CommandLine(Case):

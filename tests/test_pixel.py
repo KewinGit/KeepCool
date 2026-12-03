@@ -20,11 +20,13 @@ from unittest import mock
 from keepcool import formats, pixel, rounds
 from keepcool.pixel import PixelError
 
+from .links_for_tests import junction, link_folder
 from .pictures_for_tests import RED, gif, png
 
 DOOR = Path(__file__).resolve().parent.parent / "plugin" / "kc.py"
 REQUIREMENTS = Path(__file__).resolve().parent.parent / "plugin" / "pixelart" / "requirements.txt"
 GREEN_PNG = png(b"\0\xff\0\xff")
+REAL_RUN = pixel._run  # before any test puts the stand-in in its place
 
 
 class Stand:
@@ -32,6 +34,8 @@ class Stand:
 
     def __init__(self, home: Path) -> None:
         self.home, self.calls, self.jobs = home, [], []
+        self.isolated: "list[bool]" = []  # for each call: whether it was run with -I
+        self.cwds: "list[Path | None]" = []
         self.versions = {"python": "3.12.4", "pillow": pixel.PINNED["pillow"], "numpy": pixel.PINNED["numpy"]}
         self.refuse: "set[str]" = set()
         self.warnings: "dict[str, list[str]]" = {}
@@ -39,6 +43,9 @@ class Stand:
         self.on_job: "Callable[[], None] | None" = None  # called when a job comes, before it is answered
 
     def __call__(self, arguments: "list[str]", timeout: int, cwd: "Path | None" = None) -> "tuple[int, str]":
+        self.isolated.append("-I" in arguments)
+        self.cwds.append(cwd)
+        arguments = [word for word in arguments if word != "-I"]
         self.calls.append(list(arguments))
         if arguments[1:4] == ["-m", "pixelart", "versions"]:
             return 0, "noise\n" + json.dumps(self.versions) + "\n"
@@ -892,6 +899,123 @@ class TheCommandLine(Case):
             code = pixel.main(["run", "--project", str(self.project), "--style", "flat", "--family", "potions", "--in", str(self.picture()), "--out", str(self.out), "--home", str(self.home)])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue())["files"], [str(self.out / "red-potion-1.png")])
+
+
+class Hardening(Case):
+    """What a project, a folder of pictures or a crash must not be able to do to the chain."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment()
+        self.style(pixel=ON)
+
+    def test_setup_runs_python_isolated_and_away_from_the_project(self) -> None:
+        pixel.setup(self.home / "fresh", yes=True)
+        seen = 0
+        for call, isolated, cwd in zip(self.stand.calls, self.stand.isolated, self.stand.cwds):
+            if call[1:3] in (["-m", "venv"], ["-m", "pip"]):
+                seen += 1
+                self.assertTrue(isolated, call)  # a venv.py or pip.py in the folder it runs from must not be imported
+                self.assertEqual(cwd, pixel.PLUGIN, call)
+        self.assertEqual(seen, 2)
+
+    def test_the_answer_of_the_chain_is_read_however_long_the_output_is(self) -> None:
+        code = "import json; print('x' * 100); print('y' * 200000); print(json.dumps({'pictures': ['z' * 100000]}))"
+        code_exit, text = REAL_RUN([sys.executable, "-c", code], 60)
+        self.assertEqual(code_exit, 0)
+        self.assertEqual(len(pixel._last_json(text)["pictures"][0]), 100000)
+
+    def test_two_animations_with_the_folders_of_one_name_are_refused_and_not_one_of_them_lost(self) -> None:
+        for where, frame in (("a", "1.png"), ("b", "2.png")):
+            (self.pictures / where / "walk").mkdir(parents=True)
+            (self.pictures / where / "walk" / frame).write_bytes(png(RED))
+        with self.assertRaises(PixelError) as caught:
+            self.process([self.pictures / "a" / "walk", self.pictures / "b" / "walk"])
+        self.assertIn("walk", str(caught.exception))
+        self.assertEqual(self.stand.jobs, [])
+
+    def test_a_crash_between_two_pictures_does_not_block_the_folder_for_good(self) -> None:
+        first, second = self.picture("a.png"), self.picture("b.png")
+        made = []
+        real = formats._create
+
+        def breaks(path: Path, content: bytes) -> None:
+            if str(path).endswith(".png"):
+                made.append(path)
+                if len(made) == 2:
+                    raise OSError("the disk is full")
+            real(path, content)
+
+        with mock.patch.object(formats, "_create", breaks):
+            with self.assertRaises(OSError):
+                self.process([first, second])
+        self.assertTrue((self.out / "a.png").is_file())
+        self.process([first, second])  # the picture that was written is this chain's own: it says nothing about "did not make it"
+        self.assertTrue((self.out / "b.png").is_file())
+
+    def test_a_folder_of_pictures_that_is_a_link_is_not_read(self) -> None:
+        real = self.root / "real"
+        real.mkdir()
+        (real / "1.png").write_bytes(png(RED))
+        link_folder(real, self.pictures / "walk")
+        with self.assertRaises(PixelError) as caught:
+            self.process([self.pictures / "walk"])
+        self.assertIn("link", str(caught.exception))
+
+    def test_a_junction_to_a_folder_of_pictures_is_not_read_either(self) -> None:
+        real = self.root / "real"
+        real.mkdir()
+        (real / "1.png").write_bytes(png(RED))
+        junction(real, self.pictures / "walk")
+        with self.assertRaises(PixelError) as caught:
+            self.process([self.pictures / "walk"])
+        self.assertIn("link", str(caught.exception))
+
+    def test_a_picture_whose_name_has_a_digit_that_int_does_not_read_is_no_trace(self) -> None:
+        folder = self.pictures / "walk"
+        folder.mkdir()
+        for name in (chr(0xB2) + "1.png", "2.png"):
+            (folder / name).write_bytes(png(RED))
+        done = self.process([folder])
+        self.assertEqual(len(done["files"]), 2)
+
+    def test_pictures_are_not_written_through_a_link_in_the_project(self) -> None:
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        for make in (link_folder, junction):
+            with self.subTest(make=make.__name__):
+                place = self.project / f"art-{make.__name__}"
+                make(outside, place)
+                with self.assertRaises(PixelError):
+                    self.process(out=place / "small")  # the link is above the folder
+                with self.assertRaises(PixelError):
+                    self.process(out=place)  # and it is the folder itself
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_an_animation_folder_that_is_a_junction_in_out_is_not_written_through(self) -> None:
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        (self.pictures / "walk").mkdir()
+        (self.pictures / "walk" / "1.png").write_bytes(png(RED))
+        self.out.mkdir()
+        junction(outside, self.out / "walk")
+        with self.assertRaises(PixelError):
+            self.process([self.pictures / "walk"])
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_the_ids_of_a_round_that_are_not_names_stay_out_of_the_paths_of_again(self) -> None:
+        art = self.project / "art"
+        art.mkdir()
+        (art / "potion.png").write_bytes(png(RED))
+        formats.write(art / "sources.json", "sources", {"items": [{"id": "potion", "subject": "potion", "family": "potions", "file": "potion.png", "origin": {"style": "flat", "plan": "plan-20261231093000-0a1b"}}]})
+        made = rounds.create(self.project, kind="choose", source={"folder": "art"}, family="potions", label="first")
+        document = json.loads((made / "round.json").read_text(encoding="utf-8"))
+        document["items"][0]["id"] = "../../../escape"
+        (made / "round.json").write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaises((PixelError, formats.FormatError)):
+            pixel.again(self.project, made.name, self.home, lambda command: False)
+        self.assertFalse(list(self.root.glob("**/escape*")))
+
 
 
 class TheTable(unittest.TestCase):

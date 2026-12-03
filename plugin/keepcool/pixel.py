@@ -43,6 +43,7 @@ Standard library only here; pixelart is the part that is not.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import json
@@ -55,7 +56,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import formats, inside, locks, recipes, rounds, trust
+from . import formats, inside, locks, recipes, rounds, trust, votes
 from . import pictures as images
 
 #: The folder that holds the package pixelart. It is where the chain is run from, so the project's own files never decide what is imported.
@@ -72,6 +73,7 @@ VENV_TIMEOUT_S = 300
 PIP_TIMEOUT_S = 1800
 CHAIN_TIMEOUT_S = 1800
 MARKER = ".keepcool-pixel.json"
+NEXT = ".keepcool-pixel-next.json"  # what a run is about to write, kept until it has written it
 PICTURE_KINDS = ("png", "jpeg", "webp")
 PICTURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 MOST_FILE_BYTES = 64 * 1024 * 1024
@@ -115,7 +117,12 @@ def _run(arguments: "list[str]", timeout: int, cwd: "Path | None" = None) -> "tu
     except OSError as error:
         raise PixelError(f"{arguments[0]} could not start: {error}") from None
     text = done.stdout.decode("utf-8", "replace")
-    return done.returncode, text if len(text) < 60000 else text[:20000] + "\n[...]\n" + text[-30000:]
+    if len(text) < 60000:
+        return done.returncode, text
+    lines = text.rstrip().splitlines()
+    answer = lines.pop() if lines and lines[-1].lstrip().startswith("{") else ""  # the answer of the chain is its last line, and cut in the middle it cannot be read: it is kept whole
+    text = "\n".join(lines)
+    return done.returncode, (text if len(text) < 60000 else text[:20000] + "\n[...]\n" + text[-30000:]) + "\n" + answer
 
 
 def _last_json(text: str) -> dict:
@@ -204,13 +211,14 @@ def setup(home: "str | Path | None" = None, yes: bool = False) -> dict:
     if env.is_symlink():
         raise PixelError(f"{env} is a link: the environment is made in a folder of its own")
     home.mkdir(parents=True, exist_ok=True)
-    code, text = _run([sys.executable, "-m", "venv", str(env)], VENV_TIMEOUT_S)
+    code, text = _run([sys.executable, "-I", "-m", "venv", str(env)], VENV_TIMEOUT_S, cwd=PLUGIN)  # -I and the folder of the plugin: a venv.py or pip.py of the project, or of the folder this runs from, is never imported
     python = _python_of(env)
     if code != 0 or not python.is_file():
         raise PixelError("the environment could not be made. Python said:\n" + (text.strip()[-1200:] or "nothing"))
     code, text = _run(
-        [str(python), "-m", "pip", "install", "--require-hashes", "--only-binary", ":all:", "--no-input", "--disable-pip-version-check", "--no-warn-script-location", "-r", str(REQUIREMENTS)],
+        [str(python), "-I", "-m", "pip", "install", "--require-hashes", "--only-binary", ":all:", "--no-input", "--disable-pip-version-check", "--no-warn-script-location", "-r", str(REQUIREMENTS)],
         PIP_TIMEOUT_S,
+        cwd=PLUGIN,
     )
     if code != 0:
         raise PixelError("pip could not install the libraries (is there a network?). It said:\n" + (text.strip()[-1500:] or "nothing"))
@@ -389,12 +397,12 @@ def choose(project: "str | Path", style: str, method: str, family: "str | None" 
 
 
 def _natural(name: str) -> "list[Any]":
-    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+    return [int(part) if part.isdecimal() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
 def _check_picture(path: Path) -> None:
     """A file that may be read as a picture: a regular file, no link, not huge, and its content is a PNG, a JPEG or a WebP."""
-    if path.is_symlink():
+    if inside.is_link(path):
         raise PixelError(f"{path}: this is a link, and links are not followed")
     try:
         if not path.is_file():
@@ -416,7 +424,7 @@ def _inputs(files: "list[str | Path]") -> "list[dict]":
         path = Path(given)
         if "\0" in str(path):
             raise PixelError("a path has a NUL character in it")
-        if path.is_symlink():
+        if inside.is_link(path):
             raise PixelError(f"{path}: this is a link, and links are not followed")
         if path.is_dir():
             try:
@@ -437,6 +445,11 @@ def _inputs(files: "list[str | Path]") -> "list[dict]":
         raise PixelError("there is no picture to work on")
     if sum(len(picture["frames"]) for picture in pictures) > MOST_PICTURES:
         raise PixelError(f"more than {MOST_PICTURES} pictures at once")
+    names: "dict[str, str]" = {}
+    for picture in pictures:  # two animations in folders of one name would be one in the results: the first would be lost without a word
+        first = names.setdefault(os.path.normcase(picture["name"]), str(picture["frames"][0]["path"]))
+        if first != str(picture["frames"][0]["path"]):
+            raise PixelError(f"{picture['frames'][0]['path']} and {first} are both called {picture['name']}: rename one of them")
     taken: "dict[str, str]" = {}
     for picture in pictures:
         for frame in picture["frames"]:
@@ -459,29 +472,49 @@ def _writable_names(names: "list[str]") -> None:
                 raise PixelError(f"the name {name} cannot be used for a file: {problem}")
 
 
-def _publish(out: Path, made: "dict[str, Path]") -> None:
+def _guard(project: Path, path: Path) -> None:
+    """Refuses a path with a link on the way. In the project this is inside.place(), which sees a junction as well as a symbolic link; elsewhere the path itself is looked at."""
+    try:
+        if inside._below(project, Path(os.path.abspath(path))) is not None:
+            inside.place(project, path)
+    except inside.Outside as error:
+        raise PixelError(str(error)) from None
+    if inside.is_link(path):
+        raise PixelError(f"{path}: this is a link, and the pictures are not written through links")
+
+
+def _publish(out: Path, made: "dict[str, Path]", project: Path) -> None:
     """Puts the pictures that were made (name inside out -> where it is now) into out. Nothing is written over a file that this chain did not make.
 
     The chain's own files are known by the list that it keeps in out (see MARKER): a name is replaced only if it is in the list and the
-    file still has the hash it was written with. Everything is checked before the first file is written.
+    file still has the hash it was written with. Everything is checked before the first file is written. What is about to be written is
+    listed in a second file (NEXT) first, so that a stop in the middle (a full disk, a machine that goes off) leaves files that the next run
+    still knows for its own. Every path is checked again when it is about to be written.
     """
-    if out.is_symlink():
-        raise PixelError(f"{out}: this is a link, and the pictures are not written through links")
     _writable_names(list(made))
+    marker, upcoming = out / MARKER, out / NEXT
+    _guard(project, out)
+    for name in made:  # the folder of an animation may be a link too, and so may the lists
+        here = out
+        for part in Path(name).parts:
+            here = here / part
+            _guard(project, here)
+    for path in (marker, upcoming):
+        _guard(project, path)
     out.mkdir(parents=True, exist_ok=True)
-    marker = out / MARKER
     with locks.alone(marker):
-        try:
-            known = formats.read(marker, "pixelmade")["files"]
-        except FileNotFoundError:
-            known = {}
-        except formats.FormatError as error:
-            raise PixelError(f"{marker}: {error} (the list of what this chain made here is damaged: use another folder)") from None
+        lists: "list[dict[str, str]]" = []
+        for path in (marker, upcoming):
+            try:
+                lists.append(formats.read(path, "pixelmade")["files"])
+            except FileNotFoundError:
+                lists.append({})
+            except formats.FormatError as error:
+                raise PixelError(f"{path}: {error} (the list of what this chain made here is damaged: use another folder)") from None
+        known, planned = lists
         contents = {name: path.read_bytes() for name, path in made.items()}
         for name in made:
             target = out / name
-            if target.is_symlink():
-                raise PixelError(f"{target}: this is a link, and the pictures are not written over links")
             if target.is_dir():
                 raise PixelError(f"{target}: this is a folder")
             if target.exists():
@@ -489,14 +522,17 @@ def _publish(out: Path, made: "dict[str, Path]") -> None:
                     now = _digest(target.read_bytes())
                 except OSError as error:
                     raise PixelError(f"{target}: cannot be read ({error.strerror or error})") from None
-                if known.get(name) != now:
+                if now not in (known.get(name), planned.get(name)):
                     raise PixelError(f"{target} is there already and this chain did not make it (or it was changed since): it is left as it is. Use another folder")
             elif target.parent.exists() and not target.parent.is_dir():
                 raise PixelError(f"{target.parent}: this is not a folder")
         done = dict(known)
+        formats.write(upcoming, "pixelmade", {"files": {name: _digest(content) for name, content in contents.items()}})
         for name, content in contents.items():
             target = out / name
+            _guard(project, target.parent)
             target.parent.mkdir(parents=True, exist_ok=True)
+            _guard(project, target)
             if target.exists():
                 formats._replace(target, content)
             else:
@@ -506,6 +542,8 @@ def _publish(out: Path, made: "dict[str, Path]") -> None:
                     raise PixelError(f"{target} appeared while the pictures were being written, and was not made by this chain: it is left as it is") from None
             done[name] = _digest(content)
         formats.write(marker, "pixelmade", {"files": done})
+        with contextlib.suppress(OSError):
+            upcoming.unlink()
 
 
 # Running the chain
@@ -674,7 +712,7 @@ def _process(project: Path, settings: dict, steps: "list[tuple[str, Any]]", fami
             for frame in picture["frames"]:
                 made[frame["name"]] = Path(frame["file"])
         if made:
-            _publish(out, made)
+            _publish(out, made, project)
     ordered = [frame["name"] for picture in finished for frame in picture["frames"]]
     warnings = list(notes)
     for picture in finished:
@@ -708,6 +746,10 @@ def again(project: "str | Path", round_name: str, home: "str | Path | None", all
     if not round_name or rounds.slug(round_name) != round_name or not (folder / "round.json").is_file():
         raise PixelError(f'there is no round "{round_name}" in this project')
     document = rounds.read(folder)
+    try:
+        votes._refuse_names(document)  # the ids of the items are put in paths below
+    except votes.VotesError as error:
+        raise PixelError(f"the round {round_name} cannot be made small again: {error}") from None
     if in_use(home) is None:
         raise PixelError("the pixel art chain needs its environment (Pillow and numpy): run pixel setup to see what it would install, then pixel setup --yes; or pixel use --python PATH")
     family = document["family"]
@@ -790,7 +832,7 @@ def again(project: "str | Path", round_name: str, home: "str | Path | None", all
 def _in_round(folder: Path, name: Any) -> Path:
     """A picture that round.json names: a regular file inside the folder of the round, no link."""
     path = folder / str(name)
-    if not isinstance(name, str) or not formats.is_project_path(name) or path.is_symlink() or not path.resolve().is_relative_to(folder.resolve()) or not path.is_file():
+    if not isinstance(name, str) or not formats.is_project_path(name) or inside.is_link(path) or not path.resolve().is_relative_to(folder.resolve()) or not path.is_file():
         raise PixelError(f"{name}: not a picture inside the round")
     return path
 

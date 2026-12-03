@@ -38,6 +38,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -48,7 +49,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import approvals, comfy, formats, inside, pictures, recipes, review, rounds, server
+from . import approvals, comfy, formats, generate, inside, pictures, recipes, review, rounds, server
+from . import votes as votes_module
 
 #: How many pictures a correction draws, at most, whatever is asked.
 MOST_IMAGES = 4
@@ -362,7 +364,12 @@ def _answered(project: Path, round_name: str, home: "str | Path | None") -> "tup
     if not votes.is_file():
         waiting = any(entry["round"] == round_name for entry in review.waiting(project, home))
         raise FixError(f'the answers of "{round_name}" have not been collected: run review collect first.' if waiting else f'"{round_name}" has not been answered yet: its page is still open, or was never opened.')
-    return folder, rounds.read(folder), formats.read(votes, "votes")
+    document = rounds.read(folder)
+    try:
+        votes_module._refuse_names(document)  # round.json may have been written by hand, and the ids of its items go into the paths of what is drawn
+    except votes_module.VotesError as error:
+        raise FixError(f"the round {round_name} cannot be used: {error}") from None
+    return folder, document, formats.read(votes, "votes")
 
 
 def _file_of(folder: Path, item: dict, frame: int) -> Path:
@@ -570,18 +577,24 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
     for number, seed in enumerate(seeds):
         identifier = item["id"] if number == 0 else f"{item['id']}-{number + 1}"
         job = _job(origin, identifier, seed, words, bad, denoise, names[0], names[1], found)
+        queued = None
         try:
             queued = client.submit(recipes.fill(_workflow(root), job), round=round_name, project=root, item=identifier)
             client.wait(queued)
             saved = client.pictures(queued)
             if not saved:
                 raise FixError("ComfyUI finished the job and saved no picture. The workflow needs a Save node.")
-            fetched = client.download(saved[0], work / "fetched")
+            fetched = client.download(generate.picture_to_keep(saved), inside.place(root, work / "fetched"))
             result = pictures.read(fetched.read_bytes())
             if (result.width, result.height) != (flat.width, flat.height):
                 raise FixError(f"the picture that came back is {result.width} by {result.height} pixels and what was sent is {flat.width} by {flat.height}.")
             result = pictures.crop(result, 0, 0, original.width, original.height)
             inside.write(root, work / f"{identifier}.png", pictures.write_png(compose(original, result, mask)))
+        except KeyboardInterrupt:  # Ctrl-C: the job that was sent is not left in the queue of the server
+            if queued is not None:
+                with contextlib.suppress(comfy.ComfyError):
+                    client.cancel(queued)
+            raise
         except comfy.Unreachable as gone:
             failed.append({"seed": seed, "reason": str(gone)})
             break

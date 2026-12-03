@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from keepcool import approvals, fix, formats, pictures, rounds, server, votes
-from keepcool.comfy import Comfy
+from keepcool.comfy import Comfy, Saved
 from keepcool.fix import FixError
 from keepcool.pictures import Picture
 
@@ -555,6 +555,33 @@ class Retouch(Voted):
             code = fix.main([*arguments[:-3], "1", "--seed", "5", "--home", str(self.home)])
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual(json.loads(out.getvalue())["round"], "potions-02")
+
+
+class Hardening(Voted):
+    def test_the_id_of_an_item_that_is_not_a_name_stays_out_of_the_paths_of_a_retouch(self) -> None:
+        name = self.make_round()
+        evil = "../../evil"
+        for path in (self.project / "keepcool" / "rounds" / name / "round.json", self.project / "keepcool" / "votes" / f"{name}.json"):
+            path.write_text(path.read_text(encoding="utf-8").replace('"id": "potion"', f'"id": "{evil}"'), encoding="utf-8")
+        with self.assertRaises(FixError):
+            fix.retouch(self.project, name, evil, 1, home=self.home, say=self.said.append)
+        self.assertEqual(self.fake.history, {})
+        self.assertEqual(list((self.project / "keepcool" / "generated").glob("evil*")), [])
+
+    def test_ctrl_c_while_a_job_is_followed_takes_it_out_of_the_queue(self) -> None:
+        self.make_round()
+        cancelled: "list[str]" = []
+        with mock.patch.object(Comfy, "wait", side_effect=KeyboardInterrupt), mock.patch.object(Comfy, "cancel", side_effect=lambda job: cancelled.append(job) or "removed"):
+            with self.assertRaises(KeyboardInterrupt):
+                self.retouch(seed=100)
+        self.assertEqual(len(cancelled), 1)
+
+    def test_of_what_a_job_saved_the_picture_of_the_node_titled_save_is_the_one_that_counts(self) -> None:
+        from keepcool import generate
+
+        saved = [Saved("6", "debug-mask", "mask_00001_.png", "", "output"), Saved("7", "save", "x_00001_.png", "", "output")]
+        self.assertEqual(generate.picture_to_keep(saved).filename, "x_00001_.png")
+        self.assertEqual(generate.picture_to_keep(saved[:1]).filename, "mask_00001_.png")
 
 
 class Showing(Voted):
