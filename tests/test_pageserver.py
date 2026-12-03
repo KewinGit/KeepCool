@@ -498,6 +498,14 @@ class Draft(Case):
         self.assertEqual(connection.getresponse().status, 413)
 
 
+class OpenedAgain(Case):
+    def test_a_page_opened_again_starts_from_the_draft_it_is_given(self) -> None:
+        page = self.open_page(draft={"red-potion-1": "like"}, answers=self.root / "round" / "answers-2.json")
+        seen = self.call("GET", "/api/state", page=page)[1]
+        self.assertEqual((seen["draft"], seen["revision"], bool(seen["saved"])), ({"red-potion-1": "like"}, 1, True))
+        self.assertEqual(self.call("POST", "/api/draft", {"code": page.code, "draft": {"red-potion-1": "reject"}}, page=page)[1]["revision"], 2)
+
+
 class Submission(Case):
     def test_the_answers_are_written_and_the_page_says_sent(self) -> None:
         self.call("POST", "/api/draft", self.signed(draft={"red-potion-1": "like"}))

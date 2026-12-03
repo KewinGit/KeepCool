@@ -318,6 +318,7 @@ class PageServer:
         port: int = 0,
         lifetime_s: float = 72 * 3600,
         linger_s: float = 600,
+        draft: "dict | None" = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.page_dir = Path(page_dir).resolve()
@@ -335,9 +336,9 @@ class PageServer:
         self.url = ""
         self.state = "open"
         self._lock = threading.Lock()  # one change at a time: draft, submission, cancelling, expiry
-        self._draft: "dict | None" = None
-        self._revision = 0
-        self._saved: "str | None" = None
+        self._draft = draft  # what was already chosen, when a page is opened again after its server ended
+        self._revision = 1 if draft is not None else 0
+        self._saved: "str | None" = formats.timestamp() if draft is not None else None
         self._sent: "dict | None" = None
         self._created = self._expires = self._updated = 0.0
         self._closed_at: "float | None" = None
@@ -565,12 +566,17 @@ class PageServer:
             content = body.get("draft" if what == "draft" else "answers")
             if not isinstance(content, dict):
                 return 400, {"error": f'The "{"draft" if what == "draft" else "answers"}" field must be an object.'}
+            if what == "submit":
+                problem = self.problem_with(content)
+                if problem:
+                    return 400, {"error": problem}
             try:
                 if what == "draft":
                     revision = self._revision + 1
                     formats.write(self.draft_file, "draft", {"page": self.id, "revision": revision, "saved": now, "draft": content})
                     self._draft, self._revision, self._saved = content, revision, now
                     return 200, {"revision": revision, "saved": now}
+                self.before_sending(content)
                 try:
                     # The answers first, then the state: if the machine stops in between, nothing says "sent" without answers.
                     formats.create(self.answers_file, "answers", {"page": self.id, "sent": now, "answers": content})
@@ -581,6 +587,14 @@ class PageServer:
             self._sent = {"sent": now, "answers": content}
             self._close("sent")
             return 200, {"state": "sent", "sent": now}
+
+    def problem_with(self, answers: dict) -> "str | None":
+        """For a page that takes only certain answers: what is wrong with these, or None."""
+        return None
+
+    def before_sending(self, answers: dict) -> None:
+        """For a page whose sending does something more. Called once the answers are sound, before they are
+        written; if it raises OSError the page is not sent."""
 
     def _expire_if_due(self) -> None:
         if self.state == "open" and self._clock() >= self._expires:
@@ -843,6 +857,11 @@ def main(arguments: "list[str] | None" = None) -> int:
         lifetime_s=options.lifetime_s,
         linger_s=options.linger_s,
     )
+    return run(page)
+
+
+def run(page: PageServer) -> int:
+    """Opens a page, says where it is in one line of JSON, and serves it to its end. The exit code of the command."""
     with _ending_on(page):
         try:
             page.start()

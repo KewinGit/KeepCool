@@ -106,7 +106,7 @@ class Drawn(Case):
         return scenes.places(self.project, self.folder, allowed=lambda command: allowed)
 
     def test_a_command_draws_what_it_wants_to_show(self) -> None:
-        found = self.draw(f"items = json.loads((made / 'round.json').read_text())['items']; (out / (items[0]['id'] + '.png')).write_bytes({png(BLUE, 30, 20)!r}); (out / 'pour.gif').write_bytes({gif((0, 8), (2, 12))!r}); (out / 'unknown.png').write_bytes(b'x')")
+        found = self.draw(f"items = json.loads((made / 'round.json').read_text())['items']; (out / (items[1]['id'] + '.png')).write_bytes({png(BLUE, 30, 20)!r}); (out / 'pour.gif').write_bytes({gif((0, 8), (2, 12))!r}); (out / 'unknown.png').write_bytes(b'x')")
         self.assertEqual(sorted(found), ["potion-1", "pour"])
         self.assertEqual((self.folder / found["potion-1"]["file"]).read_bytes(), png(BLUE, 30, 20))
         self.assertEqual([frame["ms"] for frame in found["pour"]["frames"]], [80, 120])

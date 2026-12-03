@@ -65,7 +65,7 @@ def _places_in(name: str, items: "list[dict]", project: Path, folder: Path, conf
         else:
             return _drawn(name, scene, items, project, folder, config, allowed)
     except RoundError as error:
-        raise RoundError(f'the scene "{name}": {error}') from None
+        raise type(error)(f'the scene "{name}": {error}') from None  # a command not approved goes on being that
     return {item["id"]: place for item in items}
 
 
