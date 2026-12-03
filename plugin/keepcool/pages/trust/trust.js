@@ -2,7 +2,7 @@
 
 import { ask, h, icon } from './kit.js';
 import { readState, Sync } from './sync.js';
-import { textsFor } from './texts.js';
+import { languageOf, textsFor } from './texts.js';
 
 /** A piece of a command as it really is. What cannot be seen, what would change how the rest is read and the
     letters that only look like others are spelt out. Shown as they are: printable ASCII and the accented Latin letters
@@ -33,7 +33,7 @@ async function start() {
     return;
   }
   const words = textsFor(data.language);
-  document.documentElement.lang = data.language;
+  document.documentElement.lang = languageOf(data.language);
   document.title = words.trustTitle + ' · KeepCool';
 
   const closed = (now) => {

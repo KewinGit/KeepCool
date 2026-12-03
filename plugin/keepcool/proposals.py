@@ -376,6 +376,8 @@ def open_page(project: "str | Path", proposal_id: str, *, title: "str | None" = 
             raise ProposalError(f"{proposal_id} is about the rule {document['rule']}, which is not in rules.json.")
         if mine["state"] != "proposed":
             raise ProposalError(f"{proposal_id} is about the rule {document['rule']}, which is {mine['state']}, not proposed: there is nothing to decide.")
+        if (problem := learning.rule_problem(document, mine)) is not None:
+            raise ProposalError(problem)
     if answers.exists():
         raise ProposalError(f"the answers are already there for {proposal_id}: collect them (python kc.py proposal collect {proposal_id}).")
     gone = []

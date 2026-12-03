@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import re
 import sys
@@ -88,6 +89,9 @@ _TASTE_FOLDERS = ("styles", "recipes")
 
 #: The parts of an origin worth showing when looking back: how an image was made, not where the files were.
 _ORIGIN_PARTS = ("from", "name", "file", "commit", "style", "prompt", "negative", "seed", "models")
+
+#: What of a rule is kept in its proposal, to tell whether it is still the rule that was offered to the person.
+_RULE_OFFER = ("text", "scope", "acts", "defect")
 
 _PROPOSAL_ID = re.compile(r"[rt]-[0-9]{3,}")
 
@@ -247,7 +251,7 @@ def _learning_lock(project: Path) -> Iterator[None]:
 
 def _update_votes(project: Path, name: str, change: "Callable[[dict], bool]") -> None:
     """Reads the votes of a round under the lock of the file, lets change() alter them, and writes them if it says so."""
-    path = _votes_folder(project) / f"{name}.json"
+    path = _votes_folder(project) / f"{_round_name(name)}.json"
     with locks.alone(path):
         try:
             document = _read_votes(path, name)
@@ -296,8 +300,9 @@ def show(project: "str | Path", round_name: str) -> dict:
                 entry["text"] = asked["text"]
             if asked.get("reasons"):
                 entry["reasons"] = asked["reasons"]
-            if _text(one.raw.get("marked")):
-                entry["marked"] = str(project / "keepcool" / one.raw["marked"])
+            marked = _marked_path(project, one.raw.get("marked"))
+            if marked:
+                entry["marked"] = str(marked)
             told["almost"].append(entry)
         elif one.choice == "like":
             told["likes"].append({"id": one.id, "subject": one.subject})
@@ -307,6 +312,18 @@ def show(project: "str | Path", round_name: str) -> dict:
     told["sorted"] = voted.document.get("sorted", {})
     told["rules"] = _rules_for(_rule_list(project), voted.family, sorted({one.style for one in judged if one.style}))
     return told
+
+
+def _marked_path(project: Path, name: Any) -> "Path | None":
+    """The marked copy of an image that a person drew on, if its name stays inside the keepcool folder of the project."""
+    if not _text(name) or "\0" in name:
+        return None
+    folder = (project / "keepcool").resolve()
+    try:
+        path = (folder / name).resolve()
+        return path if path.is_relative_to(folder) and path != folder else None
+    except (OSError, ValueError):
+        return None
 
 
 def _rules_for(listed: "list[dict]", family: "str | None", styles: "list[str]") -> "list[dict]":
@@ -788,9 +805,15 @@ def _taste_file(project: Path, name: Any) -> Path:
 
 
 def _read_taste_file(path: Path, name: str) -> Any:
+    return _parse_taste(path.read_bytes(), name)
+
+
+def _parse_taste(raw: bytes, name: str) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (ValueError, UnicodeDecodeError):
+        return json.loads(raw.decode("utf-8-sig"))
+    except RecursionError:
+        raise LearningError(f"{name}: the JSON is nested too deeply to be read.") from None
+    except ValueError:  # a UnicodeDecodeError is one too
         raise LearningError(f"{name}: not valid JSON.") from None
 
 
@@ -840,6 +863,7 @@ def _write_proposal(project: Path, identifier: str, guess: str, scopes: list, ac
     stored: dict = {"id": identifier, "guess": guess, "state": "waiting", "created": _now(), "scopes": scopes, "acts": acts, "evidence": evidence, "contradicts": contradicts, "taste": taste}
     if rule is not None:
         stored["rule"] = identifier
+        stored["proposed"] = {name: rule[name] for name in _RULE_OFFER}
     path = _proposal_path(project, identifier)
     formats.write(path, "proposal", stored)
     return {"proposal": identifier, "file": str(path), "rule": rule}
@@ -921,6 +945,8 @@ def answer(project: "str | Path", identifier: str, answers: dict) -> dict:
     only if the text there is still the one it was proposed to change; if it is not, a problem is told, and nothing
     else is undone. A taste that is not answered is left alone.
 
+    If the rule of rules.json is not the one that was proposed (its text, scope, way of acting or defect were changed
+    since), nothing is done and the answer is refused in words: a person decides on what the page showed.
     A proposal is answered once: asking again is refused. The first thing written is the answers themselves, in the
     proposal ("pending"); then each step, each of which gives the same result when repeated; the last is the
     proposal, marked answered. So after a crash the same answers, given again, end in the state a clean run would
@@ -943,13 +969,18 @@ def answer(project: "str | Path", identifier: str, answers: dict) -> dict:
             if rule is None:
                 raise LearningError(f"the rule {identifier} is not in the rules of the project any more.")
         pending = proposal.get("pending")
+        if rule is not None and rule["state"] == "proposed":
+            problem = rule_problem(proposal, rule)
+            if problem:
+                raise LearningError(problem)
+            pending = None  # the rule is not decided, so nothing was done, whatever a record of the proposal says
         if pending is None:
             if rule is not None and rule["state"] != "proposed":
                 raise LearningError(f"rule {identifier} is {rule['state']}, not waiting for a decision.")
             pending = {"answers": checked, "defect": rule["defect"] if rule else None}
             formats.write(path, "proposal", {**proposal, "pending": pending})
-        elif pending["answers"] != json.loads(json.dumps(checked)):
-            raise LearningError(f"{identifier} was half answered, and the answers were not the same: give the same answers again to finish.")
+        else:
+            _check_pending(identifier, pending, checked, rule)
         results: dict = {"proposal": identifier, "rule": None, "taste": {}, "problems": [], "confirmed": 0}
         if rule is not None:
             results["rule"] = _decide(project, identifier, checked["rule"])
@@ -963,6 +994,33 @@ def answer(project: "str | Path", identifier: str, answers: dict) -> dict:
             results["taste"][entry["id"]] = _apply_taste(project, entry, after, results["problems"])
         _finish(path, proposal, checked, results)
         return results
+
+
+def rule_problem(proposal: dict, rule: dict) -> "str | None":
+    """In words, what is wrong if the rule of rules.json is not the one that was offered to the person; None if it is.
+
+    The proposal keeps the rule as it was proposed (text, scope, acts and defect). A proposal made before that was kept
+    has only the scope and the way of acting to compare, the first of those on offer.
+    """
+    offered = proposal.get("proposed")
+    if not isinstance(offered, dict):
+        offered = {"scope": (proposal.get("scopes") or [None])[0], "acts": (proposal.get("acts") or [None])[0]}
+    changed = [name for name in _RULE_OFFER if name in offered and offered[name] != rule.get(name)]
+    if changed:
+        return f"rule {rule['id']} was changed after it was proposed ({', '.join(changed)}): what the person decides on is not what rules.json says now, so nothing was done."
+    return None
+
+
+def _check_pending(identifier: str, pending: Any, checked: dict, rule: "dict | None") -> None:
+    """The record of a half-done answer must be sound, say the same as the answers now, and fit the state of the rule."""
+    if not isinstance(pending, dict) or not isinstance(pending.get("answers"), dict) or not (pending.get("defect", 0) is None or isinstance(pending.get("defect"), str)):
+        raise LearningError(f"{identifier} has a record of a half-done answer that cannot be read, so it was not answered.")
+    if pending["answers"] != json.loads(json.dumps(checked)):
+        raise LearningError(f"{identifier} was half answered, and the answers were not the same: give the same answers again to finish.")
+    if rule is not None:
+        wanted = "active" if checked["rule"]["decision"] in ("accept", "change") else "rejected"
+        if rule["state"] != wanted:
+            raise LearningError(f"rule {identifier} is {rule['state']}, and the answers would make it {wanted}: the half-done answer does not fit, so nothing was done.")
 
 
 def _decide(project: Path, identifier: str, one: dict) -> dict:
@@ -1030,8 +1088,8 @@ def _confirm(project: Path, evidence: "list[dict]", names: "set[str]", rename: "
 
         try:
             _update_votes(project, name, change)
-        except LearningError:
-            continue  # the votes of that round are gone: there is no hypothesis to confirm
+        except (ValueError, OSError):  # a name that is not a round's, votes that are gone or damaged: there is no hypothesis to confirm
+            continue
         total += count[0]
     return total
 
@@ -1041,7 +1099,8 @@ def _apply_taste(project: Path, entry: dict, after: str, problems: "list[str]") 
     name, parts = entry["file"], _field_path(entry["field"])
     try:
         path = _taste_file(project, name)
-        document = _read_taste_file(path, name)
+        raw = path.read_bytes()
+        document = _parse_taste(raw, name)
         parent: Any = document
         for part in parts[:-1]:
             parent = _step(parent, part)
@@ -1054,20 +1113,95 @@ def _apply_taste(project: Path, entry: dict, after: str, problems: "list[str]") 
     if current != entry["before"]:
         problems.append(f"{entry['id']}: {entry['field']!r} in {name} holds {current!r} now, not {entry['before']!r}: it was left as it is.")
         return "stale"
-    _set_field(path, document, parts, after)
+    try:
+        _set_field(path, raw, document, parts, after)
+    except LearningError as error:
+        problems.append(f"{entry['id']}: {name} was left as it is: {error}")
+        return "stale"
     return "applied"
 
 
-def _set_field(path: Path, document: Any, parts: "list[str]", after: str) -> None:
-    """Puts a text at a path in a document and writes the file whole, in one move."""
-    parent: Any = document
-    for part in parts[:-1]:
-        parent = _step(parent, part)
-    if isinstance(parent, list):
-        parent[int(parts[-1])] = after
-    else:
-        parent[parts[-1]] = after
-    formats._replace(path, (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+
+
+def _space(text: str, at: int) -> int:
+    while text[at] in " \t\r\n":
+        at += 1
+    return at
+
+
+def _end_of(text: str, at: int) -> int:
+    """Where the value that starts at this place of a sound JSON text ends. Without recursion, so depth does not matter."""
+    if text[at] == '"':
+        return _JSON_STRING.match(text, at).end()  # type: ignore[union-attr]
+    if text[at] in "[{":
+        depth = 0
+        while True:
+            if text[at] == '"':
+                at = _JSON_STRING.match(text, at).end()  # type: ignore[union-attr]
+                continue
+            depth += text[at] in "[{"
+            depth -= text[at] in "]}"
+            at += 1
+            if depth == 0:
+                return at
+    while at < len(text) and text[at] not in " \t\r\n,]}":
+        at += 1
+    return at
+
+
+def _inside_at(text: str, at: int, part: str) -> int:
+    """Where the value under one name (or position) of the object (or array) that starts here begins. A repeated key is the last, as json.loads takes it."""
+    opening = text[at]
+    at = _space(text, at + 1)
+    found, position = None, 0
+    while text[at] not in "]}":
+        key = None
+        if opening == "{":
+            end = _JSON_STRING.match(text, at).end()  # type: ignore[union-attr]
+            key = json.loads(text[at:end])
+            at = _space(text, _space(text, end) + 1)
+        if (key == part) if opening == "{" else (part.isdigit() and position == int(part)):
+            found = at
+        position += 1
+        at = _space(text, _end_of(text, at))
+        if text[at] == ",":
+            at = _space(text, at + 1)
+    if found is None:
+        raise KeyError(part)
+    return found
+
+
+def _set_field(path: Path, raw: bytes, document: Any, parts: "list[str]", after: str) -> None:
+    """Puts a text at a path of a style or recipe file, changing nothing else in it, and writes the file in one move.
+
+    The file is not written out again from what was parsed (that turns 1e2 into 100.0, drops a key that is there
+    twice and loses the layout): the old text is cut where the old value stands and the new one put in. Before
+    anything is written, the new text is parsed and must be the old document with that one text changed.
+    """
+    text = raw.decode("utf-8-sig")
+    try:
+        start = _space(text, 0)
+        for part in parts:
+            start = _inside_at(text, start, part)
+        end = _end_of(text, start)
+        try:
+            after.encode("utf-8")
+            new = json.dumps(after, ensure_ascii=False)
+        except UnicodeEncodeError:  # half a character cannot be written as it is
+            new = json.dumps(after)
+        changed = text[:start] + new + text[end:]
+        expected = copy.deepcopy(document)
+        parent: Any = expected
+        for part in parts[:-1]:
+            parent = _step(parent, part)
+        parent[int(parts[-1]) if isinstance(parent, list) else parts[-1]] = after
+        sound = json.dumps(json.loads(changed)) == json.dumps(expected)
+    except (KeyError, IndexError, ValueError, RecursionError, AttributeError):
+        sound = False
+    if not sound:
+        raise LearningError("changing only that text would have changed something else in the file, so nothing was written.")
+    formats._replace(path, (b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + changed.encode("utf-8"))
 
 
 def _finish(path: Path, proposal: dict, checked: dict, results: dict) -> None:

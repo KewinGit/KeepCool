@@ -22,6 +22,9 @@ export class Sound {
       const kind = { wav: 'audio/wav', ogg: 'audio/ogg', mp3: 'audio/mpeg' }[this.item.file.split('.').pop().toLowerCase()];
       this.audio.src = URL.createObjectURL(new Blob([bytes], { type: kind }));
       return bytes;
+    }).catch((failure) => {
+      this.loading = null;  // not remembered: the next time it is asked for, it is tried again
+      throw failure;
     });
     return this.loading;
   }
@@ -48,7 +51,15 @@ export class Sound {
     stopSounds();
     current = this;
     this.then = then;
-    await this.load();
+    try {
+      await this.load();
+    } catch (missing) {
+      // A sound that is not there is not heard, and what comes after it in a row is: the row goes on.
+      if (current === this) current = null;
+      this.paint();
+      if (this.then) this.then();
+      return;
+    }
     if (current !== this) return;
     this.audio.currentTime = 0;
     try { await this.audio.play(); } catch (refused) { this.paint(); return; }

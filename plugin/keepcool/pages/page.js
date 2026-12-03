@@ -1,9 +1,9 @@
 /* What every round page is made of: the head, the bar at the bottom, the note, the pictures redone before
 showing, the choices with their draft, and what was sent once it is sent. */
 
-import { ask, bySubject, h, icon, reasonChips } from './kit.js';
+import { ask, bare, bySubject, h, icon, reasonChips } from './kit.js';
 import { Screen } from './motion.js';
-import { textsFor } from './texts.js';
+import { languageOf, textsFor } from './texts.js';
 import { readState, Sync } from './sync.js';
 import { openBig } from './big.js';
 import { buildChoose } from './choose.js';
@@ -13,6 +13,9 @@ import { buildVerdict } from './verdict.js';
 const BUILDERS = { choose: buildChoose, explore: buildExplore, verdict: buildVerdict };
 
 const EMPTY = { choices: {}, approved: {}, reasons: {}, marks: {}, flags: {}, notes: {}, note: '', step: 1 };
+
+/** What is kept by the id of an item. They inherit nothing, so that an item called "constructor" is not found in them before it is put there. */
+const BY_ITEM = ['choices', 'approved', 'reasons', 'marks', 'flags', 'notes'];
 
 /** The choices of the person, every change saved. Everything on the page reads them from here. */
 class Choices {
@@ -24,6 +27,7 @@ class Choices {
   load(draft) {
     Object.assign(this, JSON.parse(JSON.stringify(EMPTY)));
     for (const name of Object.keys(EMPTY)) if (draft && draft[name] !== undefined) this[name] = draft[name];
+    for (const name of BY_ITEM) this[name] = bare(this[name]);
   }
 
   asDraft() {
@@ -100,7 +104,7 @@ function head(page) {
   const rows = [
     [words.label, [round.round, round.label].filter(Boolean).join(' · ')],
     [words.family, round.family],
-    [words.made, new Date(round.created).toLocaleString(data.language || undefined)],
+    [words.made, new Date(round.created).toLocaleString(page.language)],
     [words.source, source.path],
     [words.command, (source.run || []).join(' ')],
     [words.commit, (source.commit || '').slice(0, 12)],
@@ -217,11 +221,14 @@ async function start() {
     document.body.replaceChildren(messageView('KeepCool', words.noServer, words));
     return;
   }
-  const words = textsFor(data.language);
-  document.documentElement.lang = data.language || 'en';
+  const language = languageOf(data.language);  // the one the words were found in, which is also the one the dates are written in
+  const words = textsFor(language);
+  document.documentElement.lang = language;
   document.title = `${data.title} · KeepCool`;
+  data.places = bare(data.places);  // by the id of an item, like the choices
+  data.checks = bare(data.checks);
   const subjects = bySubject(data.round.items, words);
-  const page = { data, words, subjects, items: data.round.items, chips: reasonChips(data, words), approving: false, newer: 0 };
+  const page = { data, words, language, subjects, items: data.round.items, chips: reasonChips(data, words), approving: false, newer: 0 };
 
   const showClosed = (closed, here) => {
     for (const layer of document.querySelectorAll('.ov,.scrim')) layer.remove();
@@ -239,25 +246,31 @@ async function start() {
     onNewer: (draft) => {
       page.newer += 1;
       document.querySelector('.scrim button:not(.primary)')?.click();  // a question about the choices that are gone is closed
+      const drawing = page.view ? page.view.close() : null;  // so is the large view, as if it had been closed by hand: a drawing under way with marks comes back
       page.choices.load(draft);
       page.rebuild();
+      if (drawing) { page.choices.setMarks(drawing.id, drawing.marks); page.choices.set(drawing.id, 'almost'); }
     },
   });
   page.choices = new Choices(page.sync.draft, () => { page.saved(); page.refresh(); });
   page.sequences = [];
   page.saved = () => page.sync.save(page.choices.asDraft());
   page.send = () => send(page);
-  page.big = (item, options = {}) => openBig({
-    items: options.items || [item], index: options.items ? options.items.indexOf(item) : 0, frame: options.frame, draw: options.draw, tab: options.tab,
-    page: {
-      words, chips: page.chips, places: data.places, verdicts: page.verdicts,
-      get: (id) => page.choices.get(id), set: (id, value) => page.choices.set(id, value),
-      reasons: (id) => page.choices.reasons[id] || [], setReasons: (id, chosen) => page.choices.setReasons(id, chosen),
-      marks: (id) => page.choices.marks[id], setMarks: (id, marks) => page.choices.setMarks(id, marks),
-      flags: (id) => page.choices.flagsOf(id), setFlag: (id, frame, note) => page.choices.setFlag(id, frame, note),
-      onClose: options.onClose,
-    },
-  });
+  page.big = (item, options = {}) => {
+    const view = openBig({
+      items: options.items || [item], index: options.items ? options.items.indexOf(item) : 0, frame: options.frame, draw: options.draw, tab: options.tab,
+      page: {
+        words, chips: page.chips, places: data.places, verdicts: page.verdicts,
+        get: (id) => page.choices.get(id), set: (id, value) => page.choices.set(id, value),
+        reasons: (id) => page.choices.reasons[id] || [], setReasons: (id, chosen) => page.choices.setReasons(id, chosen),
+        marks: (id) => page.choices.marks[id], setMarks: (id, marks) => page.choices.setMarks(id, marks),
+        flags: (id) => page.choices.flagsOf(id), setFlag: (id, frame, note) => page.choices.setFlag(id, frame, note),
+        onClose: (...closed) => { if (page.view === view) page.view = null; if (options.onClose) options.onClose(...closed); },
+      },
+    });
+    page.view = view;
+    return view;
+  };
   page.rebuild = () => {
     const top = window.scrollY;
     const main = h('main', { class: 'work' });

@@ -275,6 +275,24 @@ class OneThatGoesWrong(Case):
                 self.setUp()
                 self.failed(code, *words)
 
+    def test_a_mark_with_half_a_character_fails_its_check_only(self) -> None:
+        self.command("look", writes({"rose": "two \ud800 flowers"}))
+        self.command("other", writes({"rose": "fine"}))
+        bad, good = self.rule("look"), self.rule("other")
+        outcome = self.run_checks()  # it must not lose the checks of the other rule, or raise
+        self.assertEqual(self.one(outcome, bad)["state"], "failed")
+        self.assertIn("half a character", self.one(outcome, bad)["problem"])
+        self.assertEqual(self.one(outcome, good)["state"], "done")
+        self.assertEqual(formats.read(self.folder / "checks.json", "checks")["checks"], outcome["checks"])
+
+    def test_a_checks_file_that_is_a_link_is_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as probe:
+            try:
+                (Path(probe) / "link").symlink_to(Path(probe))
+            except (OSError, NotImplementedError):
+                self.skipTest("this system makes no links without more rights")
+        self.failed("Path(out, 'real.json').write_text('{\"items\": {}}')\nPath(out, 'checks.json').symlink_to('real.json')\n", "checks.json", "not a file")
+
     def test_one_wrong_mark_fails_the_whole_check_and_nothing_of_it_is_kept(self) -> None:
         entry = self.failed(writes({"rose": "fine", "ghost": "x"}), "ghost")
         self.assertEqual(entry["items"], {})
@@ -365,6 +383,26 @@ class ForThePage(Case):
         self.run_checks(lambda command: False)
         self.assertEqual(checks.for_page(self.project, self.round), {})
 
+    def test_marks_of_a_check_that_failed_are_not_shown(self) -> None:
+        self.command("look", writes({"rose": "x"}))
+        self.rule()
+        self.run_checks()
+        stored = formats.read(self.folder / "checks.json", "checks")
+        for state in ("failed", "missing", "not approved"):
+            with self.subTest(state=state):
+                stored["checks"][0]["state"] = state
+                formats.write(self.folder / "checks.json", "checks", stored)
+                self.assertEqual(checks.for_page(self.project, self.round), {})
+
+    def test_the_checks_of_another_round_are_not_shown_as_these(self) -> None:
+        self.command("look", writes({"rose": "x"}))
+        self.rule()
+        self.run_checks()
+        stored = formats.read(self.folder / "checks.json", "checks")
+        formats.write(self.folder / "checks.json", "checks", {**stored, "round": "other-01"})
+        with self.assertRaisesRegex(ChecksError, "other-01"):
+            checks.for_page(self.project, self.round)
+
     def test_without_a_file_there_is_nothing_to_tell(self) -> None:
         self.assertEqual(checks.for_page(self.project, self.round), {})
 
@@ -397,6 +435,16 @@ class Holding(Case):
         self.assertEqual(found[2]["command"], "look")
         self.assertEqual(found[0]["items"], ["rose", "tulip", "sway"])
         self.assertEqual((found[0]["text"], found[2]["scope"]), ("Prompt.", {"level": "subject", "name": "rose"}))
+
+    def test_an_item_without_a_subject_is_judged_by_its_style_and_family_only(self) -> None:
+        self.command("look", "")
+        self.rule("look", text="Whole.")
+        self.rule("look", text="Of a subject.", scope={"level": "subject", "name": "rose"})
+        document = json.loads((self.folder / "round.json").read_text(encoding="utf-8"))
+        del document["items"][0]["subject"]
+        (self.folder / "round.json").write_text(json.dumps(document), encoding="utf-8")
+        found = checks.holding(self.project, self.round)
+        self.assertEqual([(rule["text"], rule["items"]) for rule in found], [("Whole.", ["rose", "tulip", "sway"])])
 
     def test_no_rule_no_list(self) -> None:
         self.assertEqual(checks.holding(self.project, self.round), [])

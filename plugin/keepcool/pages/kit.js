@@ -32,6 +32,12 @@ const SHAPES = {
   sound: '<path d="M4 10v4h4l5 4V6L8 10zM16 9c1.5 1.7 1.5 4.3 0 6M18.5 6.5c3 3 3 8 0 11"/>',
 };
 
+/** An empty object that inherits nothing: what it is asked for under a name (an item called "constructor", say) is there only if it was put there. */
+export const bare = (from) => Object.assign(Object.create(null), from);
+
+/** What an object holds under a name of its own, never something every object inherits. */
+export const own = (object, name) => (object && typeof object === 'object' && Object.hasOwn(object, name) ? object[name] : undefined);
+
 /** An icon, drawn with lines; filled if asked. */
 export function icon(name, filled) {
   const holder = document.createElement('span');

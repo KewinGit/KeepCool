@@ -209,6 +209,19 @@ class Show(Case):
         self.assertEqual(learning.show(self.project, "potions-01")["rules"], [])
 
 
+    def test_a_marked_copy_outside_the_keepcool_folder_is_not_given(self) -> None:
+        outside = str(self.project.parent / "elsewhere.png")
+        almost = {"marks": [], "text": "fix it"}
+        self.vote(
+            "potions-01",
+            {"id": "a-1", "type": "image", "subject": "one", "choice": "almost", "almost": almost, "marked": "../../elsewhere.png"},
+            {"id": "a-2", "type": "image", "subject": "two", "choice": "almost", "almost": almost, "marked": outside},
+            {"id": "a-3", "type": "image", "subject": "three", "choice": "almost", "almost": almost, "marked": "rounds/potions-01/marked/a-3.png"},
+        )
+        told = learning.show(self.project, "potions-01")
+        self.assertEqual(["marked" in entry for entry in told["almost"]], [False, False, True])
+
+
 class Record(Case):
     def setUp(self) -> None:
         super().setUp()
@@ -1059,7 +1072,7 @@ class Answer(Case):
         identifier = self.propose()
         learning.answer(self.project, identifier, {"rule": {"decision": "none"}, "taste": {"k1": {"decision": "change", "after": "hairline"}}})
         self.assertEqual(self.style(), {**self.original, "look": {"outline": "hairline", "colours": ["flat", "bright"]}})
-        self.assertTrue(self.style_file.read_text(encoding="utf-8").endswith("\n"))
+        self.assertEqual(self.style_file.read_text(encoding="utf-8"), json.dumps(self.original, indent=2).replace('"bold lines"', '"hairline"'))  # the layout of the file is kept, not written afresh
 
     def test_a_place_in_a_list_is_changed_by_its_position(self) -> None:
         identifier = learning.propose(self.project, {"guess": "x", "taste": [{"id": "k2", "file": "keepcool/styles/icons-16.json", "field": "look.colours.1", "before": "bright", "after": "soft"}]})["proposal"]
@@ -1173,6 +1186,183 @@ class Answer(Case):
         identifier = learning.propose(self.project, {"guess": "x", "taste": [self.taste]})["proposal"]
         learning.answer(self.project, identifier, {"taste": {"k1": {"decision": "accept"}}})
         self.assertEqual(self.style(), {"name": "ícones", "look": {"outline": "thin lines", "n": 1.5, "ok": True, "nothing": None}})
+
+
+    # What the files of a project may hold that answer() has to meet without being the proposer's own.
+
+    def edit_rule(self, **changes: object) -> None:
+        rules.save(self.project, [{**rule, **changes} if rule["id"] == "r-001" else rule for rule in rules.load(self.project)])
+
+    def unchanged_after_refusal(self, identifier: str, answers: dict, *words: str) -> None:
+        files = {path: path.read_bytes() for path in (self.project / "keepcool").rglob("*.json")}
+        with self.assertRaises(LearningError) as caught:
+            learning.answer(self.project, identifier, answers)
+        for word in words:
+            self.assertIn(word, str(caught.exception))
+        self.assertEqual({path: path.read_bytes() for path in (self.project / "keepcool").rglob("*.json")}, files)
+
+    def test_the_proposal_keeps_the_rule_as_it_was_proposed(self) -> None:
+        identifier = self.propose(taste=False)
+        self.assertEqual(self.proposal(identifier)["proposed"], {"text": "One subject per image.", "scope": FAMILY, "acts": PROMPT, "defect": "two objects"})
+
+    def test_a_rule_changed_after_it_was_proposed_is_not_decided_on(self) -> None:
+        identifier = self.propose()
+        for changes in ({"text": "Draw nothing at all."}, {"acts": GUIDANCE}, {"scope": STYLE}, {"defect": "wobbly outline"}):
+            with self.subTest(changes=changes):
+                before = {name: self.rule()[name] for name in changes}
+                self.edit_rule(**changes)
+                self.unchanged_after_refusal(identifier, {"rule": {"decision": "accept"}, "taste": {"k1": {"decision": "accept"}}}, "r-001", "changed", next(iter(changes)))
+                self.assertEqual((self.rule()["state"], self.proposal()["state"]), ("proposed", "waiting"))
+                self.edit_rule(**before)
+        learning.answer(self.project, identifier, {"rule": {"decision": "accept"}})  # as proposed again, it is decided
+        self.assertEqual(self.rule()["state"], "active")
+
+    def test_the_page_of_a_rule_changed_after_it_was_proposed_is_not_opened(self) -> None:
+        from keepcool import proposals
+
+        identifier = self.propose(taste=False)
+        self.edit_rule(text="Draw nothing at all.")
+        with mock.patch.object(proposals.review, "_launch", side_effect=AssertionError("a page must not be opened")), self.assertRaisesRegex(proposals.ProposalError, "changed"):
+            proposals.open_page(self.project, identifier, home=self.project.parent / "home")
+
+    def test_a_record_of_a_half_done_answer_does_not_stop_a_rule_that_nothing_was_done_to(self) -> None:
+        identifier = self.propose(taste=False)
+        stored = self.proposal(identifier)
+        formats.write(self.project / "keepcool" / "proposals" / f"{identifier}.json", "proposal", {**stored, "pending": {"answers": {"rule": {"decision": "accept"}, "taste": {}}, "defect": "two objects"}})
+        told = learning.answer(self.project, identifier, {"rule": {"decision": "none", "why": "No."}})
+        self.assertEqual((told["rule"]["state"], self.rule()["state"], self.proposal(identifier)["state"]), ("rejected", "rejected", "answered"))
+
+    def test_a_record_of_a_half_done_answer_that_is_not_sound_is_told_not_a_crash(self) -> None:
+        identifier = self.propose(taste=False)
+        answers = {"rule": {"decision": "accept"}}
+        learning.answer(self.project, identifier, answers)
+        stored = self.proposal(identifier)
+        waiting = {key: value for key, value in stored.items() if key not in ("answer", "answered")}
+        for pending in ({"answers": {"rule": {"decision": "accept"}, "taste": {}}}, {"answers": 3, "defect": None}, {"defect": "x"}, {"answers": {"rule": {"decision": "accept"}, "taste": {}}, "defect": 4}):
+            with self.subTest(pending=pending):
+                formats.write(self.project / "keepcool" / "proposals" / f"{identifier}.json", "proposal", {**waiting, "state": "waiting", "pending": pending})
+                self.unchanged_after_refusal(identifier, answers, identifier)
+
+    def test_a_record_of_a_half_done_answer_does_not_bring_a_retired_rule_back(self) -> None:
+        identifier = self.propose(taste=False)
+        answers = {"rule": {"decision": "accept"}}
+        learning.answer(self.project, identifier, answers)
+        rules.decide(self.project, "r-001", "retired", "It does not help.")
+        stored = self.proposal(identifier)
+        waiting = {key: value for key, value in stored.items() if key not in ("answer", "answered")}
+        formats.write(self.project / "keepcool" / "proposals" / f"{identifier}.json", "proposal", {**waiting, "state": "waiting", "pending": {"answers": {"rule": {"decision": "accept"}, "taste": {}}, "defect": "two objects"}})
+        self.unchanged_after_refusal(identifier, answers, "retired")
+        self.assertEqual(self.rule()["state"], "retired")
+
+    def test_a_proposal_of_a_rule_that_is_active_does_not_crash_a_no(self) -> None:
+        identifier = self.propose(taste=False)
+        rules.decide(self.project, "r-001", "active")
+        with self.assertRaisesRegex(LearningError, "active"):
+            learning.answer(self.project, identifier, {"rule": {"decision": "none"}})
+
+    def test_a_damaged_votes_file_does_not_stop_the_answer_after_the_rule_is_active(self) -> None:
+        identifier = self.propose(taste=False)
+        self.votes_path("potions-02").write_text("{oops", encoding="utf-8")
+        formats.write(self.votes_path("potions-01"), "votes", {**self.read_votes("potions-01"), "hypotheses": [hypothesis("two objects", "a-1")]})
+        told = learning.answer(self.project, identifier, {"rule": {"decision": "accept"}})
+        self.assertEqual((told["rule"]["state"], self.proposal(identifier)["state"], told["confirmed"]), ("active", "answered", 1))
+
+    def test_evidence_with_a_path_for_a_round_does_not_reach_outside_the_votes(self) -> None:
+        identifier = self.propose(taste=False)
+        outside = self.project.parent / "outside"
+        self.edit_rule(evidence=[*self.rule()["evidence"], {"round": "../../../outside", "item": "x"}])
+        (self.project.parent / "outside.json.lock").write_text("not ours", encoding="utf-8")
+        touched = []
+        real = locks.alone
+
+        @contextlib.contextmanager
+        def watching(path: object):  # type: ignore[no-untyped-def]
+            touched.append(Path(str(path)).resolve())
+            with real(path):
+                yield
+
+        with mock.patch.object(locks, "alone", watching):
+            told = learning.answer(self.project, identifier, {"rule": {"decision": "accept"}})
+        self.assertEqual((told["rule"]["state"], self.proposal(identifier)["state"]), ("active", "answered"))
+        self.assertTrue(all(path.is_relative_to(self.project) for path in touched), touched)
+        self.assertEqual((self.project.parent / "outside.json.lock").read_text(encoding="utf-8"), "not ours")
+        self.assertFalse(outside.exists())
+
+    def test_propose_and_answer_do_their_writing_under_the_lock_of_learning(self) -> None:
+        held: "list[bool]" = []
+
+        @contextlib.contextmanager
+        def lock(project: object):  # type: ignore[no-untyped-def]
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+        def inside(real: "object") -> "object":
+            def wrapper(*arguments: object, **options: object) -> object:
+                self.assertTrue(held, "written outside the lock")
+                return real(*arguments, **options)  # type: ignore[operator]
+
+            return wrapper
+
+        with mock.patch.object(learning, "_learning_lock", lock), mock.patch.object(rules, "add", inside(rules.add)):
+            identifier = self.propose()
+        with mock.patch.object(learning, "_learning_lock", lock), mock.patch.object(rules, "decide", inside(rules.decide)), mock.patch.object(learning, "_set_field", inside(learning._set_field)):
+            learning.answer(self.project, identifier, {"rule": {"decision": "accept"}, "taste": {"k1": {"decision": "accept"}}})
+        self.assertEqual(held, [])
+
+
+    # A change of taste changes one text in the file, and nothing else in it.
+
+    def write_style(self, text: str) -> bytes:
+        raw = text.encode("utf-8")
+        self.style_file.write_bytes(raw)
+        return raw
+
+    def answer_taste(self) -> dict:
+        identifier = learning.propose(self.project, {"guess": "x", "taste": [self.taste]})["proposal"]
+        return learning.answer(self.project, identifier, {"taste": {"k1": {"decision": "accept"}}})
+
+    def test_the_rest_of_the_file_stays_as_it_was_byte_for_byte(self) -> None:
+        raw = self.write_style('\ufeff{\r\n    "name": "icons-16",\r\n    "n": 1e2,\r\n    "big": 12345678901234567890123,\r\n    "look": {"outline": "old", "outline": "bold lines", "colours": ["flat", "bright"]}\r\n}\r\n')
+        told = self.answer_taste()
+        self.assertEqual(told["taste"], {"k1": "applied"})
+        self.assertEqual(self.style_file.read_bytes(), raw.replace(b'"outline": "bold lines"', b'"outline": "thin lines"'))
+
+    def test_a_text_with_quotes_lines_and_letters_is_written_so_that_it_reads_back_the_same(self) -> None:
+        words = 'a "quoted" line\nand a second, \\ and é and 😀'
+        self.taste["after"] = words
+        self.write_style('{"look": {"outline": "bold lines"}, "outline": "bold lines"}')
+        self.taste["field"] = "look.outline"
+        self.answer_taste()
+        self.assertEqual(json.loads(self.style_file.read_text(encoding="utf-8")), {"look": {"outline": words}, "outline": "bold lines"})
+
+    def test_a_text_in_a_list_is_found_by_its_position(self) -> None:
+        raw = self.write_style('{"look": {"colours": ["flat", ["bold lines"], {"x": "bold lines"}]}}')
+        self.taste["field"] = "look.colours.1.0"
+        self.answer_taste()
+        self.assertEqual(self.style_file.read_bytes(), raw.replace(b'["bold lines"]', b'["thin lines"]'))
+
+    def test_a_change_that_would_alter_anything_else_is_refused_and_nothing_is_written(self) -> None:
+        raw = self.write_style('{"look": {"outline": "bold lines", "n": 1e2}}')
+        parsed = json.loads(raw)
+        for wrong in ({"look": {"outline": "bold lines", "n": 100}}, {"look": {"outline": "bold lines", "n": 1e2, "more": 1}}):
+            with self.subTest(wrong=wrong), self.assertRaises(LearningError):
+                learning._set_field(self.style_file, raw, wrong, ["look", "outline"], "thin lines")
+            self.assertEqual(self.style_file.read_bytes(), raw)
+        self.assertEqual(parsed["look"]["outline"], "bold lines")
+
+    def test_a_file_nested_too_deeply_to_read_is_told_and_not_a_crash(self) -> None:
+        self.write_style("[" * 200_000)
+        with self.assertRaisesRegex(LearningError, "nested"):
+            learning.propose(self.project, {"guess": "x", "taste": [self.taste]})
+        self.style_file.write_text(json.dumps(self.original), encoding="utf-8")
+        identifier = learning.propose(self.project, {"guess": "x", "taste": [self.taste]})["proposal"]
+        self.write_style("[" * 200_000)
+        told = learning.answer(self.project, identifier, {"taste": {"k1": {"decision": "accept"}}})
+        self.assertEqual(told["taste"], {"k1": "stale"})
+        self.assertEqual(len(told["problems"]), 1)
 
 
 class Effect(Case):

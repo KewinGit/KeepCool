@@ -10,6 +10,7 @@ import { soundButton } from './sound.js';
  * Opens the large view.
  * items: what can be gone through; index: where to start; frame: on which frame; draw: straight to the drawing; tab: which tab first.
  * page: { words, chips, places, verdicts, get, set, reasons, setReasons, marks, setMarks, flags, setFlag, onClose }
+ * Returns { close() }, which closes the view and gives back the drawing that was under way, if it had marks.
  */
 export function openBig({ items, index, frame = 0, draw = false, tab = 'big', page }) {
   const { words } = page;
@@ -46,6 +47,13 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
     document.body.classList.remove('lock');
     if (opener && document.contains(opener)) opener.focus();
     if (page.onClose) page.onClose(item(), frame);
+  }
+
+  /** Closes the view from outside, as the close button does. A drawing under way that has marks is given back as {id, marks}, so that it is not lost. */
+  function closeNow() {
+    const unfinished = drawing && marks && marks.marks.length ? { id: item().id, marks } : null;
+    close();
+    return unfinished;
   }
 
   function go(by) {
@@ -351,4 +359,5 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
   document.body.classList.add('lock');
   render();
   closeButton.focus();
+  return { close: closeNow };
 }

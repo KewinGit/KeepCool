@@ -88,7 +88,7 @@ export class Sync {
       } else if (status === 409 && body.state !== 'open') this.close(body);
       else {
         this.onStatus('notSaved');
-        if (status >= 500) this.later(AGAIN_MS);  // a disk that refuses for a moment: the same draft may do later
+        this.later(AGAIN_MS);  // a refusal that is not for good (a disk that refuses for a moment, a busy server): the same draft may do later
       }
     } catch (unreachable) {
       this.onStatus('notSaved');

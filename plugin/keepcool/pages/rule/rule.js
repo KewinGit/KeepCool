@@ -3,11 +3,11 @@
 What is shown is in data.json: the evidence (rejected items, by round), the rule, where it may hold and how it may act, the
 rules it may contradict and the changes to texts of the project. What is sent says only what was decided. */
 
-import { ask, chipRow, h, icon, readable, reasonChips } from './kit.js';
+import { ask, bare, chipRow, h, icon, own, readable, reasonChips } from './kit.js';
 import { openBig } from './big.js';
 import { Player, Screen } from './motion.js';
 import { readState, Sync } from './sync.js';
-import { textsFor } from './texts.js';
+import { languageOf, textsFor } from './texts.js';
 
 const RULE_DECISIONS = ['accept', 'change', 'other', 'none'];
 const TASTE_DECISIONS = ['accept', 'change', 'none'];
@@ -22,7 +22,7 @@ const listOf = (value) => (Array.isArray(value) ? value : []);
 
 // What is decided, as the draft keeps it and as it is sent
 
-const freshState = () => ({ scope: 0, acts: 0, rule: null, ev: {}, taste: {} });
+const freshState = () => ({ scope: 0, acts: 0, rule: null, ev: bare(), taste: bare() });  // by the id of a text of taste, which may be called "constructor"
 
 /** The draft of a page, which may come from an earlier page of the same proposal: whatever does not fit this page is dropped. */
 function readDraft(draft, data) {
@@ -42,7 +42,7 @@ function readDraft(draft, data) {
   const known = new Set(listOf(data.evidence).map(keyOf));
   for (const [key, verdict] of Object.entries(draft.ev && typeof draft.ev === 'object' ? draft.ev : {})) if (known.has(key) && VERDICTS.includes(verdict)) state.ev[key] = verdict;
   for (const entry of listOf(data.taste)) {
-    const one = draft.taste && draft.taste[entry.id];
+    const one = own(draft.taste, entry.id);
     if (!one || !TASTE_DECISIONS.includes(one.decision)) continue;
     if (one.decision === 'change') { if (textOf(one.after).trim()) state.taste[entry.id] = { decision: 'change', after: one.after }; } else state.taste[entry.id] = { decision: one.decision };
   }
@@ -64,7 +64,7 @@ function answersOf(data, state) {
     rule.not_evidence = listOf(data.evidence).filter((entry) => state.ev[keyOf(entry)] === 'irrelevant').map(({ round, item }) => ({ round, item }));
     answers.rule = rule;
   }
-  const taste = {};
+  const taste = bare();
   for (const entry of listOf(data.taste)) {
     const one = state.taste[entry.id];
     if (one) taste[entry.id] = one.decision === 'change' ? { decision: 'change', after: one.after.trim() } : { decision: one.decision };
@@ -114,7 +114,7 @@ function describe(data, words, answers) {
     if (answers.rule.not_evidence.length) lines.push(words.notRelevantCount(answers.rule.not_evidence.length));
   }
   for (const entry of listOf(data.taste)) {
-    const one = (answers.taste || {})[entry.id];
+    const one = own(answers.taste, entry.id);
     if (one) lines.push(words.tasteWhere(entry.file, entry.field) + ': ' + tasteOutcome(words, one).title);
   }
   return lines;
@@ -163,7 +163,7 @@ async function start() {
     return;
   }
   const words = textsFor(data.language);
-  document.documentElement.lang = data.language || 'en';
+  document.documentElement.lang = languageOf(data.language);
   document.title = data.title + ' · KeepCool';
   const evidence = listOf(data.evidence);
   const tastes = listOf(data.taste);
@@ -220,12 +220,12 @@ async function start() {
   const sentView = (answers, here) => {
     const rule = answers.rule && data.rule ? ruleOutcome(data, words, answers.rule) : null;
     const marked = rule ? listOf(answers.rule.not_evidence).map((entry) => evidence.find((one) => one.round === entry.round && one.item === entry.item)).filter(Boolean) : [];
-    const cards = tastes.filter((entry) => answers.taste && answers.taste[entry.id]);
+    const cards = tastes.filter((entry) => own(answers.taste, entry.id));
     document.body.replaceChildren(h('div', { class: 'page' }, head(true),
       h('div', { class: 'sentbanner', role: 'status' }, h('b', {}, words.sentTitle + '.'), ' ', here ? words.sentLead : words.sentOther),
       rule ? h('section', { class: 'sec sentrule' }, data.rule ? h('blockquote', { class: 'quote ruletext' }, data.rule.text) : '', stateBox(rule.title, rule.no), rule.lines.map((line) => h('p', { class: 'mut' }, line)),
         marked.length ? h('p', { class: 'mut' }, words.notRelevantNamed(marked.map((entry) => readable(entry.name || entry.item)).join(', '))) : '') : '',
-      cards.length ? h('div', { class: 'commands' }, cards.map((entry) => taste(entry, () => answers.taste[entry.id], true))) : ''));
+      cards.length ? h('div', { class: 'commands' }, cards.map((entry) => taste(entry, () => own(answers.taste, entry.id), true))) : ''));
   };
 
   let asking = null;

@@ -170,8 +170,13 @@ const ITALIAN = {
 
 export const TEXTS = { en: ENGLISH, it: ITALIAN };
 
+/** The language the words are found in: the one asked for (it, it-IT, it_IT), or English if it is not spoken here. */
+export function languageOf(language) {
+  const code = String(language || '').toLowerCase().split(/[-_]/)[0];
+  return Object.hasOwn(TEXTS, code) ? code : 'en';
+}
+
 /** The words of a language, or the English ones if it is not spoken here. */
 export function textsFor(language) {
-  const code = String(language || '').toLowerCase().split('-')[0];
-  return Object.hasOwn(TEXTS, code) ? TEXTS[code] : ENGLISH;
+  return TEXTS[languageOf(language)];
 }

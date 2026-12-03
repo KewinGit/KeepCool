@@ -79,7 +79,8 @@ def holding(project: "str | Path", round_name: str) -> "list[dict]":
     items: "dict[str, list[str]]" = {}
     for item in document["items"]:
         style = item.get("style") if isinstance(item.get("style"), str) else None
-        for rule in rules.applying(every, style=style, family=document["family"], subject=item["subject"], drawn_by_code=False):
+        subject = item.get("subject") if isinstance(item.get("subject"), str) else None
+        for rule in rules.applying(every, style=style, family=document["family"], subject=subject, drawn_by_code=False):
             items.setdefault(rule["id"], []).append(item["id"])
     levels = formats.RULE_LEVELS
     held = sorted((rule for rule in every if rule["id"] in items), key=lambda rule: levels.index(rule["scope"]["level"]))
@@ -170,6 +171,14 @@ def _read(path: Path, may: "list[str]", known: "dict[str, dict]") -> "tuple[dict
     return marks, None
 
 
+def _writable(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _marks(identifier: str, value: Any, item: dict, problems: "list[str]") -> "list[dict]":
     """The marks of one item, as a list of {"text", "frame"?}; what is wrong with them is added to problems."""
     many = value if isinstance(value, list) else [value]
@@ -178,6 +187,8 @@ def _marks(identifier: str, value: Any, item: dict, problems: "list[str]") -> "l
         said = {"text": one} if isinstance(one, str) else one
         if not isinstance(said, dict) or not isinstance(said.get("text"), str) or not said["text"].strip():
             problems.append(f'"{identifier}": each mark is a text, or an object with a "text" that is not empty')
+        elif not _writable(said["text"]):
+            problems.append(f'"{identifier}": a text has half a character in it (a lone surrogate), which cannot be kept')
         elif len(said["text"]) > MOST_TEXT:
             problems.append(f'"{identifier}": a text has {MOST_TEXT} characters at most, and this one {len(said["text"])}')
         elif "frame" not in said:
@@ -204,9 +215,12 @@ def for_page(project: "str | Path", round_name: str) -> "dict[str, list[dict]]":
     path = project / "keepcool" / "rounds" / round_name / "checks.json"
     if not path.is_file():
         return {}
+    stored = formats.read(path, "checks")
+    if stored["round"] != round_name:
+        raise ChecksError(f"{path.parent.name}/checks.json holds the checks of the round {stored['round']!r}, not of {round_name!r}: run the checks of this round again.")
     active = {rule["id"]: rule for rule in rules.load(project) if rule["state"] == "active"}
     told: "dict[str, list[dict]]" = {}
-    for entry in formats.read(path, "checks")["checks"]:
+    for entry in stored["checks"]:
         rule = active.get(entry["rule"])
         if rule is None or entry["state"] != "done":
             continue

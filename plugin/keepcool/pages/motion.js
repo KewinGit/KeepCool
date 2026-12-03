@@ -5,10 +5,13 @@ address of a picture at every frame would ask for it again each time. */
 
 import { h, scaleToFit } from './kit.js';
 
+/** The shortest time a frame is given. A frame of no time would never use up the time that passes, and the tab would be stuck in the loop that goes through them. */
+const LEAST_MS = 1;
+
 /** Plays a list of durations: calls show(i) at every frame. */
 export class Player {
   constructor(durations, show) {
-    this.durations = durations;
+    this.durations = durations.map((ms) => Math.max(LEAST_MS, Number(ms) || 0));
     this.show = show;
     this.index = 0;
     this.speed = 1;

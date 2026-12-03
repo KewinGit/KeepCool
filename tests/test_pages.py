@@ -17,7 +17,7 @@ from keepcool import formats, pages, proposals, rounds, rules, scenes, trust, vo
 from keepcool.pageserver import PageServer
 
 from .pictures_for_tests import BLUE, GREEN, RED, png, tone, wav
-from .proposals_for_tests import AFTER, CHECK, GUIDANCE, PROJECT, STYLE, garden, propose
+from .proposals_for_tests import AFTER, BEFORE, CHECK, GUIDANCE, PROJECT, STYLE, garden, propose
 from .test_review import call
 
 try:
@@ -270,6 +270,59 @@ class Choose(Case):
         self.assertEqual(page.locator(".ov").count(), 0)
         self.assertEqual(self.said(self.send(page, "Send as it is")), {"red-flower-3": {"choice": "reject", "reasons": ["colours"]}})
 
+    def test_a_newer_draft_closes_the_large_view_properly(self) -> None:
+        page = self.open()
+        page.locator(".exp").first.click()
+        page.locator(".ov").wait_for()
+        self.assertTrue(page.evaluate("document.body.classList.contains('lock')"))
+        self.another_browser(page, {"choices": {"red-flower-2": "reject"}})
+        page.locator(".ov").wait_for(state="detached")
+        self.assertFalse(page.evaluate("document.body.classList.contains('lock')"), "the page can be scrolled again")
+        self.assertEqual(page.locator(".bar-count").text_content(), "0 liked · 1 rejected · 0 almost")
+
+    def test_a_drawing_under_way_when_a_newer_draft_arrives_is_kept(self) -> None:
+        page = self.open()
+        page.locator('.tile[data-id="blue-flower-2"] .pen').click()
+        self.draw(page)
+        self.another_browser(page, {"choices": {"red-flower-2": "reject"}})
+        page.locator(".ov").wait_for(state="detached")
+        self.assertFalse(page.evaluate("document.body.classList.contains('lock')"))
+        self.assertEqual(page.locator(".bar-count").text_content(), "0 liked · 1 rejected · 1 almost")
+        said = self.said(self.send(page, "Send as it is"))
+        self.assertEqual(said["red-flower-2"], {"choice": "reject"})
+        self.assertEqual((said["blue-flower-2"]["choice"], len(said["blue-flower-2"]["almost"]["marks"])), ("almost", 1))
+
+    def test_a_drawing_without_marks_when_a_newer_draft_arrives_is_not_kept(self) -> None:
+        page = self.open()
+        page.locator('.tile[data-id="blue-flower-2"] .pen').click()
+        page.locator(".ov.drawing").wait_for()
+        self.another_browser(page, {"choices": {"red-flower-2": "reject"}})
+        page.locator(".ov").wait_for(state="detached")
+        self.assertEqual(page.locator(".bar-count").text_content(), "0 liked · 1 rejected · 0 almost")
+
+    def test_a_change_the_server_refused_is_sent_again_without_another_change(self) -> None:
+        page = self.open()
+        real_change, refusing = self.server.change, [True]
+        self.server.change = lambda what, body: (400, {"error": "not now"}) if refusing else real_change(what, body)  # type: ignore[method-assign]
+        page.locator(".pic").nth(0).click()
+        page.locator(".bar-status", has_text="trying again").wait_for()
+        refusing.clear()
+        page.locator(".bar-status", has_text="Draft saved").wait_for(timeout=9000)
+        self.problems.clear()  # the browser says, rightly, that a request failed
+        self.assertEqual(formats.read(self.server.draft_file, "draft")["draft"]["choices"], {"red-flower-1": "like"})
+
+    def test_frames_that_last_no_time_do_not_freeze_the_page(self) -> None:
+        document = formats.read(self.folder / "data.json", "view")
+        for item in document["round"]["items"]:
+            for frame in item.get("frames", []):
+                frame["ms"] = 0
+        formats.write(self.folder / "data.json", "view", document)
+        page = self.open()
+        page.wait_for_timeout(500)
+        self.assertEqual(page.evaluate("1 + 1"), 2)
+        page.locator(".pic").nth(0).click()
+        self.assertEqual(page.locator(".bar-count").text_content(), "1 liked · 0 rejected · 0 almost")
+
     def test_holding_a_picture_enlarges_it_and_judges_nothing(self) -> None:
         page = self.open(PHONE)
         box = page.locator(".pic").first.bounding_box()
@@ -395,6 +448,21 @@ class Explore(Case):
         for number in (1, 2):
             page.locator(f'.snd[data-id="hit-{number}"] .wave[aria-pressed=true]').wait_for()
         page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=false]').wait_for()
+
+    def test_a_sound_that_is_missing_does_not_stop_the_row_and_is_tried_again_later(self) -> None:
+        document = formats.read(self.folder / "data.json", "view")
+        first = next(item for item in document["round"]["items"] if item["id"] == "hit-1")
+        first["file"] = "images/late.wav"
+        formats.write(self.folder / "data.json", "view", document)
+        page = self.open()
+        page.locator('.snd[data-id="hit-2"] .wave small', has_text="0.4 s").wait_for()
+        page.locator(".allplay").click()
+        page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=true]').wait_for()
+        page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=false]').wait_for()
+        (self.folder / "images" / "late.wav").write_bytes(tone(0.4))  # it turns up
+        page.locator('.snd[data-id="hit-1"] .wave').click()
+        page.locator('.snd[data-id="hit-1"] .wave[aria-pressed=true]').wait_for()
+        self.problems.clear()  # the browser says, rightly, that the file was not there
 
     def test_a_note_is_found_again_with_the_draft(self) -> None:
         page = self.open()
@@ -799,6 +867,57 @@ class Texts(Case):
                 self.assertGreater(words[1], 100)
 
 
+class Language(Case):
+    def test_a_language_written_with_an_underscore_is_still_a_page(self) -> None:
+        for language, forward, lang in (("it_IT", "Avanti: approva", "it"), ("xx_YY", "Next: approve", "en"), ("it-IT", "Avanti: approva", "it")):
+            with self.subTest(language):
+                document = formats.read(self.folder / "data.json", "view")
+                document["language"] = language
+                formats.write(self.folder / "data.json", "view", document)
+                page = self.open()
+                self.assertEqual(page.locator(".bar-actions .primary").text_content(), forward)
+                self.assertEqual(page.evaluate("document.documentElement.lang"), lang)
+
+
+class NamedConstructor:
+    """An item called "constructor", a name that every object has already: a page that looks things up by name must not find it before it is there."""
+
+    value = "like"
+
+    def list(self, art: Path, items: "list[dict]") -> None:
+        (art / "constructor.png").write_bytes(png(GREEN, 16, 16))
+        items.append({"id": "constructor", "subject": "constructor", "file": "constructor.png"})
+        super().list(art, items)  # type: ignore[misc]
+
+    def judge(self, page: Any) -> None:
+        page.locator('[data-id="constructor"] .pic').click()
+
+    def test_it_is_judged_like_any_other(self) -> None:
+        page = self.open()
+        item = page.locator('[data-id="constructor"]')
+        self.assertIsNone(item.get_attribute("data-v"), "nothing was chosen for it")
+        self.judge(page)
+        self.assertEqual(item.get_attribute("data-v"), self.value)  # type: ignore[attr-defined]
+        self.saved(page)  # type: ignore[attr-defined]
+        self.assertEqual(formats.read(self.server.draft_file, "draft")["draft"]["choices"], {"constructor": self.value})  # type: ignore[attr-defined]
+
+
+class ConstructorInChoose(NamedConstructor, Case):
+    kind = "choose"
+
+
+class ConstructorInExplore(NamedConstructor, Case):
+    kind = "explore"
+
+
+class ConstructorInVerdict(NamedConstructor, Case):
+    kind = "verdict"
+    value = "approve"
+
+    def judge(self, page: Any) -> None:
+        page.locator('[data-id="constructor"] [data-a=approve]').click()
+
+
 class Rule(Case):
     """The page where a proposed rule, and the directions of taste that come with it, are decided."""
 
@@ -1046,6 +1165,19 @@ class Rule(Case):
             self.assertEqual(lines, ["style.md · petals: Accepted: the text changes as shown."])
 
         self.at_both_sizes(check)
+
+    def test_a_text_called_constructor_is_undecided_until_it_is_decided(self) -> None:
+        def prepare() -> None:
+            propose(self.project, taste=[{"id": "constructor", "file": "style.md", "field": "petals", "before": BEFORE, "after": AFTER}])
+
+        def check(page: Any) -> None:
+            card = page.locator(".taste")
+            self.assertEqual(card.locator(".state").count(), 0)
+            self.assertEqual(self.count(page), "Rule: to decide · Taste: 0 of 1 decided")
+            card.locator("[data-a=accept]").click()
+            self.assertEqual(self.send_it(page)[0], {"taste": {"constructor": {"decision": "accept"}}})
+
+        self.at_both_sizes(check, prepare)
 
     def test_a_direction_of_taste_can_be_changed(self) -> None:
         def check(page: Any) -> None:
