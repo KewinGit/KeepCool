@@ -934,6 +934,8 @@ def main(arguments: "list[str] | None" = None) -> int:
         one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
         if action == "start":
             one.add_argument("--wait", type=float, default=START_WAIT_S, help=f"seconds to wait for the server to answer (default {START_WAIT_S:g})")
+            one.add_argument("--as-task", action="store_true", help="Windows only: start it through a task of the scheduler, so that it goes on when an ssh connection that asked for it is closed")
+            one.add_argument("--output", help="write what is said to this file and not to the console, for a program that has none (pythonw)")
         if action == "wait":
             one.add_argument("--at-most", type=float, default=LOAD_WAIT_S, help=f"give up after this many seconds, with exit code 1 (default {LOAD_WAIT_S:g})")
             one.add_argument("--poll", type=float, default=LOAD_POLL_S, help=f"seconds between two looks at the card (default {LOAD_POLL_S:g})")
@@ -945,12 +947,24 @@ def main(arguments: "list[str] | None" = None) -> int:
             one.add_argument("--wait-above-gpu-percent", type=float, help="wait while the card works above this percent (0: never)")
             one.add_argument("--wait-below-free-vram-mb", type=float, help="wait while less than this many MiB of video memory are free for ComfyUI (0: never)")
     options = parser.parse_args(arguments)
+    if getattr(options, "output", None):
+        with open(options.output, "w", encoding="utf-8", buffering=1) as stream, contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+            return _act(options)
+    return _act(options)
+
+
+def _act(options: argparse.Namespace) -> int:
     try:
         code = 0
         if options.action == "status":
             result: Any = status(options.home)
         elif options.action == "start":
-            result = start(options.home, wait_s=options.wait)
+            if options.as_task:
+                from . import remote  # only here: the module needs this one
+
+                result = remote.start_as_task(options.home, wait_s=options.wait)
+            else:
+                result = start(options.home, wait_s=options.wait)
         elif options.action == "stop":
             result = stop(options.home)
         elif options.action == "free":

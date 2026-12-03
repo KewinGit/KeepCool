@@ -69,7 +69,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import comfy, formats, locks, models, pixel, recipes, rounds, rules, server, trust
+from . import comfy, formats, locks, models, pixel, recipes, remote, rounds, rules, server, trust
 
 #: The folder of the plans, in the keepcool folder of the project. It is kept out of git (see setup.py).
 FOLDER = "generated"
@@ -703,7 +703,7 @@ def _make_pass(state: dict, document: dict, action: str, jobs: "list[dict]", ext
 def _server(home: "str | Path | None", say: "Callable[[str], None]", recipe: str, root: Path) -> "tuple[comfy.Comfy, bool]":
     """The server, started if there was none, and what the models say: GenerateError if the server lacks something that the recipe needs."""
     try:
-        client, started = server.ensure(home)
+        client, started = (remote.ensure if remote.in_use(home) else server.ensure)(home)
     except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError) as error:
         raise GenerateError(str(error)) from None
     say("ComfyUI was not running: it was started for this run" if started else "ComfyUI is running already: it is used as it is")
@@ -721,7 +721,7 @@ def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable
     if keep:
         return {"started_by_this_run": True, "stopped": False, "why": "kept for the redoing; stop it with the comfy stop command when the round is done"}
     try:
-        server.stop(home)
+        (remote.stop if remote.in_use(home) else server.stop)(home)
     except server.ServerError as error:
         return {"started_by_this_run": True, "stopped": False, "why": str(error)}
     say("ComfyUI, which this run started, was stopped")

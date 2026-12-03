@@ -41,6 +41,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -674,6 +675,31 @@ def add(project: "str | Path", key: str) -> dict:
     return {"added": True, "model": model}
 
 
+#: How long the list of models that comes from another machine may be.
+MAX_REMOTE_LIST = 4 * 1024 * 1024
+
+
+def for_remote(what: str, *, home: "str | Path | None" = None, models_folder: "str | Path | None" = None, check: bool = False, files: "list[str] | None" = None, yes_to: "list[str] | None" = None) -> Any:
+    """list or download for a project that is on another machine: its list of models comes on standard input, as the JSON list of "models" of its keepcool.json.
+
+    It is looked at as the models of a project are, with the same checks of each entry, and the same rule of the yes: nothing
+    is downloaded but what the yes names with its exact size. The list goes into a folder of its own that is made for the call
+    and thrown away, so nothing is written in any project. The result is that of list or download, with no project in it.
+    """
+    text = sys.stdin.buffer.read(MAX_REMOTE_LIST + 1)
+    try:
+        entries = json.loads(text.decode("utf-8")) if len(text) <= MAX_REMOTE_LIST else None
+    except ValueError:
+        entries = None
+    if not isinstance(entries, list):
+        raise ModelsError("what comes on standard input must be the list of models of a project: a JSON list, at most 4 MiB.")
+    with tempfile.TemporaryDirectory(prefix="keepcool-remote-") as folder:
+        formats.write(Path(folder) / "keepcool" / "keepcool.json", "config", {"models": entries})
+        if what == "list":
+            return {**report(folder, home=home, models_folder=models_folder, check=check), "project": None}
+        return download(folder, files or [], yes_to or [], home=home, models_folder=models_folder)
+
+
 def main(arguments: "list[str] | None" = None) -> int:
     """The models of a project and of this machine. Says, in JSON, what is so or what happened."""
     parser = argparse.ArgumentParser(prog="python kc.py models", description="The models a project needs: what is there, downloading, what is not needed any more.")
@@ -684,13 +710,19 @@ def main(arguments: "list[str] | None" = None) -> int:
         ("unused", "say which downloaded models no project needs any more; deletes nothing"),
         ("starter", "list the models that KeepCool offers"),
         ("add", "add a starter model to the project"),
+        ("for-remote", "list or download the models of a project of another machine, whose list comes on standard input (used by the remote command)"),
     ):
         one = actions.add_parser(action, help=words)
-        if action in ("list", "download", "unused"):
+        if action in ("list", "download", "unused", "for-remote"):
             one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
-        if action in ("list", "download", "unused"):
+        if action == "for-remote":
+            one.add_argument("what", choices=("list", "download"))
+            one.add_argument("--check", action="store_true", help="compute the fingerprints again, even where the file has not changed")
+            one.add_argument("--file", action="append", dest="files", help="a model to download, by file name (or folder/file); may be repeated")
+            one.add_argument("--yes-to", action="append", dest="yes_to", help="NAME=BYTES, as for download")
+        if action in ("list", "download", "unused", "for-remote"):
             one.add_argument("--models-folder", help='the models folder of ComfyUI, if not the "models_folder" of config.json')
-        if action != "unused" and action != "starter":
+        if action not in ("unused", "starter", "for-remote"):
             one.add_argument("--project", default=".", help="the folder of the project")
         if action == "list":
             one.add_argument("--check", action="store_true", help="compute the fingerprints again, even where the file has not changed")
@@ -711,6 +743,9 @@ def main(arguments: "list[str] | None" = None) -> int:
             for entry in result:
                 if entry["state"] == "failed":
                     print(f"keepcool: {entry['problem']}", file=sys.stderr)
+        elif options.action == "for-remote":
+            result = for_remote(options.what, home=home, models_folder=options.models_folder, check=options.check, files=options.files, yes_to=options.yes_to)
+            code = 0 if options.what == "list" or all(entry["state"] in ("downloaded", "already there") for entry in result) else 1
         elif options.action == "unused":
             result = unused(home=home, models_folder=options.models_folder)
         elif options.action == "starter":

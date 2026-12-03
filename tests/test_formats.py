@@ -35,7 +35,9 @@ SAMPLES = {
         "projects": [{"path": "/work/game", "models": []}],
         "models_folder": "/work/comfyui/models",
         "pixel": {"python": "/work/venv/bin/python"},
+        "remote": {"host": "gpu-box", "python": "C:/Python/python.exe", "kc": "C:/KeepCool/kc.py", "port": 8188, "local_port": 8189, "system": "windows"},
     },
+    "tunnel": {"pid": 4243, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "host": "gpu-box", "port": 8188, "local_port": 8189, "log": "/home/me/.keepcool/tunnel.log", "command": ["ssh", "-N"]},
     "server": {"pid": 4242, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "address": "http://127.0.0.1:8188", "log": "/home/me/.keepcool/comfyui.log", "command": ["python", "main.py"]},
     "approved": {"commands": [{"project": "/work/game", "run": ["python", "draw.py"], "cwd": ".", "state": "approved", "at": "2026-01-31T09:30:00Z"}]},
     "trustview": {"title": "Commands to approve", "project": "game", "folder": "/work/game", "language": "en", "commands": [{"key": "c1", "run": ["python", "draw.py"]}]},
@@ -1392,6 +1394,22 @@ class Models(Case):
     def test_the_machine_says_where_comfyui_keeps_its_models(self) -> None:
         self.put(self.stored("machine", models_folder=5))
         self.refused("machine", '"models_folder"', "a string")
+
+    def test_the_remote_machine_cannot_name_an_option_or_carry_a_character_that_a_command_line_reads(self) -> None:
+        for host in ("-oProxyCommand=x", "", "a b", "host;ls", "user@host\n", "a'b", "-x", 5, "h" * 300):
+            with self.subTest(host=host):
+                self.put(self.stored("machine", remote={**SAMPLES["machine"]["remote"], "host": host}))
+                self.refused("machine", '"host"')
+        for name in ("python", "kc", "ssh"):
+            for bad in ('a"b', "a%PATH%", "a!b", "a^b", "a&b", "a|b", "a<b", "a>b", "a\nb", "a'b", "", 3):
+                with self.subTest(name=name, bad=bad):
+                    self.put(self.stored("machine", remote={**SAMPLES["machine"]["remote"], name: bad}))
+                    self.refused("machine", f'"{name}"')
+        for change in ({"port": 0}, {"local_port": 70000}, {"port": "8188"}, {"port": True}, {"system": "plan9"}):
+            with self.subTest(change=change):
+                self.put(self.stored("machine", remote={**SAMPLES["machine"]["remote"], **change}))
+                self.refused("machine", '"remote"')
+        formats.write(self.path, "machine", {"remote": {**SAMPLES["machine"]["remote"], "host": "me@gpu-box.local", "python": "C:/Program Files/Python/python.exe"}})
 
     def test_a_starter_model_is_complete_and_has_a_key(self) -> None:
         for change, fragment in (

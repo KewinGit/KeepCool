@@ -1,0 +1,527 @@
+"""ComfyUI on another machine: the project and Claude are here, ComfyUI and the graphics card are there.
+
+Two machines, here called this one and the other one. This one reaches the other with ssh, with no password (a key), and
+ComfyUI there has no password either, so it listens on 127.0.0.1 over there and is reached through a tunnel: an ssh process on
+this machine that forwards a port of this machine to the port of ComfyUI on the other, "ssh -N -L 127.0.0.1:LOCAL:127.0.0.1:PORT".
+So the address of ComfyUI on this machine is still one on this machine, which is the only kind that comfy.py accepts, and
+nothing is open on the network. KeepCool is on both machines: starting ComfyUI and downloading the models are done over there,
+by this very program, run through ssh.
+
+The settings are the "remote" of the machine config (config.json of the .keepcool folder of the user, on this machine):
+the ssh host, the path of Python and of kc.py on the other machine, the port of ComfyUI there and the port of the tunnel here,
+optionally the ssh program, and the system there ("windows", the default, or "posix"). They are written by the config command
+and read from that file only: never from a file of a project, because a project can come from anywhere and the host and the
+paths are what is run. The host is checked so that it can never be read by ssh as an option, and ssh is given "--" before it.
+
+Every ssh call has BatchMode on (never a question, so a missing key is an error and not a wait), a limit to the time the
+connection may take, a limit to the whole call, and no window on Windows. The command for the other machine is built as one
+text, as ssh does: for Windows, where the command is run by cmd.exe, with the rules of its command lines, for a system of the
+posix kind with shlex. cmd.exe takes away the first and the last quote of a command that starts with a quote, which breaks a
+path with a space in it, so the command starts with call. Values that cmd.exe reads in its own way (quotes, %, !, ^, &, |, <, >,
+line breaks) are refused, not quoted.
+
+What was opened is remembered in tunnel.json: the pid and the moment the process began, as server.json does for the server, so
+that only that process is ever ended, and never another one that came to have its number.
+
+Over there a server that was started by an ssh command dies a few seconds after the connection closes, on Windows. So there
+the server is started by a task of the Windows scheduler (start_as_task, which "comfy start --as-task" runs): the task is made,
+run and removed again, and the server it started goes on. Output has to go to a file, because pythonw has no console.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from . import formats, locks, models, rounds, server, setup
+from .comfy import Comfy, ComfyError
+from .server import ServerError
+from .trust import default_home
+
+_ON_WINDOWS = sys.platform == "win32"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+RECORD = "tunnel.json"
+LOG = "tunnel.log"
+
+#: The only name a task of the scheduler is ever made, run and removed under, and the file where what it runs says what it says.
+TASK_NAME = "KeepCool ComfyUI"
+TASK_LOG = "comfyui-task.log"
+#: schtasks does not take a command to run of more characters than this.
+TASK_COMMAND_MAX = 261
+
+#: How long a quick call of ssh may take, how long the connection may take, and how long a list of models may (a fingerprint of a big file takes a while).
+SSH_S = 30.0
+CONNECT_S = 10
+LIST_S = 900.0
+DOWNLOAD_S = 6 * 3600.0
+ASK_S = 2.0
+STOP_WAIT_S = 20.0
+_LOG_TAIL = 2000
+
+
+class RemoteError(ServerError):
+    """The other machine cannot be reached, or does not do what was asked. The message says why, and what to do."""
+
+
+@dataclass(frozen=True)
+class Remote:
+    """The "remote" of the machine config."""
+
+    host: str
+    python: str
+    kc: str
+    port: int = 8188
+    local_port: int = 8188
+    ssh: "str | None" = None
+    system: str = "windows"
+
+    @property
+    def address(self) -> str:
+        """Where ComfyUI is on this machine: the end of the tunnel."""
+        return f"http://127.0.0.1:{self.local_port}"
+
+
+# The settings
+
+
+def settings(home: "str | Path | None" = None) -> "Remote | None":
+    """The remote of this machine, None if it has none. A config that is not sound is a FormatError."""
+    document = (setup._read_machine(server._home(home)) or {}).get("remote")
+    if not isinstance(document, dict):
+        return None
+    return Remote(document["host"], document["python"], document["kc"], document.get("port", 8188), document.get("local_port", 8188), document.get("ssh"), document.get("system", "windows"))
+
+
+def configure(
+    home: "str | Path | None" = None,
+    *,
+    host: str,
+    python: str,
+    kc: str,
+    port: int = 8188,
+    local_port: int = 8188,
+    ssh: "str | None" = None,
+    system: str = "windows",
+) -> dict:
+    """Writes the remote into the machine config, and the address of the tunnel as the address of ComfyUI. A value that is not sound is a FormatError and nothing is written."""
+    home = server._home(home)
+    wanted = {"host": host, "python": python, "kc": kc, "port": port, "local_port": local_port, "system": system, **({"ssh": ssh} if ssh is not None else {})}
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / "config.json"
+    try:
+        with locks.alone(path):
+            document = setup._read_machine(home) or {}
+            comfyui = {**(document.get("comfyui") or {}), "url": Remote(host, python, kc, port, local_port).address}
+            formats.write(path, "machine", {**document, "remote": wanted, "comfyui": comfyui})
+    except TimeoutError as error:
+        raise RemoteError(str(error)) from None
+    return {"remote": wanted, "address": comfyui["url"]}
+
+
+def in_use(home: "str | Path | None" = None) -> bool:
+    """True if there is a remote and the address of ComfyUI is the end of its tunnel: then the server is started and stopped over there."""
+    try:
+        found = settings(home)
+        if found is None:
+            return False
+        _, host, port = Comfy._check_address(server.settings(home).address, False)
+    except (OSError, formats.FormatError, ComfyError):
+        return False
+    return host in ("127.0.0.1", "localhost") and port == found.local_port
+
+
+def _need(home: Path) -> Remote:
+    found = settings(home)
+    if found is None:
+        raise RemoteError('There is no remote on this machine. Write it once with: python kc.py remote config --host HOST --python PATH --kc PATH [--port 8188] [--local-port 8188] [--system windows|posix]')
+    return found
+
+
+# Calls to the other machine
+
+
+def command_line(remote: Remote, arguments: "list[str]") -> str:
+    """The command for the other machine, as one text: its Python, its kc.py and the arguments, quoted for its system."""
+    parts = [remote.python, remote.kc, *arguments]
+    if remote.system == "posix":
+        return shlex.join(parts)
+    for part in parts:
+        if not part or any(character in formats._REMOTE_FORBIDDEN for character in part):
+            raise RemoteError(f"{formats._show(part)} cannot be put in a command for Windows: it has a quote, %, !, ^, &, |, <, > or a line break in it, or nothing at all.")
+    return "call " + subprocess.list2cmdline(parts)
+
+
+def _ssh_program(remote: Remote) -> str:
+    if remote.ssh:
+        return remote.ssh
+    found = rounds.find_program("ssh", Path.home())
+    if found is None:
+        raise RemoteError('The ssh program is not there (a name without a folder is looked for in the PATH only). Give its path with: python kc.py remote config --ssh PATH ...')
+    return found
+
+
+def _ssh_options(extra: "list[str] | None" = None) -> "list[str]":
+    return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={CONNECT_S}", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", *(extra or [])]
+
+
+def _said(done: "subprocess.CompletedProcess[bytes]") -> str:
+    return " ".join((done.stderr.decode("utf-8", "replace") + " " + done.stdout.decode("utf-8", "replace")).split())[-400:] or "it said nothing"
+
+
+def _call(remote: Remote, arguments: "list[str]", *, stdin: "bytes | None" = None, timeout: "float | None" = None) -> "subprocess.CompletedProcess[bytes]":
+    """One command of kc.py on the other machine. RemoteError if ssh could not do it (it ends with 255 then), or took too long."""
+    timeout = SSH_S if timeout is None else timeout
+    line = [_ssh_program(remote), *_ssh_options(), "--", remote.host, command_line(remote, arguments)]
+    try:
+        with subprocess.Popen(line, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW if _ON_WINDOWS else 0) as process:
+            try:
+                said, complained = process.communicate(stdin, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                server._kill_tree(process.pid)  # with what it started: a program that holds the pipes open would keep the wait going
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    process.communicate(timeout=5)
+                raise RemoteError(f"ssh to {remote.host} did not answer within {timeout:g} seconds.") from None
+        done = subprocess.CompletedProcess(line, process.returncode, said, complained)
+    except (OSError, ValueError) as error:
+        raise RemoteError(f"ssh could not be run ({error})") from None
+    if done.returncode == 255:
+        raise RemoteError(f"ssh to {remote.host} failed: {_said(done)}")
+    return done
+
+
+def _json_of(remote: Remote, done: "subprocess.CompletedProcess[bytes]") -> Any:
+    try:
+        return json.loads(done.stdout.decode("utf-8"))
+    except ValueError:
+        raise RemoteError(f"kc.py on {remote.host} did not give JSON ({_said(done)}).") from None
+
+
+def _kc(remote: Remote, arguments: "list[str]", *, stdin: "bytes | None" = None, timeout: "float | None" = None) -> Any:
+    """What a command of kc.py on the other machine says, as JSON. RemoteError, with what it said, if it ended with an error."""
+    done = _call(remote, arguments, stdin=stdin, timeout=timeout)
+    if done.returncode != 0:
+        raise RemoteError(f"kc.py on {remote.host} ended with {done.returncode}: {_said(done)}")
+    return _json_of(remote, done)
+
+
+# The tunnel
+
+
+def _read_record(home: Path) -> "dict | None":
+    try:
+        return formats.read(home / RECORD, "tunnel")
+    except FileNotFoundError:
+        return None
+
+
+def _forget(home: Path, pid: int) -> None:
+    with contextlib.suppress(FileNotFoundError, formats.FormatError, TimeoutError):
+        with locks.alone(home / RECORD):
+            record = _read_record(home)
+            if record is not None and record["pid"] == pid:
+                (home / RECORD).unlink()
+
+
+def _answers(remote: Remote) -> "str | None":
+    """The version of ComfyUI if it answers at the end of the tunnel, else None; something that is not ComfyUI there is no answer."""
+    try:
+        comfy = Comfy(remote.address, request_s=ASK_S)
+        return comfy.version().version if server._listening(comfy) else None
+    except ComfyError:
+        return None
+
+
+def _tail(path: Path) -> str:
+    return server._log_tail(path)
+
+
+def _open_tunnel(home: Path, remote: Remote, wait_s: float, poll_s: float) -> dict:
+    """Opens the tunnel, unless one of ours stands and answers, and waits until ComfyUI answers through it."""
+    log = home / LOG
+    home.mkdir(parents=True, exist_ok=True)
+    process: "subprocess.Popen[bytes] | None" = None
+    try:
+        with locks.alone(home / RECORD):  # two sessions that start at once make one tunnel
+            record = _read_record(home)
+            if record is not None and server.is_alive(record):
+                if _answers(remote) is not None:
+                    return {"opened": False, "pid": record["pid"]}
+                server._kill_tree(record["pid"])  # it stands and does not carry: it is ours, and it is made again
+            if record is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    (home / RECORD).unlink()
+            line = [_ssh_program(remote), *_ssh_options(["-o", "ExitOnForwardFailure=yes"]), "-N", "-L", f"127.0.0.1:{remote.local_port}:127.0.0.1:{remote.port}", "--", remote.host]
+            group: "dict[str, Any]" = {"creationflags": _NO_WINDOW} if _ON_WINDOWS else {"start_new_session": True}
+            try:
+                with open(log, "wb") as out:
+                    server._reap()
+                    process = subprocess.Popen(line, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **group)
+                    server._children.append(process)
+            except (OSError, ValueError) as error:
+                raise RemoteError(f"The tunnel could not be opened: {error}") from None
+            formats.write(home / RECORD, "tunnel", {"pid": process.pid, "began": server.process_began(process.pid) or "", "started": formats.timestamp(), "host": remote.host, "port": remote.port, "local_port": remote.local_port, "log": str(log), "command": line})
+    except TimeoutError as error:
+        raise RemoteError(str(error)) from None
+    end = time.monotonic() + wait_s
+    while _answers(remote) is None:
+        if process.poll() is not None:
+            _forget(home, process.pid)
+            raise RemoteError(f"The tunnel to {remote.host} ended at once with {process.returncode}, so port {remote.local_port} of this machine is not forwarded. Its log ({log}) says:\n{_tail(log)}")
+        if time.monotonic() > end:
+            raise RemoteError(f"ComfyUI does not answer through the tunnel (process {process.pid}, port {remote.local_port}) after {wait_s:g} seconds. The tunnel stays open: run the start command again to go on waiting. Its log ({log}) says:\n{_tail(log)}")
+        time.sleep(poll_s)
+    return {"opened": True, "pid": process.pid}
+
+
+def status(home: "str | Path | None" = None) -> dict:
+    """Whether ssh gets in, whether kc.py answers over there, and whether the tunnel stands and carries ComfyUI. Never raises for what is wrong over there."""
+    home = server._home(home)
+    remote = _need(home)
+    result: dict = {"host": remote.host, "system": remote.system, "ssh": {"ok": False, "problem": None}, "kc": None, "tunnel": {"standing": False, "answers": False, "pid": None, "address": remote.address}}
+    try:
+        done = _call(remote, ["comfy", "status"])
+        result["ssh"]["ok"] = True
+        try:
+            if done.returncode != 0:
+                raise RemoteError(f"it ended with {done.returncode}: {_said(done)}")
+            result["kc"] = {"ok": True, "comfy": _json_of(remote, done)}
+        except RemoteError as error:
+            result["kc"] = {"ok": False, "problem": str(error)}
+    except RemoteError as error:
+        result["ssh"]["problem"] = str(error)
+    record = _read_record(home)
+    ours = record is not None and server.is_alive(record)
+    result["tunnel"].update(standing=ours, pid=record["pid"] if ours else None, answers=_answers(remote) is not None)
+    return result
+
+
+def start(home: "str | Path | None" = None, *, wait_s: float = server.START_WAIT_S, poll_s: float = server.START_POLL_S) -> dict:
+    """Makes sure ComfyUI over there answers at the end of the tunnel on this machine, and says what was done.
+
+    A tunnel that stands and answers is used as it is. Otherwise the other machine is asked to start ComfyUI (which it does
+    so that it outlives the connection), and then the tunnel is opened and waited for. The result is that of the start of
+    server.py, with "tunnel" added.
+    """
+    home = server._home(home)
+    remote = _need(home)
+    version = _answers(remote)
+    if version is not None:
+        record = _read_record(home)
+        pid = record["pid"] if record is not None and server.is_alive(record) else None
+        return {"started": False, "how": "already running", "address": remote.address, "version": version, "waited_s": 0.0, "warnings": [], "tunnel": {"opened": False, "pid": pid}}
+    began = time.monotonic()
+    arguments = ["comfy", "start", "--wait", f"{wait_s:g}", *(["--as-task"] if remote.system == "windows" else [])]
+    there = _kc(remote, arguments, timeout=wait_s + 60)
+    tunnel = _open_tunnel(home, remote, max(wait_s - (time.monotonic() - began), 10.0), poll_s)
+    return {**there, "address": remote.address, "version": _answers(remote) or there.get("version"), "tunnel": tunnel, "remote": there}
+
+
+def ensure(home: "str | Path | None" = None, **options: Any) -> "tuple[Comfy, bool]":
+    """A client of ComfyUI through the tunnel, and whether the call started the server over there. The same as server.ensure."""
+    result = start(home, **options)
+    return Comfy(result["address"]), bool(result["started"])
+
+
+def stop(home: "str | Path | None" = None) -> dict:
+    """Closes the tunnel that was opened, and only that process, then asks the other machine to stop its server.
+
+    The server over there is stopped by its own rules: only one that KeepCool started, and only with an empty queue. If it is
+    not stopped, RemoteError says why; the tunnel is closed in any case.
+    """
+    home = server._home(home)
+    remote = _need(home)
+    record = _read_record(home)
+    closed: dict = {"closed": False, "pid": None}
+    if record is None:
+        closed["reason"] = "KeepCool opened no tunnel"
+    elif not server.is_alive(record):
+        _forget(home, record["pid"])
+        closed.update(pid=record["pid"], reason="the process of the tunnel is gone" + ("; the number belongs to another program now, which was left alone" if server.process_began(record["pid"]) is not None else ""))
+    else:
+        server._kill_tree(record["pid"])
+        end = time.monotonic() + STOP_WAIT_S
+        while server.process_began(record["pid"]) == record["began"] and time.monotonic() < end:
+            time.sleep(0.1)
+        _forget(home, record["pid"])
+        closed.update(closed=server.process_began(record["pid"]) != record["began"], pid=record["pid"])
+    try:
+        there = _kc(remote, ["comfy", "stop"])
+    except RemoteError as error:
+        raise RemoteError(f"The server on {remote.host} was not stopped ({'the tunnel was closed' if closed['closed'] else 'no tunnel was closed'}): {error}") from None
+    return {"tunnel": closed, "server": there}
+
+
+# The models, which are over there
+
+
+def models_of(home: "str | Path | None", what: str, project: "str | Path", *, files: "list[str] | None" = None, yes_to: "list[str] | None" = None, check: bool = False) -> "tuple[dict | list, int]":
+    """The models of a project of this machine, looked at or downloaded on the other one: its list is sent on standard input.
+
+    what is "list" or "download". The yes is the one of models.py, which is checked over there: the name and the exact size.
+    Returns what was said over there, and its exit code. RemoteError if it refused, with what it said.
+    """
+    remote = _need(server._home(home))
+    root = models._project(project)
+    path = root / "keepcool" / "keepcool.json"
+    if not path.is_file():
+        raise RemoteError(f'{path}: this project has no keepcool/keepcool.json yet: run "setup create" first.')
+    entries = formats.read(path, "config").get("models", [])
+    arguments = ["models", "for-remote", what]
+    arguments += ["--check"] if check else []
+    for name in files or []:
+        arguments += ["--file", name]
+    for yes in yes_to or []:
+        arguments += ["--yes-to", yes]
+    done = _call(remote, arguments, stdin=json.dumps(entries).encode("utf-8"), timeout=LIST_S if what == "list" else DOWNLOAD_S)
+    if not done.stdout.strip():
+        raise RemoteError(f"kc.py on {remote.host} ended with {done.returncode}: {_said(done)}")
+    return _json_of(remote, done), done.returncode
+
+
+# The server as a task of the scheduler (on Windows, where this is)
+
+
+def _schtasks(arguments: "list[str]") -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False, creationflags=_NO_WINDOW)
+
+
+def start_as_task(
+    home: "str | Path | None" = None,
+    *,
+    wait_s: float = server.START_WAIT_S,
+    poll_s: float = server.START_POLL_S,
+    runner: "Callable[[list[str]], subprocess.CompletedProcess[str]] | None" = None,
+    interpreter: "str | None" = None,
+) -> dict:
+    """Starts ComfyUI through a task of the Windows scheduler, so that it goes on when the ssh connection that asked is closed.
+
+    A server that answers is used, and no task is made. Otherwise the task KeepCool ComfyUI is made (/f replaces a task of
+    that name, and no other name is ever used), run with pythonw.exe on kc.py "comfy start", whose output goes to a file in
+    the home folder because there is no console, and waited for until the server answers. The task is removed in the end,
+    also when the server did not start; the server that it started goes on without it. It is made to start at 00:00 once, which
+    has passed, so it never starts by itself. runner takes the whole command line of schtasks; tests give it a fake.
+    """
+    if not _ON_WINDOWS:
+        raise ServerError("--as-task is only on Windows, where a server started over ssh ends with the connection. Elsewhere plain 'comfy start' is enough: the server it starts has a session of its own.")
+    home = server._home(home)
+    pythonw = Path(interpreter or sys.executable).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        raise ServerError(f"{pythonw} is not there: the task needs the Python that has no console window.")
+    log = home / TASK_LOG
+    command = subprocess.list2cmdline([str(pythonw), str(Path(__file__).resolve().parent.parent / "kc.py"), "comfy", "start", *(["--home", str(home)] if home != default_home() else []), "--wait", f"{wait_s:g}", "--output", str(log)])
+    if len(command) > TASK_COMMAND_MAX:
+        raise ServerError(f"The command of the task would be {len(command)} characters, and the scheduler takes at most {TASK_COMMAND_MAX}: put KeepCool and the home folder in shorter paths.")
+    config = server.settings(home)
+    comfy = server._comfy(config.address)
+    found = server._answering(comfy)
+    if found is not None:
+        return server._already(home, config, found)
+    run = runner or _schtasks
+    schtasks = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "schtasks.exe")
+    home.mkdir(parents=True, exist_ok=True)
+
+    def ask(*arguments: str) -> "subprocess.CompletedProcess[str]":
+        try:
+            return run([schtasks, *arguments])
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ServerError(f"schtasks could not be run ({error})") from None
+
+    warnings: "list[str]" = []
+    began = time.monotonic()
+    try:
+        for arguments, what in (
+            (("/create", "/tn", TASK_NAME, "/tr", command, "/sc", "once", "/st", "00:00", "/f"), "make the task"),
+            (("/run", "/tn", TASK_NAME), "run the task"),
+        ):
+            done = ask(*arguments)
+            if done.returncode != 0:
+                raise ServerError(f"The scheduler would not {what}: {' '.join((done.stderr + ' ' + done.stdout).split())[:300] or 'it said nothing'}")
+        end = began + wait_s
+        while True:
+            found = server._answering_while_starting(comfy)
+            if found is not None:
+                break
+            if time.monotonic() > end:
+                raise ServerError(f"ComfyUI does not answer at {config.address} after {wait_s:g} seconds. What the task said ({log}):\n{_tail(log)}")
+            time.sleep(poll_s)
+    finally:
+        try:
+            if ask("/delete", "/tn", TASK_NAME, "/f").returncode != 0:
+                warnings.append(f'The task "{TASK_NAME}" could not be removed: remove it with schtasks /delete /tn "{TASK_NAME}" /f.')
+        except ServerError as error:
+            warnings.append(str(error))
+    record = server.read_record(home)
+    ours = bool(record) and record["address"] == config.address and server.is_alive(record)
+    return {"started": True, "how": f'a task of the scheduler, "{TASK_NAME}", removed again', "address": config.address, "version": found.version, "pid": record["pid"] if ours else None, "log": record["log"] if ours else None, "waited_s": round(time.monotonic() - began, 1), "warnings": warnings}
+
+
+# The command
+
+
+def main(arguments: "list[str] | None" = None) -> int:
+    """ComfyUI on another machine: the settings, whether it can be reached, starting and stopping it, its models. JSON on stdout."""
+    parser = argparse.ArgumentParser(prog="python kc.py remote", description="ComfyUI on another machine, reached with ssh and a tunnel.")
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, words in (
+        ("config", "write the other machine in the machine config"),
+        ("status", "say whether ssh gets in, whether kc.py answers over there and whether the tunnel stands"),
+        ("start", "start ComfyUI over there and open the tunnel to it"),
+        ("stop", "close the tunnel that was opened and stop the server over there if KeepCool started it"),
+        ("models", "the models of a project, over there"),
+    ):
+        one = actions.add_parser(action, help=words)
+        one.add_argument("--home", help="the .keepcool folder of the user, if not the usual one")
+        if action == "start":
+            one.add_argument("--wait", type=float, default=server.START_WAIT_S, help=f"seconds to wait for ComfyUI to answer (default {server.START_WAIT_S:g})")
+        if action == "config":
+            one.add_argument("--host", required=True, help="the ssh host of the other machine: a name, or user@name")
+            one.add_argument("--python", required=True, dest="python", help="the path of Python on the other machine")
+            one.add_argument("--kc", required=True, help="the path of kc.py on the other machine")
+            one.add_argument("--port", type=int, default=8188, help="the port of ComfyUI on the other machine (default 8188)")
+            one.add_argument("--local-port", type=int, default=8188, help="the port of the tunnel on this machine (default 8188)")
+            one.add_argument("--ssh", help="the path of the ssh program, if it is not in the PATH")
+            one.add_argument("--system", choices=formats.REMOTE_SYSTEMS, default="windows", help="the system of the other machine (default windows)")
+        if action == "models":
+            kinds = one.add_subparsers(dest="what", required=True)
+            for what in ("list", "download"):
+                kind = kinds.add_parser(what)
+                kind.add_argument("--project", default=".", help="the folder of the project")
+                if what == "list":
+                    kind.add_argument("--check", action="store_true", help="compute the fingerprints again")
+                else:
+                    kind.add_argument("--file", action="append", required=True, dest="files", help="a model to download, by file name (or folder/file); may be repeated")
+                    kind.add_argument("--yes-to", action="append", required=True, dest="yes_to", help="NAME=BYTES: the name and exact size that were shown to the person; one for each --file")
+    options = parser.parse_args(arguments)
+    try:
+        code = 0
+        if options.action == "config":
+            result: Any = configure(options.home, host=options.host, python=options.python, kc=options.kc, port=options.port, local_port=options.local_port, ssh=options.ssh, system=options.system)
+        elif options.action == "status":
+            result = status(options.home)
+        elif options.action == "start":
+            result = start(options.home, wait_s=options.wait)
+        elif options.action == "stop":
+            result = stop(options.home)
+        else:
+            result, code = models_of(options.home, options.what, options.project, files=getattr(options, "files", None), yes_to=getattr(options, "yes_to", None), check=getattr(options, "check", False))
+    except (OSError, formats.FormatError, ComfyError, ServerError, models.ModelsError) as error:
+        print(f"keepcool: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

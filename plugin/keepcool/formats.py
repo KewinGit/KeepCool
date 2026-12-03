@@ -769,6 +769,40 @@ def _command_problems(where: str, command: Any) -> list[str]:
     return []
 
 
+#: What may not be in a path or a host that is put into a command line for another machine: quotes, the characters that cmd.exe
+#: or a shell reads, and control characters. A name that has any is refused, not quoted, so that nothing is left to a quoting rule.
+_REMOTE_FORBIDDEN = set("\"'%!^&|<>") | {chr(code) for code in range(32)} | {"\x7f"}
+_SSH_HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@-]{0,254}")
+REMOTE_SYSTEMS = ("windows", "posix")
+
+
+def remote_path_problem(name: str, value: Any) -> "str | None":
+    if not _has_text(value) or any(character in _REMOTE_FORBIDDEN for character in value) or len(value) > 1000:
+        return f'"remote" field "{name}" must be a path with no quote, %, !, ^, &, |, <, > or line break in it, found {_show(value)}'
+    return None
+
+
+def remote_problems(remote: dict) -> list[str]:
+    """What is wrong with the "remote" of the machine config: the other machine that ComfyUI is on, reached with ssh.
+
+    The host is what ssh is given as the name of the machine: it may be user@host, and it may never start with "-", or it would be read as an option.
+    """
+    problems = []
+    host = remote.get("host")
+    if not isinstance(host, str) or not _SSH_HOST.fullmatch(host):
+        problems.append(f'"remote" field "host" must be the name of an ssh host or user@host (letters, digits and . _ - @ only, not starting with "-"), found {_show(host)}')
+    for name in ("python", "kc"):
+        problems += [found] if (found := remote_path_problem(name, remote.get(name))) else []
+    if remote.get("ssh") is not None:
+        problems += [found] if (found := remote_path_problem("ssh", remote["ssh"])) else []
+    for name in ("port", "local_port"):
+        if name in remote and (type(remote[name]) is not int or not 1 <= remote[name] <= 65535):
+            problems.append(f'"remote" field "{name}" must be a port from 1 to 65535, found {_show(remote[name])}')
+    if "system" in remote and remote["system"] not in REMOTE_SYSTEMS:
+        problems.append(f'"remote" field "system" must be one of {", ".join(REMOTE_SYSTEMS)}, found {_show(remote["system"])}')
+    return problems
+
+
 def _machine_problem(document: dict) -> "str | None":
     """What the machine config says of ComfyUI and of the load limits. Other fields, and other keys inside these, are left alone."""
     problems = []
@@ -780,6 +814,8 @@ def _machine_problem(document: dict) -> "str | None":
             problems += _command_problems('"comfyui" field "start_command"', comfyui["start_command"])
     if isinstance(document.get("load"), dict):
         problems += _limit_problems(document["load"])
+    if isinstance(document.get("remote"), dict):
+        problems += remote_problems(document["remote"])
     pixel = document.get("pixel")
     if isinstance(pixel, dict) and pixel.get("python") is not None and (not _has_text(pixel["python"]) or "\0" in pixel["python"]):
         problems.append(f'"pixel" field "python" must be the path of a Python, found {_show(pixel["python"])}')
@@ -1276,13 +1312,21 @@ KINDS: dict[str, Kind] = {
             check=_config_problem,
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
-        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string", "pixel": "object"}, object_lists=("projects",), check=_machine_problem),
+        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string", "pixel": "object", "remote": "object"}, object_lists=("projects",), check=_machine_problem),
         # server.json in the user's .keepcool folder: the ComfyUI that KeepCool started. "began" is what the system says of the
         # moment the process began, kept as a text that is only compared (it is empty if the system would not say).
         Kind(
             "server",
             1,
             required={"pid": "integer", "began": "string", "started": "timestamp", "address": "string", "log": "string", "command": "array"},
+            check=_server_problem,
+        ),
+        # tunnel.json in the user's .keepcool folder: the ssh process that KeepCool opened to reach ComfyUI on another machine, told from
+        # another process that came to have its number by the moment it began, as the server is.
+        Kind(
+            "tunnel",
+            1,
+            required={"pid": "integer", "began": "string", "started": "timestamp", "host": "string", "port": "integer", "local_port": "integer", "log": "string", "command": "array"},
             check=_server_problem,
         ),
         # approved.json in the user's .keepcool folder: the commands of projects that a person has said yes or no to.
