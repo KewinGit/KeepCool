@@ -453,6 +453,21 @@ class Fitting(unittest.TestCase):
         (top,), _, _ = run(self.tall(), size={"width": 32, "height": 40}, anchor="top", steps={"reduce": {}})
         self.assertEqual(box_of(top)[1], 0)
 
+    def test_the_numbers_say_where_the_subject_was_cut_and_where_it_stands_on_the_canvas(self) -> None:
+        picture = np.zeros((60, 80, 4), np.uint8)
+        picture[10:50, 20:60] = (200, 30, 30, 255)
+        (made,), numbers, _ = run(picture, steps={"reduce": {"method": "average"}}, size={"height": 12}, margin=1, anchor="bottom")
+        said = numbers["reduce"]
+        self.assertEqual((said["subject_box"], said["subject_box_in"], said["drawn"], said["to"], said["placed_at"]), ([20, 10, 60, 50], "large", [10, 10], [12, 12], [1, 1]))
+        self.assertEqual(box_of(made), [1, 1, 11, 11])
+
+    def test_the_grid_says_its_box_in_the_small_picture_and_where_that_stands_on_the_canvas(self) -> None:
+        small = sprite(1, clear_border=True)
+        (made,), numbers, _ = run(scaled(small, 13), steps={"reduce": {"method": "grid"}}, margin={"left": 2, "top": 1, "right": 3, "bottom": 1}, anchor="bottom")
+        said = numbers["reduce"]
+        ys, xs = np.nonzero(small[..., 3])
+        self.assertEqual((said["subject_box_in"], said["subject_box"], said["drawn"], said["placed_at"]), ("small", [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1], [made.shape[1] - 5, made.shape[0] - 2], [2, 1]))
+
     def test_the_margin_is_kept_on_each_side(self) -> None:
         (made,), _, _ = run(self.tall(), size={"height": 20}, margin={"left": 3, "right": 1, "top": 2, "bottom": 4}, steps={"reduce": {}})
         self.assertEqual((made.shape[0], box_of(made)[1], made.shape[0] - box_of(made)[3], box_of(made)[0]), (20, 2, 4, 3))

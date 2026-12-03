@@ -15,9 +15,16 @@ import codecs
 import re
 import struct
 import zlib
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 PNG = b"\x89PNG\r\n\x1a\n"
+
+#: The chunks of a PNG that say what its colours mean, and the size each has (None: any size, see _profile_problem()). A picture that is written again keeps them.
+COLOUR_CHUNKS = {b"gAMA": 4, b"cHRM": 32, b"sRGB": 1, b"iCCP": None, b"cICP": 4}
+
+#: The most an ICC profile may be, stored and opened: more is dropped, because every program that shows the picture would open it.
+MAX_PROFILE_BYTES = 4 * 1024 * 1024
 
 #: A picture larger than this is refused instead of filling the memory.
 MAX_PIXELS = 16 * 1024 * 1024
@@ -268,8 +275,8 @@ def _row_reader(colour: int, depth: int, palette: bytes, transparent: bytes):  #
     return direct
 
 
-def write_png(picture: Picture) -> bytes:
-    """The picture as the bytes of a PNG file."""
+def write_png(picture: Picture, colour: "Iterable[tuple[bytes, bytes]]" = ()) -> bytes:
+    """The picture as the bytes of a PNG file, with the colour chunks (what colour_chunks() gives) between its header and its pixels."""
     stride = picture.width * 4
     raw = b"".join(b"\0" + picture.pixels[row * stride : (row + 1) * stride] for row in range(picture.height))
 
@@ -277,7 +284,52 @@ def write_png(picture: Picture) -> bytes:
         return struct.pack(">I", len(body)) + name + body + struct.pack(">I", zlib.crc32(name + body))
 
     header = struct.pack(">IIBBBBB", picture.width, picture.height, 8, 6, 0, 0, 0)
-    return PNG + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+    return PNG + chunk(b"IHDR", header) + b"".join(chunk(name, body) for name, body in colour if name in COLOUR_CHUNKS) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
+def colour_chunks(data: bytes, warn: "Callable[[str], None] | None" = None) -> "list[tuple[bytes, bytes]]":
+    """The chunks of a PNG that say what its colours mean (gAMA, cHRM, sRGB, iCCP, cICP), as (name, body), in the order they have there.
+
+    A file that is not a PNG has none. Only the chunks before the pixels count, the first of each kind. A chunk that cannot be right is left out
+    and warn, if given, says so: one of a size that its kind does not have, and a profile (iCCP) that has no name, is not zlib, is more than
+    MAX_PROFILE_BYTES stored or opened, or is cut short. The chunks are not trusted to be what they say beyond that; they are only carried over.
+    """
+    if not data.startswith(PNG):
+        return []
+    found: "list[tuple[bytes, bytes]]" = []
+    at = len(PNG)
+    while at + 8 <= len(data):
+        length, name = struct.unpack(">I4s", data[at : at + 8])
+        body = data[at + 8 : at + 8 + length]
+        if len(body) < length or name in (b"IDAT", b"IEND"):
+            break
+        at += 12 + length
+        if name not in COLOUR_CHUNKS or any(name == kept for kept, _ in found):
+            continue
+        problem = _profile_problem(body) if name == b"iCCP" else None if len(body) == COLOUR_CHUNKS[name] else f"it has {len(body)} bytes and a {name.decode()} chunk has {COLOUR_CHUNKS[name]}"
+        if problem:
+            if warn:
+                warn(f"the {name.decode()} chunk of the picture, which says what its colours mean, was not kept: {problem}")
+            continue
+        found.append((name, body))
+    return found
+
+
+def _profile_problem(body: bytes) -> "str | None":
+    """Why the body of an iCCP chunk is not kept, in words; None if it is."""
+    if len(body) > MAX_PROFILE_BYTES:
+        return f"the profile is more than {MAX_PROFILE_BYTES // (1024 * 1024)} MB"
+    end = body.find(b"\0", 0, 80)
+    if end < 1 or body[end + 1 : end + 2] != b"\0":
+        return "it has no name for the profile, or a way of packing it that does not exist"
+    unpack = zlib.decompressobj()
+    try:
+        opened = unpack.decompress(body[end + 2 :], MAX_PROFILE_BYTES + 1)
+    except zlib.error:
+        return "the profile is damaged"
+    if len(opened) > MAX_PROFILE_BYTES or unpack.unconsumed_tail:
+        return f"the profile is more than {MAX_PROFILE_BYTES // (1024 * 1024)} MB once opened"
+    return None if unpack.eof else "the profile is cut short"
 
 
 # GIF

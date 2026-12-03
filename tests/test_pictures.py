@@ -454,3 +454,87 @@ GROWING = "R0lGODdhQABAAIcAAAAAACQkJEhISGxsbJCQkLS0tNjY2Pz8/AAAAAAAAAAAAAAAAAAAA
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def png_with(chunks: "list[tuple[bytes, bytes]]", picture: Picture = solid(RED, 3, 2)) -> bytes:
+    """A PNG of that picture with the given chunks put in after its header, as an encoder that kept the colour information would."""
+
+    def chunk(name: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + name + body + struct.pack(">I", zlib.crc32(name + body))
+
+    plain = pictures.write_png(picture)
+    header = len(pictures.PNG) + 12 + 13
+    return plain[:header] + b"".join(chunk(name, body) for name, body in chunks) + plain[header:]
+
+
+def names_of(data: bytes) -> "list[bytes]":
+    found, at = [], len(pictures.PNG)
+    while at < len(data):
+        length, name = struct.unpack(">I4s", data[at : at + 8])
+        found.append(name)
+        at += 12 + length
+    return found
+
+
+PROFILE = b"test profile\0\0" + zlib.compress(b"\1" * 300)
+COLOUR = [(b"gAMA", struct.pack(">I", 45455)), (b"cHRM", struct.pack(">8I", 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)), (b"sRGB", b"\x00"), (b"iCCP", PROFILE), (b"cICP", bytes((1, 13, 0, 1)))]
+
+
+class ColourInformation(unittest.TestCase):
+    def test_every_kind_of_colour_chunk_of_a_png_is_found_with_its_body(self) -> None:
+        self.assertEqual(pictures.colour_chunks(png_with(COLOUR)), COLOUR)
+
+    def test_a_png_with_none_has_none_and_what_is_not_a_png_has_none(self) -> None:
+        self.assertEqual(pictures.colour_chunks(png()), [])
+        self.assertEqual(pictures.colour_chunks(gif((0, 10))), [])
+        self.assertEqual(pictures.colour_chunks(b""), [])
+
+    def test_written_again_the_chunks_come_after_the_header_and_before_the_pixels_and_the_picture_is_the_same(self) -> None:
+        picture = solid(GREEN, 5, 4)
+        data = pictures.write_png(picture, COLOUR)
+        self.assertEqual(names_of(data), [b"IHDR", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"cICP", b"IDAT", b"IEND"])
+        self.assertEqual(pictures.read(data), picture)
+        self.assertEqual(pictures.colour_chunks(data), COLOUR)
+        self.assertEqual(pictures.write_png(picture), pictures.write_png(picture, []))
+
+    def test_a_chunk_that_is_not_about_colour_is_not_kept(self) -> None:
+        data = png_with([(b"tEXt", b"Comment\0hello"), (b"gAMA", struct.pack(">I", 1)), (b"pHYs", bytes(9))])
+        self.assertEqual(pictures.colour_chunks(data), [(b"gAMA", struct.pack(">I", 1))])
+
+    def test_a_chunk_of_the_wrong_size_is_dropped_with_a_warning(self) -> None:
+        said: "list[str]" = []
+        data = png_with([(b"gAMA", b"\0\0"), (b"sRGB", b"\x01")])
+        self.assertEqual(pictures.colour_chunks(data, said.append), [(b"sRGB", b"\x01")])
+        self.assertEqual(len(said), 1)
+        self.assertIn("gAMA", said[0])
+
+    def test_a_profile_above_four_megabytes_is_dropped_with_a_warning(self) -> None:
+        said: "list[str]" = []
+        big = b"p\0\0" + zlib.compress(bytes(4 * 1024 * 1024 + 1))  # small as it is stored, 4 MB and a byte once opened
+        self.assertLess(len(big), 100_000)
+        data = png_with([(b"iCCP", big), (b"sRGB", b"\0")])
+        self.assertEqual(pictures.colour_chunks(data, said.append), [(b"sRGB", b"\0")])
+        self.assertIn("iCCP", said[0])
+        stored = b"p\0\0" + zlib.compress(bytes(100), 0) + bytes(4 * 1024 * 1024)
+        self.assertEqual(pictures.colour_chunks(png_with([(b"iCCP", stored)]), said.append), [])
+        self.assertEqual(len(said), 2)
+
+    def test_a_profile_that_is_not_a_profile_is_dropped_and_one_of_exactly_the_limit_stays(self) -> None:
+        said: "list[str]" = []
+        for body in (b"no name end", b"p\0\1" + zlib.compress(b"x"), b"p\0\0not zlib at all", b"\0\0" + zlib.compress(b"x")):
+            self.assertEqual(pictures.colour_chunks(png_with([(b"iCCP", body)]), said.append), [], body)
+        self.assertEqual(len(said), 4)
+        limit = b"p\0\0" + zlib.compress(bytes(4 * 1024 * 1024))
+        self.assertEqual(pictures.colour_chunks(png_with([(b"iCCP", limit)])), [(b"iCCP", limit)])
+
+    def test_the_first_of_a_kind_counts_and_what_comes_after_the_pixels_is_not_colour(self) -> None:
+        one, two = struct.pack(">I", 1), struct.pack(">I", 2)
+        data = png_with([(b"gAMA", one), (b"gAMA", two)])
+        self.assertEqual(pictures.colour_chunks(data), [(b"gAMA", one)])
+        late = data[: -12] + struct.pack(">I", 4) + b"gAMA" + two + struct.pack(">I", zlib.crc32(b"gAMA" + two)) + data[-12:]
+        self.assertEqual(pictures.colour_chunks(late), [(b"gAMA", one)])
+
+    def test_a_png_that_is_cut_short_gives_what_came_before_the_cut(self) -> None:
+        data = png_with(COLOUR)
+        cut = data[: data.index(b"iCCP") + 6]
+        self.assertEqual(pictures.colour_chunks(cut), COLOUR[:3])

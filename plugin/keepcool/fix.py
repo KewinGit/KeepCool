@@ -29,8 +29,12 @@ of "feather" pixels outward. It is written as a PNG whose red, green and blue ar
 the retouch workflow reads it whichever channel its mask node is set to. A picture whose sides are not multiples of 8 (which the model
 wants) is padded by repeating its edge, and cut back afterwards.
 
-A picture whose large version was kept (pixel art) is not retouched: the small one would no longer be what the large one says. Nothing
-is written in the project but through inside.py, and a picture is read as it is, never through a link.
+A picture whose large version was kept (pixel art) is retouched there: the marks, which are on the small picture, are brought to the large one (the numbers of the
+reduction in its origin say where each small pixel came from), the large picture is retouched as any other, and the chain is run again on the results with the settings the
+picture had, so that each new try has a small picture and the retouched large one. Outside the marks (grown by one small pixel) the new small picture is the old one, when the
+two have the same size. If the marks cannot be brought to the large picture (an old round whose numbers lack the place of the subject, marks on the margin, a large picture that
+is not a PNG, the chain off or its environment missing) the picture stays "redo" and "show" says why. The colour chunks of a PNG (gAMA, cHRM, sRGB, iCCP, cICP) are kept in what
+is retouched. Nothing is written in the project but through inside.py, and a picture is read as it is, never through a link.
 
 Standard library only.
 """
@@ -44,12 +48,13 @@ import json
 import math
 import os
 import secrets
+import struct
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import approvals, comfy, formats, generate, inside, pictures, recipes, remote, review, rounds, server
+from . import approvals, comfy, formats, generate, inside, pictures, pixel, recipes, remote, review, rounds, server, trust
 from . import votes as votes_module
 
 #: How many pictures a correction draws, at most, whatever is asked.
@@ -57,6 +62,13 @@ MOST_IMAGES = 4
 
 #: The largest file of a round that is read to be compared with a picture.
 MOST_BYTES = 100 * 1024 * 1024
+
+#: The most marks of one answer that are worked with, once those that lie inside another are joined to it; and the most that are looked at to join them.
+MOST_MARKS = 100
+_MOST_MARKS_LOOKED_AT = 1000
+
+#: What the new small picture and the old one must have in common for the old one to be the same picture at the same place.
+_PLACE = ("from", "subject_box", "drawn", "placed_at", "to", "scale", "cell", "phase", "first_cell_at", "cells")
 
 #: The model works on pictures whose sides are multiples of this.
 SIDE_MULTIPLE = 8
@@ -104,8 +116,16 @@ def _digest(content: bytes) -> str:
 
 
 def _picture_file(project: Path, name: str) -> "tuple[Path, str]":
-    """A picture of the project that can be corrected: its path and its kind. FixError for anything else, in plain words."""
-    where = os.path.abspath(name)
+    """A picture of the project that can be corrected: its path and its kind. FixError for anything else, in plain words.
+
+    A name that is not absolute is looked for in the project first (the folder that --project says, as everything else is), and in the current folder if it is not there.
+    The project may be reached through a link: it is the folder the person named, and what counts is what is below it.
+    """
+    if "\0" in name:
+        raise FixError("a path with a NUL character in it is not a picture of the project.")
+    given = Path(name)
+    wanted = given if given.is_absolute() or not (project / given).exists() else project / given
+    where = os.path.abspath(wanted)
     if inside._below(project, Path(where)) is None:
         raise FixError(f"{name}: this is outside the project, so it is not corrected here. Put a copy of it in the project first.")
     try:
@@ -303,6 +323,41 @@ def pixel_marks(marks: "list[dict]", width: int, height: int) -> "list[dict]":
     return told
 
 
+def joined(marks: "list[dict]") -> "list[dict]":
+    """The marks with those that lie inside a rectangle of the others, and those that are there twice, taken out: what they mark is marked already.
+
+    A mark is inside a rectangle if its two ends are, which is to say its box. FixError if there are more than MOST_MARKS left (or far more than that to start with).
+    """
+    if len(marks) > _MOST_MARKS_LOOKED_AT:
+        raise FixError(f"{len(marks)} marks: the page makes a few, and at most {MOST_MARKS} are worked with.")
+    boxes = [(min(mark["x0"], mark["x1"]), min(mark["y0"], mark["y1"]), max(mark["x0"], mark["x1"]), max(mark["y0"], mark["y1"])) for mark in marks]
+    kept = []
+    for number, mark in enumerate(marks):
+        covered = False
+        for other, (left, top, right, bottom) in enumerate(boxes):
+            if other == number:
+                continue
+            if marks[other] == mark and other < number:
+                covered = True
+            elif marks[other]["type"] == "rectangle" and left <= boxes[number][0] and top <= boxes[number][1] and right >= boxes[number][2] and bottom >= boxes[number][3]:
+                same = boxes[other] == boxes[number]
+                covered = covered or not same or mark["type"] == "line" or other < number
+        if not covered:
+            kept.append(mark)
+    if len(kept) > MOST_MARKS:
+        raise FixError(f"{len(kept)} marks that are not one inside another: at most {MOST_MARKS} are worked with. Mark fewer, larger parts.")
+    return kept
+
+
+def checked_marks(almost: Any, item: dict) -> "list[dict]":
+    """The marks of an answer, checked as the votes check them (a votes file may have been written by hand), and joined (see joined()). FixError if they cannot be used."""
+    try:
+        marks = votes_module._almost(almost if almost is not None else {}, item)["marks"]
+    except votes_module.VotesError as error:
+        raise FixError(f"the marks of the answer cannot be used: {error}") from None
+    return joined(marks)
+
+
 def mask_of(width: int, height: int, marks: "list[dict]", grow: int = DEFAULT_GROW, feather: int = DEFAULT_FEATHER) -> bytes:
     """The mask of the marks, a byte for each pixel, row after row: 255 where the picture is to change, 0 where it must not.
 
@@ -312,26 +367,93 @@ def mask_of(width: int, height: int, marks: "list[dict]", grow: int = DEFAULT_GR
     """
     if grow < 0 or feather < 0:
         raise FixError("grow and feather are numbers of pixels, not less than 0.")
+    return _mask(width, height, _scaled(marks, width, height), grow, feather)
+
+
+def _mask(width: int, height: int, marks: "list[dict]", grow: int, feather: int) -> bytes:
+    """mask_of() for marks that are told in pixels (the first pixel is 0, the last is width - 1) and not from 0 to 1.
+
+    A row of a box is filled from where the grown box starts to where it ends in one move and only its soft edge is worked out pixel by pixel,
+    and a line looks only at the pixels of each row that its stroke can reach, so that one mark over a large picture is not a loop over all of it.
+    """
     mask = bytearray(width * height)
     reach = grow + feather
-    for mark in _scaled(marks, width, height):
+
+    def put(row: int, x: int, distance: float) -> None:
+        if distance <= grow:
+            value = 255
+        elif feather and distance < reach:
+            value = round(255 * (reach - distance) / feather)
+        else:
+            return
+        if value > mask[row + x]:
+            mask[row + x] = value
+
+    for mark in marks:
         x0, y0, x1, y1 = mark["x0"], mark["y0"], mark["x1"], mark["y1"]
         left, right, top, bottom = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+        box = mark["type"] == "rectangle"
         for y in range(max(0, math.floor(top - reach)), min(height - 1, math.ceil(bottom + reach)) + 1):
-            for x in range(max(0, math.floor(left - reach)), min(width - 1, math.ceil(right + reach)) + 1):
-                if mark["type"] == "rectangle":
-                    distance = math.hypot(max(left - x, 0, x - right), max(top - y, 0, y - bottom))
-                else:
-                    distance = _from_segment(x, y, x0, y0, x1, y1)
-                if distance <= grow:
-                    value = 255
-                elif feather and distance < reach:
-                    value = round(255 * (reach - distance) / feather)
-                else:
+            row = y * width
+            if box:
+                across = _inside_distance(y, top, bottom)
+                if across > reach:
                     continue
-                if value > mask[y * width + x]:
-                    mask[y * width + x] = value
+                first, last = max(0, math.floor(left - reach)), min(width - 1, math.ceil(right + reach))
+                filled = _filled(left, right, across, grow, first, last)
+            else:
+                span = _stroke_columns(x0, y0, x1, y1, y, reach, width)
+                if span is None:
+                    continue
+                (first, last), filled = span, None
+            if filled:
+                mask[row + filled[0] : row + filled[1] + 1] = b"\xff" * (filled[1] - filled[0] + 1)
+            for x in (*range(first, filled[0] if filled else last + 1), *(range(filled[1] + 1, last + 1) if filled else ())):
+                put(row, x, math.hypot(max(left - x, 0, x - right), across) if box else _from_segment(x, y, x0, y0, x1, y1))
     return bytes(mask)
+
+
+def _inside_distance(y: int, top: float, bottom: float) -> float:
+    """How far a row is from the rows of a box, 0 inside it."""
+    return max(top - y, 0, y - bottom)
+
+
+def _filled(left: float, right: float, across: float, grow: int, first: int, last: int) -> "tuple[int, int] | None":
+    """The first and last pixel of a row (between first and last) that are within grow of a box, the row being across away from it; None if there is none."""
+    if across > grow:
+        return None
+    room = math.sqrt(max(0.0, grow * grow - across * across))
+    start, end = max(first, math.ceil(left - room)), min(last, math.floor(right + room))
+
+    def near(x: int) -> bool:
+        return math.hypot(max(left - x, 0, x - right), across) <= grow
+
+    while start > first and near(start - 1):  # the root is not exact to the last bit, and the pixel that is on the edge must be the one the distance says
+        start -= 1
+    while start <= end and not near(start):
+        start += 1
+    while end < last and near(end + 1):
+        end += 1
+    while end >= start and not near(end):
+        end -= 1
+    return (start, end) if start <= end else None
+
+
+def _stroke_columns(x0: float, y0: float, x1: float, y1: float, y: int, reach: float, width: int) -> "tuple[int, int] | None":
+    """The first and last pixel of a row that a stroke can reach (a pixel more at each end, for the last bit of rounding); None if it cannot reach the row."""
+    dy = y1 - y0
+    if dy == 0:
+        if abs(y0 - y) > reach:
+            return None
+        low, high = min(x0, x1), max(x0, x1)
+    else:
+        near, far = sorted(((y - reach - y0) / dy, (y + reach - y0) / dy))
+        near, far = max(near, 0.0), min(far, 1.0)
+        if near > far:
+            return None
+        low, high = sorted((x0 + (x1 - x0) * near, x0 + (x1 - x0) * far))
+    first, last = max(0, math.floor(low - reach) - 1), min(width - 1, math.ceil(high + reach) + 1)
+    return (first, last) if first <= last else None
 
 
 def _from_segment(x: float, y: float, x0: float, y0: float, x1: float, y1: float) -> float:
@@ -378,6 +500,168 @@ def pad(picture: pictures.Picture, mask: bytes) -> "tuple[pictures.Picture, byte
         rows.append(row + row[-4:] * (width - picture.width))
         mask_rows.append((mask[source * picture.width : (source + 1) * picture.width] if y < picture.height else bytes(picture.width)) + bytes(width - picture.width))
     return pictures.Picture(width, height, b"".join(rows)), b"".join(mask_rows)
+
+
+# A picture that was made small: the marks are brought to the large one
+
+
+def _grid_lines(length: int, size: float, start: float) -> "list[tuple[int, int]]":
+    """The cells along one side of a picture that the grid method cut: the same lines as pixelart/reduce.py draws (a cell is from line to line, the thin ones at the two ends are left out)."""
+    found = sorted({0, length, *(min(length, max(0, int(round(start + step * size)))) for step in range(-1, int(length / size) + 3))})
+    return [(near, far) for near, far in zip(found[:-1], found[1:]) if far - near >= 0.5 * size]
+
+
+def _pair(numbers: dict, name: str) -> "tuple[int, int]":
+    value = numbers.get(name)
+    if not (isinstance(value, list) and len(value) == 2 and all(type(each) is int and each >= 0 for each in value)):
+        raise FixError(f'the numbers of its reduction have "{name}" as {value!r}, and the chain writes two whole numbers there.')
+    return value[0], value[1]
+
+
+def reduction_of(origin: Any) -> dict:
+    """The numbers of the reduce step of a picture that was made small, checked, or FixError saying what is missing (and so that it is to be redone).
+
+    These say where each pixel of the small picture came from in the large one: "from" (the large), "subject_box" (the part that was cut: in the large picture, or in
+    the grid of small pixels for the grid method, as "subject_box_in" says), "drawn" (the size of the subject on the small canvas), "placed_at" (its corner there)
+    and "to" (the canvas); for the grid method also "cell", "phase", "first_cell_at" and "cells".
+    """
+    said = origin.get("pixel") if isinstance(origin, dict) else None
+    numbers = ((said.get("numbers") or {}).get("reduce") if isinstance(said, dict) and isinstance(said.get("numbers"), dict) else None)
+    if not isinstance(numbers, dict):
+        raise FixError("its origin has no numbers of how it was made small, so a place of the small picture cannot be told in the large one")
+    if "command" in numbers:
+        raise FixError("a command of the project made it small, and what that command did to the places is not known")
+    lacking = [name for name in ("from", "subject_box", "subject_box_in", "drawn", "placed_at", "to") if name not in numbers]
+    if lacking:
+        raise FixError(f"the numbers of how it was made small lack {', '.join(lacking)}, so a place of the small picture cannot be told in the large one (a round made before the chain kept them)")
+    box = numbers["subject_box"]
+    if not (isinstance(box, list) and len(box) == 4 and all(type(each) is int and each >= 0 for each in box) and box[0] < box[2] and box[1] < box[3]):
+        raise FixError(f'the numbers of its reduction have "subject_box" as {box!r}, and the chain writes a box of whole numbers there.')
+    if numbers["subject_box_in"] not in ("large", "small"):
+        raise FixError('the numbers of its reduction say that the box of the subject is in "' + str(numbers["subject_box_in"]) + '", and the chain writes large or small there.')
+    (wide, high), (across, down), (px, py), (cw, ch) = (_pair(numbers, name) for name in ("from", "drawn", "placed_at", "to"))
+    if not (across and down and px + across <= cw and py + down <= ch):
+        raise FixError("the numbers of its reduction put the subject partly outside the small picture.")
+    if numbers["subject_box_in"] == "large":
+        if box[2] > wide or box[3] > high:
+            raise FixError("the numbers of its reduction put the box of the subject outside the large picture.")
+        return numbers
+    for name in ("cell", "phase", "first_cell_at", "cells"):
+        if name not in numbers:
+            raise FixError(f"the numbers of how the grid made it small lack {name}, so a place of the small picture cannot be told in the large one.")
+    cell, phase = numbers["cell"], numbers["phase"]
+    if not (isinstance(cell, (int, float)) and not isinstance(cell, bool) and cell > 0 and isinstance(phase, list) and len(phase) == 2 and all(isinstance(each, (int, float)) and not isinstance(each, bool) for each in phase)):
+        raise FixError("the numbers of the grid are not what the chain writes.")
+    columns, rows = _grid_lines(wide, cell, phase[0]), _grid_lines(high, cell, phase[1])
+    if [len(columns), len(rows)] != list(_pair(numbers, "cells")) or list(_pair(numbers, "first_cell_at")) != [columns[0][0], rows[0][0]] or box[2] > len(columns) or box[3] > len(rows) or [box[2] - box[0], box[3] - box[1]] != [across, down]:
+        raise FixError("the numbers of the grid do not agree with each other, so the cells of the large picture cannot be found.")
+    return numbers
+
+
+def _axes(numbers: dict) -> "tuple[Callable[[int, int], tuple[float, float] | None], Callable[[int, int], tuple[float, float] | None]]":
+    """For each direction a function: the small pixels from the first to the last (both counted) -> where they come from in the large picture, (from, to) with to not counted, or None if none of them is on the subject."""
+    wide, high = numbers["from"]
+    drawn, placed, box = numbers["drawn"], numbers["placed_at"], numbers["subject_box"]
+    if numbers["subject_box_in"] == "small":
+        lines = [_grid_lines(wide, numbers["cell"], numbers["phase"][0]), _grid_lines(high, numbers["cell"], numbers["phase"][1])]
+
+    def make(side: int) -> "Callable[[int, int], tuple[float, float] | None]":
+        def span(first: int, last: int) -> "tuple[float, float] | None":
+            first, last = max(first, placed[side]), min(last, placed[side] + drawn[side] - 1)
+            if first > last:
+                return None
+            if numbers["subject_box_in"] == "small":
+                cells = lines[side]
+                return cells[first - placed[side] + box[side]][0], cells[last - placed[side] + box[side]][1]
+            long = box[side + 2] - box[side]
+            return box[side] + (first - placed[side]) * long / drawn[side], box[side] + (last + 1 - placed[side]) * long / drawn[side]
+
+        return span
+
+    return make(0), make(1)
+
+
+def marked_cells(marks: "list[dict]", width: int, height: int) -> "list[tuple[int, int, int, int]]":
+    """The small pixels the marks cover, as rectangles of pixels (left, top, right, bottom, all counted): a box is the pixels from its first corner to its last, a line the pixels it goes through, as the marked picture shows them."""
+    cells: "set[tuple[int, int, int, int]]" = set()
+
+    def nearest(value: float, side: int) -> int:
+        return min(side - 1, max(0, math.floor(value + 0.5)))
+
+    for mark in _scaled(marks, width, height):
+        x0, y0, x1, y1 = mark["x0"], mark["y0"], mark["x1"], mark["y1"]
+        if mark["type"] == "rectangle":
+            cells.add((nearest(min(x0, x1), width), nearest(min(y0, y1), height), nearest(max(x0, x1), width), nearest(max(y0, y1), height)))
+            continue
+        steps = max(1, round(max(abs(x1 - x0), abs(y1 - y0))))
+        for step in range(steps + 1):
+            x, y = nearest(x0 + (x1 - x0) * step / steps, width), nearest(y0 + (y1 - y0) * step / steps, height)
+            cells.add((x, y, x, y))
+    return sorted(cells)
+
+
+def large_marks(numbers: dict, marks: "list[dict]", small: "tuple[int, int]") -> dict:
+    """The marks of a small picture brought to the large one it was made from: {"marks": [boxes of the large picture, in pixels, as _mask() has them], "zone": a byte for each small pixel, 1 inside the marks grown by one small pixel}.
+
+    A mark that lies on the margin of the small picture, where there was no subject, has no place in the large one and is left out. FixError if none is left.
+    """
+    width, height = small
+    across, down = _axes(numbers)
+    wide, high = numbers["from"]
+    zone = bytearray(width * height)
+    found: "list[dict]" = []
+    for left, top, right, bottom in marked_cells(marks, width, height):
+        for row in range(max(0, top - 1), min(height - 1, bottom + 1) + 1):
+            start = row * width
+            zone[start + max(0, left - 1) : start + min(width - 1, right + 1) + 1] = b"\x01" * (min(width - 1, right + 1) - max(0, left - 1) + 1)
+        sideways, upright = across(left, right), down(top, bottom)
+        if sideways is None or upright is None:
+            continue
+        box = {"type": "rectangle"}
+        for name, (low, high_), side in (("x", sideways, wide), ("y", upright, high)):
+            first = min(side - 1, max(0, math.ceil(low - 0.5)))
+            box[name + "0"], box[name + "1"] = first, min(side - 1, max(first, math.ceil(high_ - 0.5) - 1))
+        if box not in found:
+            found.append(box)
+    if not found:
+        raise FixError("the marks are on the margin of the small picture, where the large one had no subject: there is nothing of the large picture that they mark.")
+    return {"marks": found, "zone": bytes(zone)}
+
+
+def _png_size(data: bytes) -> "tuple[int, int]":
+    if data[12:16] != b"IHDR" or len(data) < 24:
+        raise FixError("the large picture has no header.")
+    return struct.unpack(">II", data[16:24])
+
+
+def _large_job(root: Path, folder: Path, document: dict, item: dict, origin: dict, marks: "list[dict]", small: "tuple[int, int]", home: "str | Path | None") -> dict:
+    """What the retouch of an item that has a large picture needs, or FixError saying what is missing, in words that end up as the reason it is redone.
+
+    The large picture (a PNG, as large as the numbers say), the marks brought to it, the small pixels that are marked, the settings of the chain that the item had,
+    the method it was made small with, and the old numbers. Nothing is sent anywhere and nothing is written.
+    """
+    large = _large_of(lambda name: _round_file(folder, name), item.get("large"))
+    if large is None:
+        raise FixError(f'the large picture of "{item["id"]}" is not in the round any more')
+    data = large.read_bytes()
+    if pictures.kind_of(data[:16]) != "png":
+        raise FixError(f'the large picture of "{item["id"]}" is not a PNG, and only a PNG can be retouched here')
+    numbers = reduction_of(origin)
+    if _png_size(data) != tuple(numbers["from"]):
+        raise FixError(f"the large picture is {' by '.join(map(str, _png_size(data)))} pixels and the small one was made from one of {' by '.join(map(str, numbers['from']))}: it is not the picture the numbers tell of.")
+    if small != tuple(numbers["to"]):
+        raise FixError(f"the small picture is {' by '.join(map(str, small))} pixels and the numbers say {' by '.join(map(str, numbers['to']))}: it is not the picture the numbers tell of.")
+    said = origin["pixel"]
+    method = said.get("method") if isinstance(said.get("method"), str) else None
+    if pixel.in_use(home) is None:
+        raise FixError("the pixel art chain has no environment on this machine (Pillow and numpy), and a retouched large picture has to be made small again: run pixel setup, which says what it would install, or pixel use --python PATH")
+    try:
+        settings, _ = pixel.settings_for(root, origin.get("style") if isinstance(origin.get("style"), str) else None, document["family"], item["subject"], (origin.get("recipe") or {}).get("name") if isinstance(origin.get("recipe"), dict) else None)
+    except (pixel.PixelError, formats.FormatError, OSError) as error:
+        raise FixError(f"the settings of the pixel art chain for this picture cannot be read: {error}") from None
+    if not pixel.is_on(settings, document["family"], method):
+        raise FixError("the pixel art chain is not on for this picture any more (its style and recipe turn no step on), so a retouched large picture could not be made small again")
+    return {"data": data, "numbers": numbers, "settings": settings, "method": method, **large_marks(numbers, marks, small)}
 
 
 # What is marked in a round that was answered
@@ -440,19 +724,30 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
     for vote in voted["items"]:
         if vote.get("choice") != "almost" or vote.get("id") not in items:
             continue
-        item, almost = items[vote["id"]], vote.get("almost") or {}
+        item = items[vote["id"]]
         one: dict = {"id": vote["id"], "subject": item["subject"]}
-        marks = almost.get("marks") or []
+        origin = item.get("origin") or {}
+        try:
+            almost = vote.get("almost") or {}
+            marks = checked_marks(almost, item)
+        except FixError as error:  # the votes are a file that may have been written by hand
+            one.update(marks=[], problem=str(error))
+            one["how"], one["why"] = _how(item, origin, False, retouch)
+            found.append(one)
+            continue
         frame = almost.get("frame", 0)
-        size = None
+        size, picture = None, None
         try:
             picture = pictures.read(_file_of(folder, item, frame).read_bytes())
             size = (picture.width, picture.height)
         except (FixError, OSError, pictures.PictureError, IndexError):
             pass
+        warnings: "list[str]" = []
         if size:
             one["size"] = list(size)
             one["marks"] = pixel_marks(marks, *size)
+            if picture is not None and marks and _all_clear(picture, one["marks"]):
+                warnings.append("the marked part is clear, with no pixel in it: a correction changes the colours inside the marks and never the transparency, so a part that is missing cannot be added there. Mark the part that is next to the gap, or draw the picture again")
         else:
             one["marks"] = marks
         if "frame" in almost:
@@ -463,10 +758,18 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
             one["reasons"] = almost["reasons"]
         if vote.get("marked"):
             one["marked"] = str(root / "keepcool" / vote["marked"])
-        origin = item.get("origin") or {}
-        one["how"], one["why"] = _how(item, origin, bool(marks) and size is not None, retouch)
+        large_problem = None
+        if item.get("large") and marks and size and not item.get("frames") and _drawn_by_comfy(origin):
+            try:
+                job = _large_job(root, folder, document, item, origin, marks, size, home)
+                one["on_large"] = {"size": list(job["numbers"]["from"]), "count": len(job["marks"]), "boxes": [[mark["x0"], mark["y0"], mark["x1"], mark["y1"]] for mark in job["marks"][:20]]}
+            except FixError as error:
+                large_problem = str(error)
+        one["how"], one["why"] = _how(item, origin, bool(marks) and size is not None, retouch, large_problem)
         if one["how"] == "command":
             one["command"] = {name: origin[name] for name in ("name", "run") if name in origin}
+        if warnings:
+            one["warnings"] = warnings
         found.append(one)
     try:
         where = recipes.load_workflow(root, "retouch")[1]
@@ -475,17 +778,29 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
     return {"round": round_name, "kind": document["kind"], "family": document["family"], "retouch_workflow": where, "items": found}
 
 
-def _how(item: dict, origin: dict, marked: bool, retouch: "str | None") -> "tuple[str, str]":
+def _all_clear(picture: pictures.Picture, boxes: "list[dict]") -> bool:
+    """Whether every pixel inside the boxes (left, top, right, bottom, all counted) has no alpha at all."""
+    for one in boxes:
+        left, top, right, bottom = one["box"]
+        for row in range(top, bottom + 1):
+            if any(picture.pixels[(row * picture.width + left) * 4 + 3 : (row * picture.width + right) * 4 + 4 : 4]):
+                return False
+    return True
+
+
+def _how(item: dict, origin: dict, marked: bool, retouch: "str | None", large_problem: "str | None" = None) -> "tuple[str, str]":
     """How an item can be corrected, and why that way."""
     if _drawn_by_comfy(origin):
         if item.get("frames"):
             return "redo", "ComfyUI drew it, and an animation is drawn again, not retouched"
-        if item.get("large"):
-            return "redo", "ComfyUI drew it, but its large version was kept and a retouch would leave the small one different from it"
         if not marked:
             return "redo", "ComfyUI drew it, and nothing is marked that a mask can be made of: change the words or the seed"
         if retouch:
             return "redo", f"ComfyUI drew it, but it cannot be retouched: {retouch}"
+        if item.get("large"):
+            if large_problem:
+                return "redo", f"ComfyUI drew it and its large version was kept, but the marks cannot be brought to it: {large_problem}"
+            return "retouch", "ComfyUI drew it and its large version was kept: the marks are brought to the large picture, only the marked part of that is drawn again, and it is made small again (outside the marks the small picture stays as it is)"
         return "retouch", "ComfyUI drew it, and only the marked part is drawn again"
     if origin.get("from") == "command":
         return "command", "a command of the project made it: change what it runs, with the marked picture in front"
@@ -534,6 +849,12 @@ def retouch(
     passes it only after the person said yes, in the conversation, to this number of pictures. The number is never more than
     MOST_IMAGES, and the result says how many were made. Each picture is the original outside the mask. keep_server False stops the
     server at the end if this run started it; the default leaves it as it is.
+
+    An item that has a large picture (pixel art) is retouched on that: the marks are brought to it, grow and feather are pixels of the large picture,
+    and each retouched large picture is made small again by the chain, with the settings the item had; the new item has the small picture as its
+    file and the retouched one as its large. Outside the marks (grown by one small pixel) the small picture is the old one when it has the size of
+    the old one. A try that the chain refuses goes in with the retouched large picture as its file and says why. Everything that can be seen to be
+    missing for this (the numbers of the reduction, the environment of the chain, its settings) is told before anything is sent to the server.
     """
     if type(images) is not int or not 1 <= images <= MOST_IMAGES:
         raise FixError(f"--images is how many pictures are drawn, from 1 to {MOST_IMAGES}: {images!r} was given.")
@@ -543,6 +864,8 @@ def retouch(
         raise FixError(f"--seed is a whole number from 0 to {formats.LARGEST_SEED - images}.")
     if confirmed is not True:
         raise FixError(f"a retouch draws {images} new picture(s) with the workflow of this project: ask the person if they want that many, and only when they have said yes pass --yes-from-person.")
+    if type(grow) is not int or type(feather) is not int or grow < 0 or feather < 0:
+        raise FixError("grow and feather are numbers of pixels, whole and not less than 0.")
     root = _project(project)
     folder, document, voted = _answered(root, round_name, home)
     item = next((each for each in document["items"] if each["id"] == item_id), None)
@@ -551,24 +874,39 @@ def retouch(
         raise FixError(f'the round "{round_name}" has no item "{item_id}".')
     if vote is None or vote.get("choice") != "almost":
         raise FixError(f'"{item_id}" was not marked "almost" in "{round_name}", so there is nothing to correct.')
-    marks = (vote.get("almost") or {}).get("marks") or []
+    marks = checked_marks(vote.get("almost") or {}, item)
     if not marks:
         raise FixError(f'"{item_id}" is "almost" but has no mark: with nothing to make a mask of, draw it again with generate redo.')
     origin = item.get("origin") or {}
     if item.get("frames"):
         raise FixError(f'"{item_id}" is an animation: it is not retouched, only drawn again.')
-    if item.get("large"):
-        raise FixError(f'"{item_id}" has a large version that was kept, and a retouch of the small picture would no longer be what the large one says: correct the large picture and make the small one again.')
     if not _drawn_by_comfy(origin):
         raise FixError(f'"{item_id}" was not drawn by ComfyUI as far as its origin says, so it is not retouched: see "how" in fix show.')
     problem = _retouch_problem(root)
     if problem:
         raise FixError(f"cannot retouch: {problem}.")
-    sent = _file_of(folder, item, 0).read_bytes()
+    small = _file_of(folder, item, 0)
+    job = None
+    if item.get("large"):
+        small_picture = pictures.read(small.read_bytes())
+        try:
+            job = _large_job(root, folder, document, item, origin, marks, (small_picture.width, small_picture.height), home)
+        except FixError as error:
+            raise FixError(f'"{item_id}" has a large version that was kept, and it cannot be retouched there ({error}): draw it again with generate redo.') from None
+        sent = job["data"]
+    else:
+        sent = small.read_bytes()
     if sent[:8] == b"\x89PNG\r\n\x1a\n" and sent[24:25] == b"\x10":
         raise FixError(f'"{item_id}" is a PNG with 16 bits for each colour: it would come back with 8, everywhere, and not the original outside the mask. Make it 8 bits first.')
+    warnings: "list[str]" = []
+
+    def warn(text: str) -> None:
+        warnings.append(text)
+        say(text)
+
+    colour = pictures.colour_chunks(sent, warn)
     original = pictures.read(sent)
-    mask = mask_of(original.width, original.height, marks, grow, feather)
+    mask = _mask(original.width, original.height, job["marks"], grow, feather) if job else mask_of(original.width, original.height, marks, grow, feather)
     if not any(mask):
         raise FixError("the marks leave nothing of the picture to change.")
     flat, flat_mask = pad(original, mask)
@@ -587,7 +925,7 @@ def retouch(
     say("ComfyUI was not running: it was started for this correction" if started else "ComfyUI is running already: it is used as it is")
     try:
         with server.drawing(home):
-            return _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say)
+            return _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say, job, colour, warnings, small)
     finally:
         if started and keep_server is False:
             ended = generate._end_server(home, {"server": {"started": True}}, False, say)
@@ -595,7 +933,7 @@ def retouch(
                 say(f"ComfyUI could not be stopped: {ended['why']}")
 
 
-def _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say) -> dict:  # noqa: ANN001
+def _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say, job, colour, warnings, small) -> dict:  # noqa: ANN001
     """The part of retouch() that talks to the server and makes the round."""
     problems = recipes._server_problems(client.address, [filled])
     if problems:
@@ -615,12 +953,13 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
         raise FixError(f"ComfyUI did not take the picture: {error}") from None
     made, failed, entries = [], [], []
     identifiers = _try_ids(item["id"], {each["id"] for each in document["items"]}, len(seeds))
+    where = "large/" if job else ""  # the retouched picture of a try: the file of the item, or the large one of it when the chain makes it small
     for number, seed in enumerate(seeds):
         identifier = identifiers[number]
-        job = _job(origin, identifier, seed, words, bad, denoise, names[0], names[1], found)
+        job_of_try = _job(origin, identifier, seed, words, bad, denoise, names[0], names[1], found)
         queued = None
         try:
-            queued = client.submit(recipes.fill(_workflow(root), job), round=round_name, project=root, item=identifier)
+            queued = client.submit(recipes.fill(_workflow(root), job_of_try), round=round_name, project=root, item=identifier)
             client.wait(queued)
             saved = client.pictures(queued)
             if not saved:
@@ -630,7 +969,7 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
             if (result.width, result.height) != (flat.width, flat.height):
                 raise FixError(f"the picture that came back is {result.width} by {result.height} pixels and what was sent is {flat.width} by {flat.height}.")
             result = pictures.crop(result, 0, 0, original.width, original.height)
-            inside.write(root, work / f"{identifier}.png", pictures.write_png(compose(original, result, mask)))
+            inside.write(root, work / where / f"{identifier}.png", pictures.write_png(compose(original, result, mask), colour))
         except KeyboardInterrupt:  # Ctrl-C: the job that was sent is not left in the queue of the server
             if queued is not None:
                 with contextlib.suppress(comfy.ComfyError):
@@ -645,19 +984,20 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
             continue
         made.append(seed)
         retouched = {
-            **{name: value for name, value in origin.items() if name not in ("plan", "seconds", "uncommitted", "commit", "from", "path", "file")},
+            **{name: value for name, value in origin.items() if name not in ("plan", "seconds", "uncommitted", "commit", "from", "path", "file", "pixel")},
             "seed": seed,
             "prompt": words,
             "negative": bad,
-            "parameters": _job(origin, identifier, seed, words, bad, denoise, names[0], names[1], found)["parameters"],
+            "parameters": job_of_try["parameters"],
             "workflow": found,
             "models": recipes.models_needed(filled),
-            "retouch": {"round": round_name, "item": item["id"], "denoise": denoise, "grow": grow, "feather": feather, "marks": marks, "corrected": origin.get("seed")},
+            "retouch": {"round": round_name, "item": item["id"], "denoise": denoise, "grow": grow, "feather": feather, "marks": marks, "corrected": origin.get("seed"), **({"on": "large"} if job else {})},
         }
-        entries.append({"id": identifier, "subject": item["subject"], "family": document["family"], "file": f"{identifier}.png", **({"title": item["title"]} if item.get("title") else {}), "candidate_of": item["id"], "origin": retouched})
+        entries.append({"id": identifier, "subject": item["subject"], "family": document["family"], "file": f"{where}{identifier}.png", **({"title": item["title"]} if item.get("title") else {}), "candidate_of": item["id"], "origin": retouched})
         say(f"{len(made)} of {len(seeds)} made: {identifier}")
     if not made:
         raise FixError("no picture was made: " + "; ".join(f"seed {each['seed']}: {each['reason']}" for each in failed))
+    small_said = _made_small(root, work, entries, document, item, small, job, home, say, warnings) if job else None
     formats.write(inside.place(root, work / "sources.json"), "sources", {"items": entries, "created": formats.timestamp()})
     corrected = rounds.create(root, kind=document["kind"], source={"folder": work.relative_to(root).as_posix(), "family": document["family"]}, family=document["family"], corrects=round_name, only=[item["id"]], home=home)
     _restore_origins(root, corrected, {each["id"]: each["origin"] for each in entries})
@@ -671,8 +1011,71 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
         "failed": failed,
         "seeds": made,
         "server": {"started_by_this_run": started, "left_running": not (started and keep_server is False)},
+        **({"pixel": small_said} if small_said is not None else {}),
+        **({"warnings": warnings} if warnings else {}),
         "next": f'open its page: review open --round {corrected.name} --title "..."; it shows each picture next to what it was',
     }
+
+
+def _made_small(root: Path, work: Path, entries: "list[dict]", document: dict, item: dict, small: Path, job: dict, home: "str | Path | None", say: "Callable[[str], None]", warnings: "list[str]") -> dict:
+    """Makes the retouched large pictures of the tries small again, once for all of them, and puts the results in the entries: file (the small picture), large, and origin["pixel"].
+
+    The chain is run with the settings the item had and the method it was made small with, and only if the project approves what it would run (as everywhere). A try that
+    the chain refuses, or all of them if it cannot run, keeps the retouched large picture as its file, with "pixel_refused" saying why and a warning in the result. Outside
+    the marks (grown by one small pixel) the new small picture is the old one if the two are the same size; if not, the new one is kept as it is and the result says so.
+    Returns {"made": [ids], "stitched": [ids], "kept_new": [{"item", "why"}], "refused": [{"item", "why"}]}.
+    """
+    family, method = document["family"], job["method"]
+    old_data = small.read_bytes()
+    old = pictures.read(old_data)
+    old_colour = pictures.colour_chunks(old_data)
+    report: dict = {"made": [], "stitched": [], "kept_new": [], "refused": []}
+    say(f"making {len(entries)} retouched large picture(s) small again")
+    try:
+        done = pixel.process(root, None, family, item["subject"], [work / "large" / f"{entry['id']}.png" for entry in entries], work / "chain", home, trust.allowed(root, Path(home) if home else None), method, settings=job["settings"])
+        if not done.get("applied"):
+            raise pixel.PixelError("the chain is not on for it")
+    except (pixel.PixelError, formats.FormatError, rounds.RoundError, OSError) as error:
+        done = {"files": [], "numbers": {}, "warnings": [], "refused": {}, "failure": str(error)}
+    for text in done["warnings"]:
+        if text not in warnings:
+            warnings.append(text)
+    made_files = {Path(name).stem: Path(name) for name in done["files"]}
+    for entry in entries:
+        name = f"{entry['id']}.png"
+        why = done.get("failure") or done["refused"].get(name) or (None if entry["id"] in made_files else "the chain made no picture of it")
+        if why:
+            entry["pixel_refused"] = why
+            report["refused"].append({"item": entry["id"], "why": why})
+            warnings.append(f"{entry['id']}: the chain did not make the retouched large picture small ({why}), so the large picture is the picture of this try")
+            continue
+        new_data = made_files[entry["id"]].read_bytes()
+        new = pictures.read(new_data)
+        numbers = done["numbers"].get(name, {})
+        if (new.width, new.height) == (old.width, old.height):
+            moved = [each for each in _PLACE if (job["numbers"].get(each)) != (numbers.get("reduce") or {}).get(each)]
+            new_data = pictures.write_png(_outside_marks(old, new, job["zone"]), old_colour)
+            report["stitched"].append(entry["id"])
+            if moved:
+                report["kept_new"].append({"item": entry["id"], "why": f"outside the marks it is the old small picture, but the subject is not at the same place as before ({', '.join(moved)} changed), so the join may show"})
+        else:
+            report["kept_new"].append({"item": entry["id"], "why": f"the new small picture is {new.width} by {new.height} pixels and the old one {old.width} by {old.height} (the subject changed shape), so it is left as the chain made it and the part outside the marks is not the old one"})
+        inside.write(root, work / "small" / name, new_data)
+        entry["file"], entry["large"] = f"small/{name}", f"large/{name}"
+        entry["origin"]["pixel"] = {**pixel.applied(job["settings"], family, method), "numbers": numbers}
+        report["made"].append(entry["id"])
+    for each in report["kept_new"]:
+        warnings.append(f"{each['item']}: {each['why']}")
+    return report
+
+
+def _outside_marks(old: pictures.Picture, new: pictures.Picture, zone: bytes) -> pictures.Picture:
+    """The new small picture, but with the pixel of the old one wherever the zone has none."""
+    out = bytearray(new.pixels)
+    for place, inside_the_marks in enumerate(zone):
+        if not inside_the_marks:
+            out[place * 4 : place * 4 + 4] = old.pixels[place * 4 : place * 4 + 4]
+    return pictures.Picture(new.width, new.height, bytes(out))
 
 
 def _try_ids(identifier: str, taken: "set[str]", count: int) -> "list[str]":

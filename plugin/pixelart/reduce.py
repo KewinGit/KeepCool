@@ -7,6 +7,10 @@ other side follows from the box. Settings of the chain: size, margin (a number, 
 A method that finds its own size (grid) is run on the whole picture first and the small result is what is cropped and placed, on a canvas
 just large enough with the margins: "size" is then only a limit, and there is a warning if the result passes it.
 
+The numbers say enough to map a point of the small picture back to the large one (kc-fix does it to retouch the large picture where the small one was marked): "from" (the large
+picture), "subject_box" (the box that was cut, in the large picture for a fixed size and in the small whole-picture grid for a method that finds its own size, which "subject_box_in"
+says), "drawn" (the size of the subject on the small canvas), "placed_at" (where its corner is on the canvas), "to" (the canvas), and for the grid also "cell", "phase", "first_cell_at" and "cells".
+
 The three methods all take (picture, size, settings, learned) and give (picture, numbers); the picture is RGBA with straight alpha.
 Their settings are the ones of the "reduce" step: alpha_threshold (128: a pixel is opaque if its alpha reaches it; null keeps the alpha
 that comes out of the method), colours (dominant: how many clusters of colour are looked for in an area, 3), min_coverage (dominant and
@@ -51,7 +55,7 @@ def apply(frames: "list[np.ndarray]", settings: dict, context: dict) -> "tuple[l
             small.append(made)
             per_frame.append(said)
         result = [_placed(made, plan) for made in small]
-        numbers.update({"subject_box": box, "scale": round(plan["scale"], 4)})
+        numbers.update({"subject_box": box, "subject_box_in": "large", "scale": round(plan["scale"], 4), "drawn": [plan["width"], plan["height"]], "placed_at": list(_offset(small[0].shape, plan))})
     else:
         pictures, per_frame = [], []
         for frame in frames:
@@ -64,7 +68,7 @@ def apply(frames: "list[np.ndarray]", settings: dict, context: dict) -> "tuple[l
         if note:
             warnings.append(note)
         result = [_placed(piece, plan) for piece in pieces]
-        numbers.update({"subject_box": box, "scale": 1})
+        numbers.update({"subject_box": box, "subject_box_in": "small", "scale": 1, "drawn": [plan["width"], plan["height"]], "placed_at": list(_offset(pieces[0].shape, plan))})
     numbers["to"] = [result[0].shape[1], result[0].shape[0]]
     numbers.update(_merged(per_frame))
     return result, numbers, warnings
@@ -143,14 +147,22 @@ def _plan_whole(chain: dict, box: "list[int]") -> "tuple[dict, str | None]":
     return {"width": width, "height": height, "canvas": (canvas_w, canvas_h), "margin": (left, top, right, bottom), "anchor": chain.get("anchor", "bottom"), "scale": 1.0}, note
 
 
-def _placed(small: np.ndarray, plan: dict) -> np.ndarray:
-    """The small subject on a clear canvas: centred between the sides, standing on the bottom margin (or centred, or at the top)."""
+def _offset(shape: "tuple[int, ...]", plan: dict) -> "tuple[int, int]":
+    """Where the corner of the small subject (height, width, ...) is on the canvas: centred between the sides, standing on the bottom margin (or centred, or at the top)."""
     canvas_w, canvas_h = plan["canvas"]
     left, top, right, bottom = plan["margin"]
-    result = np.zeros((canvas_h, canvas_w, 4), np.uint8)
-    height, width = small.shape[:2]
+    height, width = shape[:2]
     x = left + (canvas_w - left - right - width) // 2
     y = {"bottom": canvas_h - bottom - height, "top": top, "center": top + (canvas_h - top - bottom - height) // 2}[plan["anchor"]]
+    return x, y
+
+
+def _placed(small: np.ndarray, plan: dict) -> np.ndarray:
+    """The small subject on a clear canvas, where _offset() says."""
+    canvas_w, canvas_h = plan["canvas"]
+    result = np.zeros((canvas_h, canvas_w, 4), np.uint8)
+    height, width = small.shape[:2]
+    x, y = _offset(small.shape, plan)
     result[y : y + height, x : x + width] = small
     return result
 
