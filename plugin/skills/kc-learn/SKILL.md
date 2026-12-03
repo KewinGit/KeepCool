@@ -44,7 +44,7 @@ For each defect or note that is due, and for each direction of taste:
    - "origin" is "rejects", "note" (a note dictated it: add `"note": {"round": ..., "index": ...}`, the place of the line in the sorted rules) or "history".
    - Prompt words are in English. Use "prompt" only if a generator draws those pictures; a check needs a command of the project.
    - Read the active rules first: if the new one contradicts one of them, name it in "contradicts".
-   - A direction of taste is never a rule: it is a change to one text in a file of `keepcool/styles` or `keepcool/recipes`: `{"id": "t1", "file": "styles/icons.json", "field": "prompt", "before": <its exact text now>, "after": ...}`. It may go alone, with "guess" and "taste" only. If the project has no such file, say it in words instead.
+   - A direction of taste is never a rule: it is a change to one text in a file of `keepcool/styles` or `keepcool/recipes`: `{"id": "t1", "file": "keepcool/styles/icons.json", "field": "prompt", "before": <its exact text now>, "after": ...}`. It may go alone, with "guess" and "taste" only. If the project has no such file, say it in words instead.
 2. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn propose --file <document>` gives the id of the proposal.
 3. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" proposal open <id> --title "<a short title>" --lead "<one line that says what came back, and how often>"` opens its page. Give the person the address in one line, and go on with the rest of the work: a proposal never holds up anything else.
 
