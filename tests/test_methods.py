@@ -520,6 +520,56 @@ class Identity(Served):
         self.assertEqual(results[0], results[1])
         self.assertEqual(len(self.processes), 1)
 
+    def test_two_who_open_one_with_the_family_and_one_without_get_the_page_of_the_first(self) -> None:
+        self.stand.on_job = lambda: time.sleep(0.6)
+        real = subprocess.Popen
+        results: "list[dict]" = []
+
+        def noting(*arguments: Any, **keywords: Any) -> "subprocess.Popen[bytes]":
+            process = real(*arguments, **keywords)
+            self.processes.append(process)
+            return process
+
+        def opening(family: "str | None") -> None:
+            results.append(methods.open_page(self.project, "flat", family=family, round_name="potions-01", home=self.home, linger_s=0))
+
+        with mock.patch.object(subprocess, "Popen", noting):
+            threads = [threading.Thread(target=opening, args=(family,)) for family in (None, "potions")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.urls += [one["url"] for one in results]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(len(self.processes), 1)
+        self.assertEqual(len(list((self.home / "pages").glob("*.json"))), 1)
+
+    def test_a_method_that_was_chosen_in_the_style_meanwhile_does_not_make_the_open_page_another_comparison(self) -> None:
+        first = self.open()
+        pixel.choose(self.project, "flat", "dominant", "potions")  # as collecting another comparison does
+        self.assertEqual(self.open(), first)
+        self.assertEqual(len(self.processes), 1)
+
+    def test_a_new_page_for_the_same_pictures_closes_the_open_page_it_replaces_and_starts_from_its_draft(self) -> None:
+        first = self.open()
+        state = call(first["url"])[1]
+        call(first["url"], "POST", "api/draft", {"code": state["code"], "draft": {"method": "grid", "note": "keep this"}})
+        formats.write(self.style_file, "style", {"prompt": "flat colours", "pixel": {"size": {"height": 64}, "steps": {"reduce": True}}})
+        second = self.open()
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(formats.read(first["page_file"], "page")["state"], "cancelled")
+        self.assertEqual(call(second["url"])[1]["draft"], {"method": "grid", "note": "keep this"})
+        self.assertEqual(formats.read(second["page_file"], "page")["state"], "open")
+
+    def test_a_page_of_other_pictures_is_left_open(self) -> None:
+        (self.project / "art" / "gem.png").write_bytes(png(RED, 9, 9))
+        first = self.open(round_name=None, files=[str(self.project / "art" / "gem.png")])
+        (self.project / "art" / "gem.png").write_bytes(png(BLUE, 9, 9))
+        second = self.open(round_name=None, files=[str(self.project / "art" / "gem.png")])
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(formats.read(first["page_file"], "page")["state"], "open")
+
     def test_a_page_that_is_open_says_again_what_was_refused(self) -> None:
         self.stand.refuse = {"p2.png"}
         first = self.open()
@@ -594,6 +644,42 @@ class WhatThePageShows(Served):
         self.assertNotIn("size", view)  # no one size to say in the line under the title
         self.assertEqual([subject["id"] for subject in view["subjects"]], ["potion", "vial"])
         self.assertEqual([len(subject["cells"]) for subject in view["subjects"]], [3, 3])
+
+
+    def compare_id_of(self, opened: dict) -> str:
+        return Path(formats.read(opened["page_file"], "page")["answers"]).parent.parent.name.removeprefix("compare-")
+
+    def test_a_style_that_is_not_the_one_the_pictures_were_drawn_with_is_refused_with_a_round(self) -> None:
+        formats.write(self.project / "keepcool" / "styles" / "bold.json", "style", {"prompt": "bold", "pixel": {"size": {"height": 64}, "steps": {"reduce": True}}})
+        with self.assertRaisesRegex(MethodsError, "drawn with the style flat, not bold"):
+            methods.open_page(self.project, "bold", round_name="potions-01", home=self.home)
+        self.assertEqual(self.stand.jobs, [])
+        self.assertFalse((self.project / "keepcool" / "generated").exists())
+
+    def test_pictures_that_do_not_say_their_style_take_the_style_that_is_given(self) -> None:
+        (self.project / "art3").mkdir()
+        (self.project / "art3" / "gem.png").write_bytes(png(RED, 5, 5))
+        formats.write(self.project / "art3" / "sources.json", "sources", {"items": [{"id": "gem", "subject": "gem", "family": "potions", "file": "gem.png"}]})
+        rounds.create(self.project, kind="choose", source={"folder": "art3"}, family="potions")
+        opened = self.open(round_name="potions-02")
+        self.assertEqual(self.view(self.compare_id_of(opened))["style"], "flat")
+
+    def test_the_page_knows_whether_pixel_again_will_work(self) -> None:
+        self.assertIs(self.view(self.compare_id_of(self.open()))["again"], True)
+        self.assertIs(self.view(self.compare_id_of(self.open(round_name=None, files=[str(self.project / "art" / "potion.png")])))["again"], False)
+        (self.project / "art3").mkdir()
+        (self.project / "art3" / "gem.png").write_bytes(png(RED, 5, 5))
+        formats.write(self.project / "art3" / "sources.json", "sources", {"items": [{"id": "gem", "subject": "gem", "family": "potions", "file": "gem.png"}]})
+        rounds.create(self.project, kind="choose", source={"folder": "art3"}, family="potions")
+        self.assertIs(self.view(self.compare_id_of(self.open(round_name="potions-02")))["again"], False)  # a round of a folder says no style
+
+    def test_files_with_the_reduce_step_on_for_a_family_only_are_told_to_give_the_family(self) -> None:
+        formats.write(self.style_file, "style", {"prompt": "x", "pixel": {"size": {"height": 32}, "families": {"potions": {"steps": {"reduce": True}}}}})
+        files = [str(self.project / "art" / "potion.png")]
+        with self.assertRaisesRegex(MethodsError, "reduce step is off.*--family"):
+            methods.open_page(self.project, "flat", round_name=None, files=files, home=self.home)
+        opened = self.open(round_name=None, files=files)  # with the family it opens
+        self.assertEqual(self.view(self.compare_id_of(opened))["family"], "potions")
 
 
 class TheirFiles(Served):

@@ -71,7 +71,7 @@ async function start() {
     document.body.replaceChildren(h('div', { class: 'page' }, head(true),
       h('div', { class: 'sentbanner', role: 'status' }, chose ? [words.sentChosen, ' ', h('b', {}, nameOf(answers.method)), ' ', scopeText(answers.scope), '.'] : words.sentNone),
       here ? '' : h('p', { class: 'mut' }, words.sentOther),
-      h('p', { class: 'lead' }, chose ? words.sentChosenLead : words.sentNoneLead),
+      h('p', { class: 'lead' }, chose ? (data.again === true ? words.sentChosenLead : words.sentChosenKeptLead) : words.sentNoneLead),
       answers.note ? [h('h2', { class: 'fl' }, words.methodsNote), h('p', { class: 'quote' }, answers.note)] : ''));
   };
 

@@ -121,7 +121,7 @@ const ENGLISH = {
   sheetTitle: (name) => 'Use “' + name + '”?', sheetLead: 'The large pictures stay: only the reduction is done again, without the graphics card, and the method can be changed whenever you like.',
   noneAsk: 'No method is good: send this to Claude? Sending is final.', noneWithNote: (text) => `Your note goes with it: ${text}`, noneNoNote: 'There is no note: you can write one first.', noneYes: 'Send',
   sentChosen: 'Chosen:', sentNone: 'No method is good.',
-  sentChosenLead: 'Claude makes the reduction again and shows you the pictures in a new round. You can close this page.', sentNoneLead: 'Claude reads your note and tells you what to try next. You can close this page.',
+  sentChosenLead: 'Claude makes the reduction again and shows you the pictures in a new round. You can close this page.', sentChosenKeptLead: 'Your choice is kept in the style, and it holds for the next pictures. You can close this page.', sentNoneLead: 'Claude reads your note and tells you what to try next. You can close this page.',
 };
 
 const ITALIAN = {
@@ -245,7 +245,7 @@ const ITALIAN = {
   sheetTitle: (name) => 'Usare «' + name + '»?', sheetLead: 'Le immagini grandi restano: si rifà solo la riduzione, senza scheda grafica, e il metodo si può cambiare quando si vuole.',
   noneAsk: 'Nessun metodo va bene: inviarlo a Claude? L\'invio è definitivo.', noneWithNote: (text) => `Va con la tua nota: ${text}`, noneNoNote: 'Non c\'è nessuna nota: puoi scriverne una prima.', noneYes: 'Invia',
   sentChosen: 'Scelto:', sentNone: 'Nessun metodo va bene.',
-  sentChosenLead: 'Claude rifà la riduzione e ti mostra le immagini in un giro nuovo. Puoi chiudere questa pagina.', sentNoneLead: 'Claude legge la tua nota e ti dice che cosa provare dopo. Puoi chiudere questa pagina.',
+  sentChosenLead: 'Claude rifà la riduzione e ti mostra le immagini in un giro nuovo. Puoi chiudere questa pagina.', sentChosenKeptLead: 'La tua scelta resta nello stile e vale per le prossime immagini. Puoi chiudere questa pagina.', sentNoneLead: 'Claude legge la tua nota e ti dice che cosa provare dopo. Puoi chiudere questa pagina.',
 };
 
 export const TEXTS = { en: ENGLISH, it: ITALIAN };

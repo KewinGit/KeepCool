@@ -28,7 +28,7 @@ SUBJECTS = (("potion", 17, 32), ("mushroom", 34, 32), ("shield", 32, 32), ("whit
 COLOURS = {"average": RED, "dominant": GREEN, "grid": BLUE}
 
 
-def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png, notes: "list[str] | None" = None, language: str = "en", subjects: Any = None, refuse: str = "no grid of squares was found in the picture: the best is squares of about 63.7 pixels, but only 3% sure, and 50% is needed") -> "tuple[Path, str, Path]":
+def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png, notes: "list[str] | None" = None, language: str = "en", subjects: Any = None, again: bool = True, refuse: str = "no grid of squares was found in the picture: the best is squares of about 63.7 pixels, but only 3% sure, and 50% is needed") -> "tuple[Path, str, Path]":
     """A project and the page of its comparison, as methods.open_page writes it, without drawing anything. make(colour, width, height) is the picture. odd: the grid refuses every picture, and the first two are of one subject."""
     project = root / "workshop"
     (project / "keepcool" / "styles").mkdir(parents=True)
@@ -57,7 +57,7 @@ def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png
                 continue
             (made / name / f"{subject}.png").write_bytes(make(colour, width, height))
             result["methods"][name]["files"].append(str(made / name / f"{subject}.png"))
-    folder, _ = methods._build(project, "aaaaaaaa", style="icons", family="icons", round_name="icons-01", chosen=chosen, result=result, size={"height": 32}, title="Which method of reduction?", lead=None, notes=notes)
+    folder, _ = methods._build(project, "aaaaaaaa", style="icons", family="icons", round_name="icons-01", chosen=chosen, result=result, size={"height": 32}, title="Which method of reduction?", lead=None, notes=notes, again=again)
     return project, "aaaaaaaa", folder
 
 
@@ -68,6 +68,7 @@ class Case(unittest.TestCase):
     notes: "list[str] | None" = None
     language = "en"
     subjects: Any = None
+    again = True
     size: dict = DESK
     playwright: Any
     browser: Any
@@ -87,7 +88,7 @@ class Case(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
-        self.project, self.id, self.folder = build(self.root, scene=self.scene, odd=self.odd, notes=self.notes, language=self.language, subjects=self.subjects)
+        self.project, self.id, self.folder = build(self.root, scene=self.scene, odd=self.odd, notes=self.notes, language=self.language, subjects=self.subjects, again=self.again)
         self.answers = self.folder / "answers.json"
         view = formats.read(self.folder / "data.json", "methodsview")
         self.server = MethodsServer(view=view, compare_id=self.id, project=self.project, title="Which method of reduction?", home=self.root / "home")
@@ -381,6 +382,45 @@ class InItalian(Case):
         self.assertEqual(page.locator(".bar-count").inner_text(), "Scelto: Griglia trovata (riesce su 1 immagine su 4)")
         page.locator("#go").click()
         self.assertIn("Sostituisce anche il metodo che questa famiglia ha di suo.", page.locator(".sheet").inner_text())
+
+
+class WithNoNewRound(Case):
+    again = False
+
+    def test_the_sent_page_says_that_the_choice_is_kept_and_does_not_promise_a_new_round(self) -> None:
+        page = self.open()
+        self.pick(page, "dominant")
+        page.locator("#go").click()
+        self.sheet_send(page)
+        lead = page.locator(".lead").inner_text()
+        self.assertIn("kept in the style", lead)
+        self.assertNotIn("new round", lead)
+        self.assertNotIn("makes the reduction again", lead)
+
+
+class WithNoNewRoundInItalian(Case):
+    language = "it"
+    again = False
+
+    def test_the_sent_page_says_it_in_italian_too(self) -> None:
+        page = self.open()
+        self.pick(page, "dominant")
+        page.locator("#go").click()
+        self.sheet_send(page)
+        lead = page.locator(".lead").inner_text()
+        self.assertIn("resta nello stile", lead)
+        self.assertNotIn("giro nuovo", lead)
+
+
+class WithANewRoundInItalian(Case):
+    language = "it"
+
+    def test_the_sent_page_promises_the_new_round_when_it_will_be_made(self) -> None:
+        page = self.open()
+        self.pick(page, "dominant")
+        page.locator("#go").click()
+        self.sheet_send(page)
+        self.assertIn("giro nuovo", page.locator(".lead").inner_text())
 
 
 class WideRealSize(Case):

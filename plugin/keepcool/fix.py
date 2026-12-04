@@ -34,9 +34,9 @@ A picture whose large version was kept (pixel art) is retouched there: the marks
 reduction in its origin say where each small pixel came from), the large picture is retouched as any other, and the chain is run again on the results with the settings of now (the
 style and the recipe as they are today, and the method the picture was made with), so that each new try has a small picture and the retouched large one. The origin of a
 picture that the chain made keeps a SHA-256 of the settings it used; if the settings of now are not those, the retouch says so in words: the part that is drawn again has the new
-settings and the rest of the picture the old ones. A round from before that hash has none, and nothing is said of it. Outside the marks (grown by one small pixel) the new small picture is the old one, when the
+settings and the rest of the picture the old ones. When the old pixels are kept (outside the marks) the new origin keeps the old hash, so that the next retouch says it again. A round from before that hash has none, and nothing is said of it. Outside the marks (grown by one small pixel) the new small picture is the old one, when the
 two have the same size. If the marks cannot be brought to the large picture (an old round whose numbers lack the place of the subject, marks on the margin, a large picture that
-is not a PNG, the chain off or its environment missing) the picture stays "redo" and "show" says why. The colour chunks of a PNG (gAMA, cHRM, sRGB, iCCP, cICP) are kept in what
+is not a PNG, the chain off or its environment missing) the picture stays "redo" and "show" says why; if all that is missing is the approval of a command of the project, it is "approve". The colour chunks of a PNG (gAMA, cHRM, sRGB, iCCP, cICP) are kept in what
 is retouched. Nothing is written in the project but through inside.py, and a picture is read as it is, never through a link.
 
 Standard library only.
@@ -102,6 +102,10 @@ _TITLES = ("prompt", "negative", "image", "mask", "sampler", "save")
 
 class FixError(ValueError):
     """A picture cannot be opened or corrected. The message says what to change."""
+
+
+class NeedsApproval(FixError):
+    """A picture could be retouched if the person approved a command of the project that one of the steps of the chain runs: nothing else is missing."""
 
 
 def _say(text: str) -> None:
@@ -724,16 +728,21 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 #: How many values each pixel of a PNG has, by its colour type.
 _VALUES_OF = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
+#: How many bytes of the packed pixels are given to zlib at a time.
+_UNPACK_PIECE = 64 * 1024
+
 
 def _deep(data: bytes) -> bool:
     """Whether data is a PNG with 16 bits for each colour."""
     return data[:8] == _PNG_SIGNATURE and data[24:25] == b"\x10"
 
 
-def _png_damage(data: bytes) -> "str | None":
-    """What is wrong with a PNG that can be told without opening its pixels (a chunk cut short or that fails its check, no end, pixels of another size than the header says); None if nothing is.
+def _png_damage(data: bytes, expect: "tuple[int, int] | None" = None) -> "str | None":
+    """What is wrong with a PNG that can be told without opening its pixels (a chunk cut short or that fails its check, no end, fewer pixels than the header says); None if nothing is.
 
-    It is a look at the whole file at the speed of the library of zlib, and it is not a replacement for reading the picture.
+    It is a look at the whole file at the speed of the library of zlib, and it is not a replacement for reading the picture. The pixels are counted in pieces, and never past what the
+    header says, and only if the header is of a picture that may be read at all (no more than pictures.MAX_PIXELS) and is, if expect is given, of that size: a header that is not
+    is for the caller to say (None here), without anything having been unpacked. Bytes after the pixels are not a damage: the readers leave them.
     """
     at, header, packed, ended = len(_PNG_SIGNATURE), None, bytearray(), False
     while at + 12 <= len(data):
@@ -756,12 +765,26 @@ def _png_damage(data: bytes) -> "str | None":
     width, height, depth, kind, _, _, interlace = header
     if kind not in _VALUES_OF or interlace not in (0, 1):
         return "its header is not one that a PNG has"
+    if width * height > pictures.MAX_PIXELS:
+        return f"it says {width} by {height} pixels, which is more than a picture may have here ({pictures.MAX_PIXELS})"
+    if expect is not None and (width, height) != tuple(expect):
+        return None
     expected = height * (1 + -(-width * depth * _VALUES_OF[kind] // 8))
+    unpacker, counted, at, rest = zlib.decompressobj(), 0, 0, b""
     try:
-        opened = zlib.decompressobj().decompress(bytes(packed), expected + 1)  # one more than it should have, so that a bomb is not opened whole
+        while counted <= expected:  # one more than it should have, and no more: a bomb is not opened
+            piece = rest or bytes(packed[at : at + _UNPACK_PIECE])
+            if not rest:
+                at += _UNPACK_PIECE
+            if not piece:
+                break
+            counted += len(unpacker.decompress(piece, expected + 1 - counted))
+            rest = unpacker.unconsumed_tail
+            if unpacker.eof:
+                break
     except zlib.error:
         return "its pixels are damaged"
-    if interlace == 0 and len(opened) != expected:
+    if interlace == 0 and counted < expected:
         return "its pixels are not as many as its header says"
     return None
 
@@ -788,7 +811,11 @@ def _large_job(root: Path, folder: Path, document: dict, item: dict, origin: dic
         raise FixError(f'the large picture of "{item["id"]}" is not a PNG, and only a PNG can be retouched here')
     if _deep(data):
         raise FixError(f'the large picture of "{item["id"]}" is a PNG with 16 bits for each colour: it would come back with 8, everywhere, and not the original outside the mask. Make it 8 bits first')
-    damage = _png_damage(data)
+    try:
+        wanted_size: "tuple[int, int] | None" = tuple(reduction_of(origin)["from"])  # type: ignore[assignment]
+    except FixError:  # what is wrong with the numbers is said below
+        wanted_size = None
+    damage = _png_damage(data, wanted_size)
     if damage:
         raise FixError(f'the large picture of "{item["id"]}" cannot be read: {damage}')
     if small_data is not None and _deep(small_data):
@@ -811,12 +838,15 @@ def _large_job(root: Path, folder: Path, document: dict, item: dict, origin: dic
         raise FixError(f"the settings of the pixel art chain for this picture cannot be read: {error}") from None
     if not pixel.is_on(settings, document["family"], method):
         raise FixError("the pixel art chain is not on for this picture any more (its style and recipe turn no step on), so a retouched large picture could not be made small again")
-    unusable = pixel.cannot_run(root, settings, document["family"], method, trust.allowed(root, Path(home) if home else None))
+    unusable = pixel.blocked(root, settings, document["family"], method, trust.allowed(root, Path(home) if home else None))
     if unusable:
-        raise FixError(f"the pixel art chain could not make the retouched large picture small again: {unusable}")
+        why, needs_yes = unusable
+        if needs_yes:
+            raise NeedsApproval(f"approve the command, then retouch: the pixel art chain could not make the retouched large picture small again, because {why}")
+        raise FixError(f"the pixel art chain could not make the retouched large picture small again: {why}")
     before = said.get("settings")
     changed = isinstance(before, str) and before != pixel.settings_digest(settings, document["family"], method)
-    return {"data": data, "numbers": numbers, "settings": settings, "method": method, "settings_changed": changed, **large_marks(numbers, marks, small)}
+    return {"data": data, "numbers": numbers, "settings": settings, "method": method, "settings_changed": changed, "before": before if isinstance(before, str) else None, **large_marks(numbers, marks, small)}
 
 
 # What is marked in a round that was answered
@@ -917,7 +947,7 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
             one["reasons"] = almost["reasons"]
         if vote.get("marked"):
             one["marked"] = str(root / "keepcool" / vote["marked"])
-        large_problem = None
+        large_problem, needs_yes = None, False
         if item.get("large") and marks and size and not item.get("frames") and _drawn_by_comfy(origin):
             try:
                 job = _large_job(root, folder, document, item, origin, marks, size, home, small_data)
@@ -925,8 +955,8 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
                 if job["settings_changed"]:
                     warnings.append(_SETTINGS_CHANGED)
             except FixError as error:
-                large_problem = str(error)
-        one["how"], one["why"] = _how(item, origin, bool(marks) and size is not None, retouch, large_problem)
+                large_problem, needs_yes = str(error), isinstance(error, NeedsApproval)
+        one["how"], one["why"] = _how(item, origin, bool(marks) and size is not None, retouch, large_problem, needs_yes)
         if one["how"] == "command":
             one["command"] = {name: origin[name] for name in ("name", "run") if name in origin}
         if warnings:
@@ -949,8 +979,8 @@ def _all_clear(picture: pictures.Picture, boxes: "list[dict]") -> bool:
     return True
 
 
-def _how(item: dict, origin: dict, marked: bool, retouch: "str | None", large_problem: "str | None" = None) -> "tuple[str, str]":
-    """How an item can be corrected, and why that way."""
+def _how(item: dict, origin: dict, marked: bool, retouch: "str | None", large_problem: "str | None" = None, needs_yes: bool = False) -> "tuple[str, str]":
+    """How an item can be corrected, and why that way. "approve": it can be retouched as soon as the person approves a command of the project."""
     if _drawn_by_comfy(origin):
         if item.get("frames"):
             return "redo", "ComfyUI drew it, and an animation is drawn again, not retouched"
@@ -959,6 +989,8 @@ def _how(item: dict, origin: dict, marked: bool, retouch: "str | None", large_pr
         if retouch:
             return "redo", f"ComfyUI drew it, but it cannot be retouched: {retouch}"
         if item.get("large"):
+            if large_problem and needs_yes:
+                return "approve", large_problem
             if large_problem:
                 return "redo", f"ComfyUI drew it and its large version was kept, but the marks cannot be brought to it: {large_problem}"
             return "retouch", "ComfyUI drew it and its large version was kept: the marks are brought to the large picture, only the marked part of that is drawn again, and it is made small again (outside the marks the small picture stays as it is)"
@@ -1085,6 +1117,8 @@ def retouch(
             raise FixError(f'the picture of "{item_id}" cannot be read: {error}') from None
         try:
             job = _large_job(root, folder, document, item, origin, marks, (small_picture.width, small_picture.height), home, small_data)
+        except NeedsApproval:  # nothing but a yes is missing: it is said as it is, and not as a picture to draw again
+            raise
         except FixError as error:
             raise FixError(f'"{item_id}" has a large version that was kept, and it cannot be retouched there ({error}): draw it again with generate redo.') from None
         sent = job["data"]
@@ -1268,8 +1302,9 @@ def _made_small(root: Path, work: Path, entries: "list[dict]", document: dict, i
             refuse(entry, f"the small picture the chain made cannot be read here: {error}")
             continue
         numbers = done["numbers"].get(name, {})
-        mixed = False
+        mixed, stitched = False, False
         if (new.width, new.height) == (old.width, old.height):
+            stitched = True
             moved = [each for each in _PLACE if (job["numbers"].get(each)) != (numbers.get("reduce") or {}).get(each)]
             new_data = pictures.write_png(_outside_marks(old, new, job["zone"]), old_colour)
             report["stitched"].append(entry["id"])
@@ -1282,7 +1317,10 @@ def _made_small(root: Path, work: Path, entries: "list[dict]", document: dict, i
             report["kept_new"].append({"item": entry["id"], "why": f"the new small picture is {new.width} by {new.height} pixels and the old one {old.width} by {old.height} (the subject changed shape), so it is left as the chain made it and the part outside the marks is not the old one"})
         inside.write(root, work / "small" / name, new_data)
         entry["file"], entry["large"] = f"small/{name}", f"large/{name}"
-        entry["origin"]["pixel"] = {**pixel.applied(job["settings"], family, method), "numbers": numbers, **({"mixed": True} if mixed else {})}
+        applied = pixel.applied(job["settings"], family, method)
+        if stitched and job["before"] is not None:
+            applied["settings"] = job["before"]  # most of the picture is still what it was, so the next retouch has to tell that these settings are not the ones it was made with
+        entry["origin"]["pixel"] = {**applied, "numbers": numbers, **({"mixed": True} if mixed else {})}
         report["made"].append(entry["id"])
     for each in report["moved"] + report["kept_new"]:
         warnings.append(f"{each['item']}: {each['why']}")

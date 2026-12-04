@@ -30,6 +30,8 @@ import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -152,7 +154,7 @@ class MethodsServer(PageServer):
 def _from_round(project: Path, round_name: str) -> "tuple[list[dict], str]":
     """The pictures of a round, and its family: the large version of each item, or its file if it has none. An animation and a sound are left out.
 
-    Each picture says its recipe too, if its origin does, because the settings that apply to it are those that pixel again would use."""
+    Each picture says its recipe and its style too, if its origin does, because the settings that apply to it are those that pixel again would use."""
     if not round_name or rounds.slug(round_name) != round_name:
         raise MethodsError(f"{round_name!r} is not the name of a round.")
     folder = inside.place(project, project / "keepcool" / "rounds" / round_name)
@@ -176,7 +178,8 @@ def _from_round(project: Path, round_name: str) -> "tuple[list[dict], str]":
         origin = item["origin"] if isinstance(item.get("origin"), dict) else {}
         seed = origin.get("seed")
         recipe = (origin.get("recipe") or {}).get("name") if isinstance(origin.get("recipe"), dict) else None
-        found.append({"id": item["id"], "path": path, "subject": item.get("subject") or item["id"], **({"seed": seed} if type(seed) is int else {}), **({"recipe": recipe} if isinstance(recipe, str) and rounds.slug(recipe) == recipe else {})})
+        drawn_with = origin.get("style")
+        found.append({"id": item["id"], "path": path, "subject": item.get("subject") or item["id"], **({"seed": seed} if type(seed) is int else {}), **({"recipe": recipe} if isinstance(recipe, str) and rounds.slug(recipe) == recipe else {}), **({"style": drawn_with} if isinstance(drawn_with, str) else {})})
     if not found:
         raise MethodsError(f"the round {round_name} has no picture that can be compared (a still PNG, JPEG or WebP).")
     return found, document["family"]
@@ -273,8 +276,10 @@ def _place_of(project: Path, folder: Path, family: "str | None", notes: "list[st
         return None
 
 
-def _build(project: Path, compare_id: str, *, style: str, family: "str | None", round_name: "str | None", chosen: "list[dict]", result: dict, size: "dict | None", title: str, lead: "str | None", notes: "list[str] | None" = None) -> "tuple[Path, list[str]]":
-    """Writes the page: the pictures it shows, data.json and the files of the page. Returns its folder and what was left out and why (notes: what the caller already knows is left out)."""
+def _build(project: Path, compare_id: str, *, style: str, family: "str | None", round_name: "str | None", chosen: "list[dict]", result: dict, size: "dict | None", title: str, lead: "str | None", notes: "list[str] | None" = None, again: bool = False) -> "tuple[Path, list[str]]":
+    """Writes the page: the pictures it shows, data.json and the files of the page. Returns its folder and what was left out and why (notes: what the caller already knows is left out).
+
+    again: whether pixel again will make a new round of these pictures with the choice (the sent page promises one only then)."""
     folder = inside.place(project, page_folder(project, compare_id))
     folder.mkdir(parents=True, exist_ok=True)
     wanted = pages.preferences(project)
@@ -316,6 +321,7 @@ def _build(project: Path, compare_id: str, *, style: str, family: "str | None", 
     for name, value in (("family", family), ("round", round_name), ("lead", lead), ("size", size or None), ("skipped", skipped or None), ("refused", refused or None)):
         if value:
             view[name] = value
+    view["again"] = again
     place = _place_of(project, folder, family, notes)
     if place:
         view["place"] = place
@@ -459,14 +465,16 @@ def open_page(
 ) -> dict:
     """Makes the pictures small with each method and opens the page. Returns {"url", "id", "page_file", "refused"}, and "notes" if something was left out.
 
-    "refused" says, for each method, which pictures it refused and why. The server lives on its own, so the page stays open after this call
+    "refused" says, for each method, which pictures it refused and why. The data of the page says too whether pixel again will make a new round ("again"). The server lives on its own, so the page stays open after this call
     and after the session. A page of the same comparison that is open and answers is returned as it is; one that is marked open and whose
     server is gone is closed as cancelled, and the new page starts from its draft. Nothing is written in the style.
 
-    With --round the family is the one of the round (a different one is refused), and the settings are those that pixel again would use for
+    With --round the family is the one of the round and the style the one its pictures were drawn with (a different one of either is refused;
+    pictures that say no style, as those of a round made from a folder, take the style that is given), and the settings are those that pixel again would use for
     each picture. It is refused if the reduce step is off for every picture, because a choice of method would then change nothing. Of two that
     open the same comparison at once, the second waits and is given the page of the first. The same pictures with other settings, or the same
-    names with other pictures in the files, are another comparison.
+    names with other pictures in the files, are another comparison; what a person chose in the style is not part of the settings that tell comparisons apart. A page that is
+    open for the same pictures and another comparison (the settings changed) is closed when the new one opens, and the new one starts from its draft where it fits.
     """
     project = Path(project).resolve()
     home = Path(home) if home is not None else trust.default_home()
@@ -484,13 +492,19 @@ def open_page(
 
 
 def _open_alone(project: Path, style: str, family: "str | None", round_name: "str | None", files: "list[str]", most: int, title: "str | None", lead: "str | None", home: Path, linger_s: float) -> dict:
-    """open_page() for who holds the lock of this comparison."""
+    """open_page() for who holds the lock of what was asked."""
     notes: "list[str]" = []
     if round_name:
         found, round_family = _from_round(project, round_name)
         if family is not None and family != round_family:
             raise MethodsError(f"the round {round_name} is of the family {round_family}, not {family}: a method chosen for {family} would not change this round.")
         family = round_family
+        drawn_with = sorted({picture["style"] for picture in found[:most] if picture.get("style") not in (None, style)})
+        if drawn_with:
+            raise MethodsError(
+                f"the pictures of the round {round_name} were drawn with the style {', '.join(drawn_with)}, not {style}: pixel again uses the settings of the style a picture was drawn with, "
+                f"so a method chosen here for {style} would not change them."
+            )
     else:
         found = _from_files(project, files)
     if len(found) > most:
@@ -501,13 +515,59 @@ def _open_alone(project: Path, style: str, family: "str | None", round_name: "st
     if not reducing:
         raise MethodsError(
             f'the reduce step is off for these pictures, so a method chosen here would change nothing: turn it on in the style {style} (or in a recipe), for example "pixel": {{"size": {{"height": 32}}, "steps": {{"reduce": true}}}}.'
+            + (" If it is on for one family only, give --family." if family is None else "")
         )
     left_out = [picture for group in groups if group not in reducing for picture in group["pictures"]]
     if left_out:
         notes.append(f"{len(left_out)} {'picture' if len(left_out) == 1 else 'pictures'} left out ({', '.join(picture['subject'] for picture in left_out)}): the reduce step is off for {'it' if len(left_out) == 1 else 'them'}, so a method chosen here would not change {'it' if len(left_out) == 1 else 'them'}")
     chosen = [picture for picture in chosen if all(picture is not other for other in left_out)]
-    key = json.dumps([style, family, round_name, [[picture["id"], picture["digest"], picture["subject"], picture.get("recipe")] for picture in chosen], [group["settings"] for group in reducing]], sort_keys=True)
+    # What a person chose in the style (methods) is not part of the identity: answering another comparison must not turn this one into a new page.
+    key = json.dumps(
+        [style, family, round_name, [[picture["id"], picture["digest"], picture["subject"], picture.get("recipe")] for picture in chosen], [{name: value for name, value in group["settings"].items() if name != "methods"} for group in reducing]],
+        sort_keys=True,
+    )
     compare_id = _compare_id(project, home, key)
+    # What was asked is not always what was found (the family may come from the round), so whoever opens the same comparison waits here too, under the name that the comparison has.
+    with _opening(home / f"opening-methods-id-{compare_id}"):
+        return _open_found(project, style, family, round_name, chosen, groups, reducing, notes, compare_id, title, lead, home, linger_s)
+
+
+def _replaced(project: Path, home: Path, style: str, family: "str | None", round_name: "str | None", chosen: "list[dict]", compare_id: str) -> "list[tuple[Path, dict]]":
+    """The pages that are open for these very pictures (the same style, family, round and what the pictures hold) but another comparison, as the settings are other: the new page takes their place."""
+    wanted = [[picture["id"], picture["digest"]] for picture in chosen]
+    found = []
+    for path, page in review._pages(project, home):
+        other = _id_of(page)
+        if page["kind"] != KIND or page["state"] != "open" or other is None or other == compare_id:
+            continue
+        try:
+            view = read(project, other)
+            folder = page_folder(project, other)
+            held = [[subject["id"], hashlib.sha256((folder / subject["original"]).read_bytes()).hexdigest()] for subject in view["subjects"] if not inside.is_link(folder / subject["original"])]
+        except (MethodsError, OSError, formats.FormatError, KeyError):
+            continue
+        if (view["style"], view.get("family"), view.get("round")) == (style, family, round_name) and held == wanted and review._alive(page):
+            found.append((path, page))
+    return found
+
+
+def _cancel_page(path: Path, page: dict) -> None:
+    """Closes a page that is open, as its person would (its server says so in its file), and its draft stays. If its server does not answer, the file is marked."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a page is on this machine, whatever the proxy says
+    with contextlib.suppress(OSError, ValueError, KeyError, urllib.error.URLError):
+        with opener.open(page["url"] + "api/state", timeout=review.ALIVE_WAIT_S) as answer:
+            seen = json.loads(answer.read())
+        if seen.get("page") == page["id"] and seen.get("state") == "open":
+            request = urllib.request.Request(page["url"] + "api/cancel", data=json.dumps({"code": seen["code"]}).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+            opener.open(request, timeout=review.ALIVE_WAIT_S).close()
+    with contextlib.suppress(OSError, formats.FormatError):
+        now = formats.read(path, "page")
+        if now["state"] == "open":
+            formats.write(path, "page", {**now, "state": "cancelled", "updated": formats.timestamp()})
+
+
+def _open_found(project: Path, style: str, family: "str | None", round_name: "str | None", chosen: "list[dict]", groups: "list[dict]", reducing: "list[dict]", notes: "list[str]", compare_id: str, title: "str | None", lead: "str | None", home: Path, linger_s: float) -> dict:
+    """The rest of open_page(), for who holds the lock of this comparison: the page of it that is open, or a new one."""
     answers = page_folder(project, compare_id) / "answers.json"
     gone = []
     for path, page in review._pages(project, home):
@@ -520,6 +580,7 @@ def _open_alone(project: Path, style: str, family: "str | None", round_name: "st
                     continue
                 return {"url": page["url"], "id": page["id"], "page_file": str(path), "refused": view.get("refused", {}), **({"notes": view["notes"]} if view.get("notes") else {})}
             gone.append((path, page))
+    replaced = _replaced(project, home, style, family, round_name, chosen, compare_id)
     chosen = _staged(project, compare_id, chosen)
     made = inside.place(project, folder_of(project, compare_id) / "made")
     allowed = trust.allowed(project, home)
@@ -538,8 +599,12 @@ def _open_alone(project: Path, style: str, family: "str | None", round_name: "st
     sizes = {json.dumps(group["settings"].get("size"), sort_keys=True) for group in reducing}
     size = reducing[0]["settings"].get("size") if len(sizes) == 1 and isinstance(reducing[0]["settings"].get("size"), dict) else None
     title = title or "Which method of reduction?"
-    _, notes = _build(project, compare_id, style=style, family=family, round_name=round_name, chosen=chosen, result=result, size=size, title=title, lead=lead, notes=notes)
-    draft = review._draft_of(home, [page["id"] for _, page in gone])
+    again = False
+    if round_name:  # worked out now, from what the round and the settings say, so that the sent page promises a new round only if there will be one
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            again = _effects(project, {"round": round_name, "family": family, "style": style, "subjects": []}, "")[0]
+    _, notes = _build(project, compare_id, style=style, family=family, round_name=round_name, chosen=chosen, result=result, size=size, title=title, lead=lead, notes=notes, again=again)
+    draft = review._draft_of(home, [page["id"] for _, page in gone] + [page["id"] for _, page in replaced])
     command = [sys.executable, "-m", "keepcool.methods", "serve", compare_id, "--title", title, "--project", str(project), "--home", str(home), "--linger-s", str(linger_s)]
     if draft is not None:
         command += ["--draft-from", str(draft)]
@@ -554,6 +619,8 @@ def _open_alone(project: Path, style: str, family: "str | None", round_name: "st
             now = formats.read(path, "page")
             if now["state"] == "open":
                 formats.write(path, "page", {**now, "state": "cancelled", "updated": formats.timestamp()})
+    for path, page in replaced:
+        _cancel_page(path, page)
     return {**opened, "refused": read(project, compare_id).get("refused", {}), **({"notes": notes} if notes else {})}
 
 

@@ -230,6 +230,7 @@ SAMPLES = {
         "place": {"type": "row", "files": ["places/belt/ring.png"], "position": 0, "gap": 4},
         "notes": ["a note"],
         "refused": {"grid": {"vial.png": "no grid of squares was found in the picture"}},
+        "again": True,
     },
     "draft": {
         "page": "p-20260101-120000-abc123",

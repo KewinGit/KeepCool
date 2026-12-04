@@ -1112,6 +1112,57 @@ class Hardening(Case):
 
 
 
+class TheDigestOfTheSettings(unittest.TestCase):
+    """A digest says what the chain does, so that writing out what it does anyway (a default) is not a change."""
+
+    BASE = {"size": {"height": 24}, "margin": 1, "steps": {"background": {}, "subject": {"keep": "largest"}, "reduce": {"method": "average"}, "clean": {}}}
+
+    def digest(self, **changes: object) -> str:
+        return pixel.settings_digest({**self.BASE, **changes}, "potions")
+
+    def test_a_default_written_out_is_not_a_change(self) -> None:
+        base = {"size": {"height": 24}, "steps": {"reduce": True}}
+        same = (
+            {"anchor": "bottom"},
+            {"margin": 0},
+            {"margin": {"left": 0, "top": 0, "right": 0, "bottom": 0}},
+            {"margin": {}},
+            {"steps": {"reduce": {"method": "average"}}},
+            {"steps": {"reduce": {"alpha_threshold": 128, "colours": 3}}},
+            {"steps": {"reduce": {"min_coverage": 0.5, "min_cell": 3, "max_cell": 64}}},
+        )
+        for more in same:
+            with self.subTest(more=more):
+                self.assertEqual(pixel.settings_digest({**base, **more}, "potions"), pixel.settings_digest(base, "potions"))
+        steps = {"background": True, "subject": {"keep": "all", "share": 0.05}, "reduce": {}, "clean": {"outline": False, "isolated": True}}
+        written = {**base, "steps": {"background": {"tolerance": 0.07, "soft": 2}, "subject": {}, "reduce": {"method": "average"}, "clean": True}}
+        self.assertEqual(pixel.settings_digest({**base, "steps": steps}, "potions"), pixel.settings_digest(written, "potions"))
+
+    def test_what_is_not_the_default_is_a_change(self) -> None:
+        base = {"size": {"height": 24}, "steps": {"reduce": True}}
+        other = (
+            {"anchor": "top"},
+            {"margin": 1},
+            {"margin": {"left": 0, "top": 0, "right": 0, "bottom": 2}},
+            {"steps": {"reduce": {"method": "dominant"}}},
+            {"steps": {"reduce": {"colours": 4}}},
+            {"steps": {"reduce": True, "clean": {"outline": True}}},
+            {"steps": {"reduce": True, "background": {"tolerance": 0.2}}},
+            {"size": {"height": 25}},
+        )
+        seen = {pixel.settings_digest(base, "potions")}
+        for more in other:
+            with self.subTest(more=more):
+                found = pixel.settings_digest({**base, **more}, "potions")
+                self.assertNotIn(found, seen)
+                seen.add(found)
+
+    def test_a_step_that_a_command_does_is_not_filled_in(self) -> None:
+        one = {"steps": {"reduce": True, "clean": {"command": "tidy"}}}
+        self.assertNotEqual(pixel.settings_digest(one, "potions"), pixel.settings_digest({"steps": {"reduce": True, "clean": {}}}, "potions"))
+        self.assertEqual(pixel.settings_digest(one, "potions"), pixel.settings_digest({**one, "margin": 0}, "potions"))
+
+
 class TheTable(unittest.TestCase):
     def test_it_needs_nothing_and_says_what_each_method_is(self) -> None:
         from pixelart import catalogue

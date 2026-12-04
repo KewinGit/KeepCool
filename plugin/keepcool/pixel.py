@@ -369,17 +369,61 @@ def _reducing_method(settings: dict, family: "str | None", method: "str | None")
     return said if isinstance(said, str) else None
 
 
+#: What the options of each step are when the settings leave them out: the same as DEFAULTS in the modules of pixelart (which cannot be imported here, as they need numpy; a test
+#: compares the two). The method of the reduce step is told apart, as it also comes from a choice of a person.
+STEP_DEFAULTS: "dict[str, dict[str, Any]]" = {
+    "background": {"tolerance": 0.07, "uniform": 0.9, "colours": None, "max_colours": 1, "holes": False, "soft": 2, "min_hole": 4},
+    "subject": {"alpha_min": 128, "share": 0.05, "dust": 0.0005, "keep": "all"},
+    "reduce": {"alpha_threshold": 128, "colours": 3, "min_coverage": 0.5, "min_cell": 3.0, "max_cell": 64.0, "min_confidence": 0.2},
+    "palette": {},
+    "clean": {"isolated": True, "edges": True, "outline": False, "darker_by": 0.5, "same_within": 0.03},
+}
+DEFAULT_METHOD = "average"
+_SIDES = ("left", "top", "right", "bottom")
+
+
+def _plain(value: Any) -> Any:
+    """The same value with every number a float, so that 3 and 3.0 are one thing."""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        return {key: _plain(each) for key, each in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(each) for each in value]
+    return value
+
+
+def _margins_of(margin: Any) -> Any:
+    """The margin on each of the four sides, the way the reduce step reads it (a number is for all four, a side that is left out is 0); what is not a number or an object is kept as it is."""
+    if isinstance(margin, dict):
+        return {side: margin.get(side, 0) for side in _SIDES}
+    if isinstance(margin, (int, float)) and not isinstance(margin, bool):
+        return {side: margin for side in _SIDES}
+    return margin
+
+
 def settings_digest(settings: dict, family: "str | None", method: "str | None" = None) -> str:
     """A SHA-256 (in hex) of what the chain does with settings: the size, the margin, the anchor, the steps that run with their options, and the method that reduces.
 
-    The same for the same work, whether the method is told or comes from the settings, and whatever else the style says. A picture keeps it in its origin, so that a later
-    retouch can tell that the settings it finds are not the ones the picture was made with.
+    The same for the same work, whether the method is told or comes from the settings, and whatever else the style says; and whether what the chain does anyway (the default
+    of a margin, an anchor, an option of a step, the method) is written out or left out. A picture keeps it in its origin, so that a later retouch can tell that the settings
+    it finds are not the ones the picture was made with.
     """
     said = _reducing_method(settings, family, method)
-    work = {name: settings[name] for name in ("size", "margin", "anchor") if name in settings}
-    work["steps"] = [[name, how] for name, how in _steps_on(settings, said)]
-    work["method"] = said
-    return hashlib.sha256(json.dumps(work, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
+    work: dict = {"margin": _margins_of(settings.get("margin", 0)), "anchor": settings.get("anchor", "bottom")}
+    if "size" in settings:
+        work["size"] = settings["size"]
+    steps = []
+    for name, how in _steps_on(settings, said):
+        if isinstance(how, dict) and "command" not in how:
+            how = {**STEP_DEFAULTS.get(name, {}), **how}
+        steps.append([name, how])
+    work["steps"] = steps
+    reduced_here = any(name == "reduce" and isinstance(how, dict) and "command" not in how for name, how in steps)
+    work["method"] = said or (DEFAULT_METHOD if reduced_here else None)
+    return hashlib.sha256(json.dumps(_plain(work), sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
 
 def applied(settings: dict, family: "str | None", method: "str | None" = None) -> dict:
@@ -388,14 +432,14 @@ def applied(settings: dict, family: "str | None", method: "str | None" = None) -
     return {"method": _reducing_method(settings, family, method), "steps": [name for name, _ in _steps_on(settings, chosen)], "settings": settings_digest(settings, family, method)}
 
 
-def cannot_run(project: "str | Path", settings: dict, family: "str | None", method: "str | None", allowed: "Callable[[dict], bool]") -> "str | None":
-    """Why process() would stop at once with these settings and this method, in words; None if nothing that can be seen without running it is wrong.
+def blocked(project: "str | Path", settings: dict, family: "str | None", method: "str | None", allowed: "Callable[[dict], bool]") -> "tuple[str, bool] | None":
+    """Why process() would stop at once with these settings and this method, and whether a yes of the person to a command is all that is missing; None if nothing that can be seen without running it is wrong.
 
     The method must be one of the catalogue, and every step that a command of the project stands in for must name a command that the project has and approves.
     """
     chosen = method or chosen_method(settings, family)
     if chosen and chosen not in _catalogue().METHODS:
-        return f'there is no method "{chosen}"; the methods are: {", ".join(_catalogue().METHODS)}'
+        return f'there is no method "{chosen}"; the methods are: {", ".join(_catalogue().METHODS)}', False
     for kind, what in _stretches(_steps_on(settings, chosen)):
         if kind != "command":
             continue
@@ -403,10 +447,16 @@ def cannot_run(project: "str | Path", settings: dict, family: "str | None", meth
         try:
             command = _command_named(Path(project), name)
         except (PixelError, TypeError) as error:
-            return str(error)
+            return str(error), False
         if not allowed(command):
-            return f'the command "{name}" stands in for the step "{step}" and the project has not approved it: open the page with "python kc.py trust" to approve it'
+            return f'the command "{name}" stands in for the step "{step}" and the project has not approved it: open the page with "python kc.py trust" to approve it', True
     return None
+
+
+def cannot_run(project: "str | Path", settings: dict, family: "str | None", method: "str | None", allowed: "Callable[[dict], bool]") -> "str | None":
+    """Why process() would stop at once with these settings and this method, in words; None if nothing that can be seen without running it is wrong (see blocked())."""
+    found = blocked(project, settings, family, method, allowed)
+    return found[0] if found else None
 
 
 def choose(project: "str | Path", style: str, method: str, family: "str | None" = None, clear_family: "str | None" = None) -> dict:

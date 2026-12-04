@@ -1089,5 +1089,16 @@ class WithTheRealEnvironment(unittest.TestCase):
         self.assertEqual(pictures.load(done["files"][0]).shape[0], 24)
 
 
+class TheDefaultsOfTheSteps(unittest.TestCase):
+    def test_the_defaults_the_digest_fills_in_are_the_ones_the_steps_have(self) -> None:
+        from pixelart import background, clean, reduce, subject as subject_step
+
+        for name, module in (("background", background), ("subject", subject_step), ("reduce", reduce), ("clean", clean)):
+            with self.subTest(name):
+                found = {key: value for key, value in module.DEFAULTS.items() if key != "method"}
+                self.assertEqual(pixel.STEP_DEFAULTS[name], found)
+        self.assertEqual(pixel.DEFAULT_METHOD, reduce.DEFAULTS["method"])
+
+
 if __name__ == "__main__":
     unittest.main()

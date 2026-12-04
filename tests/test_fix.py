@@ -16,6 +16,7 @@ import time
 import unittest
 import zlib
 from pathlib import Path
+from typing import Callable
 from unittest import mock
 
 from keepcool import approvals, fix, formats, pictures, pixel, rounds, server, votes
@@ -68,6 +69,16 @@ def _png_of(width: int, height: int, depth: int, colour_type: int, row: bytes, c
 
     header = struct.pack(">IIBBBBB", width, height, depth, colour_type, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + b"".join(chunk(kind, data) for kind, data in chunks) + chunk(b"IDAT", zlib.compress((b"\x00" + row) * height)) + chunk(b"IEND", b"")
+
+
+class ZlibWith:
+    """zlib as a module sees it, with a decompressobj of its own to watch how much is unpacked."""
+
+    def __init__(self, decompressobj: "Callable[[], object]") -> None:
+        self.decompressobj = decompressobj
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(zlib, name)
 
 
 def deep_png(width: int, height: int) -> bytes:
@@ -1605,11 +1616,136 @@ class Again(Voted):
             with self.subTest(name):
                 self.settings = {"size": {"height": 8}, "steps": {"reduce": {"method": "average"}, "clean": {"command": name}}}
                 one = fix.show(self.project, "potions-01", self.home)["items"][0]
-                self.assertEqual(one["how"], "redo")
+                self.assertEqual(one["how"], "approve" if name == "tidy" else "redo")
                 for word in words:
                     self.assertIn(word, one["why"])
                 self.refused(*words)
         self.assertEqual(self.calls, [])
+
+    @staticmethod
+    def no_unpacking() -> object:
+        raise AssertionError("the pixels were unpacked")
+
+    def tamper_large(self, content: bytes) -> None:
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        (folder / rounds.read(folder)["items"][0]["large"]).write_bytes(content)
+
+    def png_with_pixels(self, width: int, height: int, raw: bytes) -> bytes:
+        """A PNG whose header says width by height, 8 bits, and whose pixels are raw (already filtered rows)."""
+
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+    def test_a_large_picture_that_claims_more_pixels_than_a_picture_may_have_is_refused_before_its_pixels_are_unpacked(self) -> None:
+        self.make_large_round()
+        side = int(pictures.MAX_PIXELS**0.5) + 1
+        self.tamper_large(self.png_with_pixels(side, side, b"\x00" * 100))
+        with mock.patch.object(fix, "zlib", ZlibWith(self.no_unpacking)):
+            one = fix.show(self.project, "potions-01", self.home)["items"][0]
+            self.assertEqual(one["how"], "redo")
+            self.assertIn("cannot be read", one["why"])
+            self.assertIn("pixels", one["why"])
+            self.refused("cannot be read")
+
+    def test_a_large_picture_whose_header_is_not_the_size_of_the_numbers_of_its_reduction_is_refused_before_its_pixels_are_unpacked(self) -> None:
+        self.make_large_round()
+        self.tamper_large(self.png_with_pixels(41, 24, b"".join(b"\x00" + bytes(41 * 4) for _ in range(24))))
+        with mock.patch.object(fix, "zlib", ZlibWith(self.no_unpacking)):
+            one = fix.show(self.project, "potions-01", self.home)["items"][0]
+            self.assertEqual(one["how"], "redo")
+            self.assertIn("numbers", one["why"])
+            self.refused("numbers")
+
+    def test_the_pixels_of_a_large_picture_are_unpacked_in_pieces_and_never_past_what_the_header_says(self) -> None:
+        self.make_large_round()
+        expected = 24 * (1 + 40 * 4)
+        self.tamper_large(self.png_with_pixels(40, 24, os.urandom(300 * 1024)))  # a great deal more than its header says, and too much to be read in one piece
+        real, calls = zlib.decompressobj, []
+
+        def spy() -> object:
+            inner = real()
+
+            class Spy:
+                def decompress(self, data: bytes, limit: int = 0) -> bytes:
+                    calls.append((len(data), limit))
+                    return inner.decompress(data, limit)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(inner, name)
+
+            return Spy()
+
+        with mock.patch.object(fix, "zlib", ZlibWith(spy)):
+            fix.show(self.project, "potions-01", self.home)
+        self.assertTrue(calls)
+        self.assertTrue(all(0 < limit <= expected + 1 for _, limit in calls), calls)
+        self.assertTrue(all(size <= 64 * 1024 for size, _ in calls), calls)
+
+    def test_a_png_with_more_bytes_after_its_pixels_than_its_header_says_is_read_and_one_with_fewer_is_damaged(self) -> None:
+        self.make_large_round()
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        good = (folder / rounds.read(folder)["items"][0]["large"]).read_bytes()
+        raw = zlib.decompress(b"".join(good[at + 8 : at + 8 + length] for at, length in self.chunks_of(good, b"IDAT")))
+        self.tamper_large(self.png_with_pixels(40, 24, raw + b"\x00\x00\x00"))
+        one = fix.show(self.project, "potions-01", self.home)["items"][0]
+        self.assertEqual(one["how"], "retouch", one["why"])
+        self.tamper_large(self.png_with_pixels(40, 24, raw[:-5]))
+        one = fix.show(self.project, "potions-01", self.home)["items"][0]
+        self.assertEqual(one["how"], "redo")
+        self.assertIn("not as many", one["why"])
+
+    @staticmethod
+    def chunks_of(data: bytes, wanted: bytes) -> "list[tuple[int, int]]":
+        found, at = [], 8
+        while at < len(data):
+            length, kind = struct.unpack(">I4s", data[at : at + 8])
+            if kind == wanted:
+                found.append((at, length))
+            at += 12 + length
+        return found
+
+    def test_a_command_that_only_needs_a_yes_is_told_as_approve_then_retouch_and_not_as_drawing_again(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": {"tidy": {"run": ["python", "tidy.py", "{out}"]}}})
+        self.make_large_round()
+        self.settings = {"size": {"height": 8}, "steps": {"reduce": {"method": "average"}, "clean": {"command": "tidy"}}}
+        one = fix.show(self.project, "potions-01", self.home)["items"][0]
+        self.assertEqual(one["how"], "approve")
+        self.assertIn("approve the command, then retouch", one["why"])
+        self.assertNotIn("redo", one["why"])
+        with self.assertRaises(FixError) as caught:
+            self.retouch()
+        self.assertIn("approve the command, then retouch", str(caught.exception))
+        self.assertNotIn("generate redo", str(caught.exception))
+        self.assertEqual(self.fake.history, {}, "nothing was sent")
+        self.settings = {"size": {"height": 8}, "steps": {"reduce": {"method": "average"}, "clean": {"command": "missing"}}}
+        with self.assertRaises(FixError) as caught:
+            self.retouch()
+        self.assertIn("generate redo", str(caught.exception), "a command that is not there is not mended by a yes")
+
+    def test_the_old_settings_stay_in_the_origin_while_the_old_pixels_are_kept_so_that_the_next_retouch_warns_again(self) -> None:
+        old = pixel.settings_digest(self.settings, "potions", "average")
+        self.make_large_round(said={"settings": old})
+        self.settings = {**self.settings, "steps": {**self.settings["steps"], "palette": {"colours": ["#ff0000"]}}}
+        first = self.retouch(seed=5)
+        self.assertEqual(first["pixel"]["stitched"], ["potion"])
+        self.assertTrue(any("are not the ones this picture was made with" in text for text in first["warnings"]))
+        item, _ = self.item_of()
+        self.assertEqual(item["origin"]["pixel"]["settings"], old, "most of the picture still has the old look")
+        self.answer("potions-02")
+        shown = fix.show(self.project, "potions-02", self.home)["items"][0]
+        self.assertTrue(any("are not the ones this picture was made with" in text for text in shown["warnings"]), shown)
+        second = self.retouch("potions-02", seed=6)
+        self.assertTrue(any("are not the ones this picture was made with" in text for text in second["warnings"]), second["warnings"])
+
+    def test_the_new_settings_are_kept_in_the_origin_when_the_new_picture_is_all_there_is(self) -> None:
+        self.make_large_round(said={"settings": pixel.settings_digest(self.settings, "potions", "average")})
+        self.settings = {**self.settings, "size": {"height": 9}}
+        self.new_small = solid(GREEN, 12, 9)
+        self.retouch(seed=5)
+        item, _ = self.item_of()
+        self.assertEqual(item["origin"]["pixel"]["settings"], pixel.settings_digest(self.settings, "potions", "average"))
 
     # Numbers of a reduction that somebody wrote by hand
 
