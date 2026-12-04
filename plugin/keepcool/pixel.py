@@ -361,12 +361,52 @@ def reduces(settings: dict) -> bool:
     return (settings.get("steps") or {}).get("reduce") not in (None, False)
 
 
-def applied(settings: dict, family: "str | None", method: "str | None" = None) -> dict:
-    """What the chain does with settings, short enough for the origin of a picture: {"method": the one that reduces (None if a command of the project does), "steps": the names of the steps that run}."""
+def _reducing_method(settings: dict, family: "str | None", method: "str | None") -> "str | None":
+    """The method that reduces, as the settings or the caller say it; None if a command of the project does."""
     chosen = method or chosen_method(settings, family)
     reducing = (settings.get("steps") or {}).get("reduce")
     said = chosen or (reducing.get("method") if isinstance(reducing, dict) else None)
-    return {"method": said if isinstance(said, str) else None, "steps": [name for name, _ in _steps_on(settings, chosen)]}
+    return said if isinstance(said, str) else None
+
+
+def settings_digest(settings: dict, family: "str | None", method: "str | None" = None) -> str:
+    """A SHA-256 (in hex) of what the chain does with settings: the size, the margin, the anchor, the steps that run with their options, and the method that reduces.
+
+    The same for the same work, whether the method is told or comes from the settings, and whatever else the style says. A picture keeps it in its origin, so that a later
+    retouch can tell that the settings it finds are not the ones the picture was made with.
+    """
+    said = _reducing_method(settings, family, method)
+    work = {name: settings[name] for name in ("size", "margin", "anchor") if name in settings}
+    work["steps"] = [[name, how] for name, how in _steps_on(settings, said)]
+    work["method"] = said
+    return hashlib.sha256(json.dumps(work, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
+
+
+def applied(settings: dict, family: "str | None", method: "str | None" = None) -> dict:
+    """What the chain does with settings, short enough for the origin of a picture: {"method": the one that reduces (None if a command of the project does), "steps": the names of the steps that run, "settings": settings_digest()}."""
+    chosen = method or chosen_method(settings, family)
+    return {"method": _reducing_method(settings, family, method), "steps": [name for name, _ in _steps_on(settings, chosen)], "settings": settings_digest(settings, family, method)}
+
+
+def cannot_run(project: "str | Path", settings: dict, family: "str | None", method: "str | None", allowed: "Callable[[dict], bool]") -> "str | None":
+    """Why process() would stop at once with these settings and this method, in words; None if nothing that can be seen without running it is wrong.
+
+    The method must be one of the catalogue, and every step that a command of the project stands in for must name a command that the project has and approves.
+    """
+    chosen = method or chosen_method(settings, family)
+    if chosen and chosen not in _catalogue().METHODS:
+        return f'there is no method "{chosen}"; the methods are: {", ".join(_catalogue().METHODS)}'
+    for kind, what in _stretches(_steps_on(settings, chosen)):
+        if kind != "command":
+            continue
+        step, name = what
+        try:
+            command = _command_named(Path(project), name)
+        except (PixelError, TypeError) as error:
+            return str(error)
+        if not allowed(command):
+            return f'the command "{name}" stands in for the step "{step}" and the project has not approved it: open the page with "python kc.py trust" to approve it'
+    return None
 
 
 def choose(project: "str | Path", style: str, method: str, family: "str | None" = None, clear_family: "str | None" = None) -> dict:

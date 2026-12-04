@@ -7,9 +7,12 @@ import json
 import math
 import os
 import random
+import shutil
 import importlib.util
+import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -25,7 +28,7 @@ from .fake_comfy import FakeComfy
 from .pictures_for_tests import GREEN, RED, png, solid
 from .links_for_tests import link_folder
 from .test_generate import TEXT_NODE
-from .test_pictures import COLOUR, names_of, png_with
+from .test_pictures import COLOUR, PROFILE, names_of, png_with
 from .test_rounds import link_to
 
 #: A node that loads a mask, standing in for the one of ComfyUI.
@@ -55,6 +58,26 @@ COMFY_ORIGIN = {
 }
 
 WIDTH, HEIGHT = 20, 13
+
+
+def _png_of(width: int, height: int, depth: int, colour_type: int, row: bytes, chunks: "list[tuple[bytes, bytes]]" = ()) -> bytes:  # type: ignore[assignment]
+    """A PNG written by hand: the header, the given chunks, then the same row of pixels height times."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, depth, colour_type, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + b"".join(chunk(kind, data) for kind, data in chunks) + chunk(b"IDAT", zlib.compress((b"\x00" + row) * height)) + chunk(b"IEND", b"")
+
+
+def deep_png(width: int, height: int) -> bytes:
+    """A PNG with 16 bits for each colour."""
+    return _png_of(width, height, 16, 2, b"\x12\x34\x56\x78\x9a\xbc" * width)
+
+
+def grey_png(width: int, height: int, level: int, chunks: "list[tuple[bytes, bytes]]" = ()) -> bytes:  # type: ignore[assignment]
+    """A PNG of one grey, 8 bits, with the given colour chunks."""
+    return _png_of(width, height, 8, 0, bytes([level]) * width, chunks)
 
 
 def gradient(width: int = WIDTH, height: int = HEIGHT) -> Picture:
@@ -691,6 +714,61 @@ class Showing(Voted):
             fix.show(self.project, "nothing-01", self.home)
 
 
+
+class Corrections(Voted):
+    """Things a retouch must tell, or refuse in words, before it sends anything."""
+
+    def test_a_retouch_on_the_machine_over_there_does_not_wait_for_the_card_of_this_one(self) -> None:
+        self.make_round()
+        with mock.patch("keepcool.fix.server.wait_until_free") as waited, mock.patch("keepcool.fix.remote.in_use", return_value=True), mock.patch("keepcool.fix.remote.ensure", side_effect=self.ensure):
+            done = self.retouch(seed=5)
+        self.assertEqual(done["made"], 1)
+        waited.assert_not_called()
+
+    def test_a_retouch_here_waits_for_the_card_first(self) -> None:
+        self.make_round()
+        with mock.patch("keepcool.fix.server.wait_until_free", return_value={"free": True, "waited_s": 0.0, "why": None}) as waited:
+            self.assertEqual(self.retouch(seed=5)["made"], 1)
+        waited.assert_called_once()
+
+    def test_a_negative_that_is_not_text_is_refused_in_words_and_does_not_crash(self) -> None:
+        for negative in (5, ["blurry"], {"a": 1}):
+            with self.subTest(negative=negative):
+                self.fake.history.clear()
+                self.make_round(origin={**COMFY_ORIGIN, "negative": negative})
+                fix.show(self.project, "potions-01", self.home)
+                for options in ({"negative": "blurry"}, {"whole_negative": "blurry"}, {}):
+                    with self.assertRaises(FixError):
+                        self.retouch(**options)
+                self.assertEqual(self.fake.history, {})
+                for path in (self.project / "keepcool").glob("rounds/*"):
+                    shutil.rmtree(path)
+                for path in (self.project / "keepcool" / "votes").glob("*.json"):
+                    path.unlink()
+
+    def test_a_name_of_round_json_is_checked_as_text_before_anything_touches_the_disk(self) -> None:
+        self.make_round()
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        touched: "list[str]" = []
+
+        def guarded(real):  # type: ignore[no-untyped-def]
+            def check(path, *args, **options):  # type: ignore[no-untyped-def]
+                if "server-x" in str(path):
+                    touched.append(str(path))
+                return real(path, *args, **options)
+
+            return check
+
+        names = ("//server-x/share/a.png", "\\\\server-x\\share\\a.png", "C:\\server-x\\win.ini", "../server-x.png", "")
+        with mock.patch("os.stat", guarded(os.stat)), mock.patch("os.lstat", guarded(os.lstat)), mock.patch("os.path.realpath", guarded(os.path.realpath)), mock.patch("os.path.exists", guarded(os.path.exists)):
+            for name in names:
+                with self.subTest(name), self.assertRaises(FixError):
+                    fix._file_of(folder, {"id": "potion", "file": name}, 0)
+                with self.subTest(name, frames=True), self.assertRaises(FixError):
+                    fix._file_of(folder, {"id": "potion", "frames": [{"file": name}]}, 0)
+        self.assertEqual(touched, [])
+
+
 class Several(Voted):
     """Rounds with several items that were almost right, and the correction of one of them."""
 
@@ -1062,6 +1140,59 @@ class Mapping(unittest.TestCase):
                     self.assertEqual(fix._grid_lines(length, size, start), reduce._lines(length, size, start), (length, size, start))
 
 
+class ManyMarks(unittest.TestCase):
+    """Marks that fall on hundreds of small pixels: a line over a whole picture is one of them."""
+
+    SIDE = 1024
+
+    def lines(self, count: int) -> "list[dict]":
+        chance = random.Random(1)
+        return [{"type": "line", "x0": chance.random(), "y0": 0.0, "x1": chance.random(), "y1": 1.0} for _ in range(count)]
+
+    def numbers(self) -> dict:
+        side = self.SIDE
+        return fix.reduction_of({"pixel": {"numbers": {"reduce": {"method": "average", "from": [2 * side, 2 * side], "subject_box": [0, 0, 2 * side, 2 * side], "subject_box_in": "large", "scale": 2, "drawn": [side, side], "placed_at": [0, 0], "to": [side, side]}}}})
+
+    def test_a_hundred_lines_over_a_small_picture_of_a_thousand_are_worked_out_with_their_mask_in_a_few_seconds(self) -> None:
+        started = time.monotonic()
+        found = fix.large_marks(self.numbers(), self.lines(100), (self.SIDE, self.SIDE))
+        placed = time.monotonic() - started
+        mask = fix._large_mask(2 * self.SIDE, 2 * self.SIDE, found["marks"], 24, 12)
+        picture = fix.mask_picture(mask, 2 * self.SIDE, 2 * self.SIDE)
+        total = time.monotonic() - started
+        self.assertGreater(len(found["marks"]), 50000, "a box for each small pixel the lines go through")
+        self.assertEqual(len(set((each["x0"], each["y0"], each["x1"], each["y1"]) for each in found["marks"])), len(found["marks"]))
+        self.assertLess(placed, 8.0)
+        self.assertLess(total, 20.0)
+        self.assertEqual((picture.width, picture.height, len(picture.pixels)), (2 * self.SIDE, 2 * self.SIDE, 4 * len(mask)))
+
+    def test_the_mask_of_many_boxes_is_the_exact_one_where_it_is_white_and_within_a_step_of_it_in_the_soft_edge(self) -> None:
+        chance = random.Random(5)
+        width, height = 130, 90
+        for grow, feather in ((0, 0), (0, 5), (4, 0), (5, 4), (3, 12)):
+            boxes = []
+            for _ in range(40):
+                left, top = chance.randrange(width), chance.randrange(height)
+                boxes.append({"type": "rectangle", "x0": left, "y0": top, "x1": min(width - 1, left + chance.randrange(6)), "y1": min(height - 1, top + chance.randrange(6))})
+            with self.subTest(grow=grow, feather=feather):
+                exact, quick = fix._mask(width, height, boxes, grow, feather), fix._mask_of_boxes(width, height, boxes, grow, feather)
+                self.assertEqual(len(quick), len(exact))
+                step = 255 / feather + 1 if feather else 0
+                for place, (wanted, got) in enumerate(zip(exact, quick)):
+                    if wanted == 255 or got == 255:
+                        self.assertEqual(wanted, got, (place % width, place // width))
+                    else:
+                        self.assertLessEqual(abs(wanted - got), step, (place % width, place // width))
+
+    def test_few_boxes_still_have_the_exact_mask_and_many_the_quick_one(self) -> None:
+        few = [{"type": "rectangle", "x0": 3, "y0": 3, "x1": 8, "y1": 6}]
+        self.assertEqual(fix._large_mask(40, 24, few, 2, 3), fix._mask(40, 24, few, 2, 3))
+        many = [{"type": "rectangle", "x0": x, "y0": 2, "x1": x, "y1": 2} for x in range(fix._MANY_BOXES + 1)]
+        with mock.patch.object(fix, "_mask_of_boxes", return_value=b"quick") as quick:
+            self.assertEqual(fix._large_mask(fix._MANY_BOXES + 1, 24, many, 2, 3), b"quick")
+        quick.assert_called_once()
+
+
 # A picture that was made small, retouched and made small again
 
 
@@ -1079,6 +1210,8 @@ class Again(Voted):
         self.new_small: Picture = solid(GREEN, *SMALL)
         self.new_numbers: dict = dict(FIXED)
         self.refuse: "dict[str, str]" = {}
+        self.broken: "dict[str, bytes]" = {}  # what the chain wrote, by name, in place of a small picture
+        self.interrupt = False
         self.fail: "str | None" = None
         self.calls: "list[dict]" = []
         self.settings = settings_of_the_style()
@@ -1098,6 +1231,8 @@ class Again(Voted):
 
     def process(self, project, style, family, subject, files, out, home, allowed, method=None, recipe=None, settings=None):  # noqa: ANN001, ANN201
         self.calls.append({"style": style, "family": family, "subject": subject, "files": [Path(each) for each in files], "out": Path(out), "method": method, "settings": settings, "allowed": allowed})
+        if self.interrupt:
+            raise KeyboardInterrupt
         if self.fail:
             raise fix.pixel.PixelError(self.fail)
         made = {"files": [], "large": [], "numbers": {}, "warnings": ["a warning of the chain"], "applied": True, "refused": {}}
@@ -1107,18 +1242,26 @@ class Again(Voted):
             if each.name in self.refuse:
                 made["refused"][each.name] = self.refuse[each.name]
                 continue
-            (Path(out) / each.name).write_bytes(pictures.write_png(self.new_small))
+            (Path(out) / each.name).write_bytes(self.broken.get(each.name) or pictures.write_png(self.new_small))
             made["files"].append(str(Path(out) / each.name))
             made["large"].append(str(each))
             made["numbers"][each.name] = {"reduce": dict(self.new_numbers)}
         return made
 
-    def make_large_round(self, numbers: "dict | None" = None, **more: object) -> str:
+    def make_large_round(self, numbers: "dict | None" = None, said: "dict | None" = None, **more: object) -> str:
+        """Round potions-01, whose item was made small by the chain: said is added to what its origin says of that."""
         source = self.art / "source"
         source.mkdir(parents=True, exist_ok=True)
         (source / "potion-big.png").write_bytes(pictures.write_png(self.large))
-        origin = {**COMFY_ORIGIN, "style": "pix", "pixel": {"method": "average", "steps": ["reduce"], "numbers": {"reduce": FIXED if numbers is None else numbers}}}
+        origin = {**COMFY_ORIGIN, "style": "pix", "pixel": {"method": "average", "steps": ["reduce"], "numbers": {"reduce": FIXED if numbers is None else numbers}, **(said or {})}}
         return self.make_round(origin=origin, large="potion-big.png", **more)
+
+    def answer(self, round_name: str, marks: "list[dict] | None" = None) -> None:
+        """The person marks the item of a round that was made here as almost right, and the answer is collected."""
+        folder = self.project / "keepcool" / "rounds" / round_name
+        answer = {"id": "potion", "choice": "almost", "almost": {"marks": [self.MARK] if marks is None else marks, "text": "still wrong", "reasons": ["shape"]}}
+        formats.write(folder / "answers.json", "answers", {"page": "p-1", "sent": "2026-01-31T09:30:00Z", "answers": {"round": folder.name, "kind": "verdict", "items": [answer]}})
+        votes.write(self.project, folder)
 
     MARK = cells(3, 3, 4, 4)
 
@@ -1176,7 +1319,7 @@ class Again(Voted):
         for each in document["items"]:
             self.assertTrue(each["file"].startswith("images/") and each["large"].startswith("large/"), each)
             self.assertEqual(pictures.read((self.project / "keepcool" / "rounds" / "potions-02" / each["large"]).read_bytes()).width, 40)
-            self.assertEqual(each["origin"]["pixel"], {"method": "average", "steps": ["reduce"], "numbers": {"reduce": self.new_numbers}})
+            self.assertEqual(each["origin"]["pixel"], {"method": "average", "steps": ["reduce"], "settings": pixel.settings_digest(self.settings, "potions", "average"), "numbers": {"reduce": self.new_numbers}})
             self.assertEqual(each["origin"]["retouch"]["on"], "large")
             self.assertEqual((each["origin"]["retouch"]["marks"], each["before"]["file"].startswith("before/")), ([self.MARK], True))
 
@@ -1361,6 +1504,189 @@ class Again(Voted):
         self.assertEqual(len(done["warnings"]), 1)
         self.assertIn("iCCP", done["warnings"][0])
         self.assertIn(done["warnings"][0], self.said)
+
+    # What a retouch remembers of itself: where the subject was, and with which settings
+
+    def test_a_try_whose_subject_moved_says_so_in_its_origin_and_a_later_correction_of_it_is_redo_and_refused_before_anything_is_sent(self) -> None:
+        self.make_large_round()
+        self.new_numbers = {**FIXED, "subject_box": [4, 2, 36, 23], "scale": 0.2619}
+        done = self.retouch(seed=5)
+        self.assertEqual(done["pixel"]["stitched"], ["potion"])
+        item, _ = self.item_of()
+        self.assertIs(item["origin"]["pixel"]["mixed"], True)
+        self.answer("potions-02")
+        one = fix.show(self.project, "potions-02", self.home)["items"][0]
+        self.assertEqual(one["how"], "redo")
+        self.assertIn("moved", one["why"])
+        sent = len(self.fake.history)
+        with self.assertRaises(FixError) as caught:
+            self.retouch("potions-02", seed=9)
+        self.assertIn("moved", str(caught.exception))
+        self.assertEqual(len(self.fake.history), sent, "nothing more was sent")
+
+    def test_a_try_whose_subject_did_not_move_can_be_retouched_again_where_its_numbers_say(self) -> None:
+        self.make_large_round()
+        self.retouch(seed=5)
+        item, _ = self.item_of()
+        self.assertNotIn("mixed", item["origin"]["pixel"])
+        self.answer("potions-02")
+        self.assertEqual(fix.show(self.project, "potions-02", self.home)["items"][0]["how"], "retouch")
+        self.assertEqual(self.retouch("potions-02", seed=9)["made"], 1)
+
+    def test_a_small_picture_of_the_chain_that_cannot_be_read_is_a_refused_try_and_the_other_tries_are_kept(self) -> None:
+        self.make_large_round()
+        self.broken = {"potion.png": b"\xff\xd8\xff\xe0" + bytes(60)}  # a JPEG, which the last step of a chain may well write
+        done = self.retouch(images=2, seed=5)
+        self.assertEqual((done["made"], done["pixel"]["made"]), (2, ["potion-2"]))
+        self.assertEqual([each["item"] for each in done["pixel"]["refused"]], ["potion"])
+        self.assertIn("cannot be read", done["pixel"]["refused"][0]["why"])
+        first, second = self.round_of("potions-02")["items"]
+        folder = self.project / "keepcool" / "rounds" / "potions-02"
+        self.assertIn("pixel_refused", first)
+        self.assertNotIn("large", first)
+        self.assertEqual(pictures.read((folder / first["file"]).read_bytes()).width, 40, "the drawing is kept: its file is the retouched large picture")
+        self.assertIn("large", second)
+
+    def test_the_origin_of_a_try_keeps_a_hash_of_the_settings_the_chain_was_run_with(self) -> None:
+        self.make_large_round()
+        self.retouch(seed=5)
+        item, _ = self.item_of()
+        found = item["origin"]["pixel"]["settings"]
+        self.assertRegex(found, "^[0-9a-f]{64}$")
+        self.assertEqual(found, pixel.settings_digest(self.settings, "potions", "average"))
+        self.assertEqual(found, pixel.applied(self.settings, "potions")["settings"], "the same whether the method is told or comes from the settings")
+        other = {**self.settings, "steps": {**self.settings["steps"], "palette": {"colours": ["#ff0000"]}}}
+        self.assertNotEqual(found, pixel.settings_digest(other, "potions", "average"))
+        self.assertNotEqual(found, pixel.settings_digest({**self.settings, "size": {"height": 9}}, "potions", "average"))
+
+    def test_settings_that_are_not_the_ones_the_picture_was_made_with_are_warned_of_in_show_and_in_retouch(self) -> None:
+        self.make_large_round(said={"settings": pixel.settings_digest(self.settings, "potions", "average")})
+        self.settings = {**self.settings, "steps": {**self.settings["steps"], "palette": {"colours": ["#ff0000"]}}}
+        shown = fix.show(self.project, "potions-01", self.home)["items"][0]
+        self.assertEqual(shown["how"], "retouch")
+        self.assertTrue(any("are not the ones this picture was made with" in text for text in shown["warnings"]), shown)
+        done = self.retouch(seed=5)
+        self.assertTrue(any("are not the ones this picture was made with" in text and "the rest" in text for text in done["warnings"]), done["warnings"])
+        self.assertTrue(any("are not the ones this picture was made with" in text for text in self.said))
+
+    def test_the_same_settings_are_not_warned_of(self) -> None:
+        self.make_large_round(said={"settings": pixel.settings_digest(self.settings, "potions", "average")})
+        self.assertNotIn("warnings", fix.show(self.project, "potions-01", self.home)["items"][0])
+        self.assertFalse(any("made with" in text for text in self.retouch(seed=5).get("warnings", [])))
+
+    def test_a_round_from_before_the_hash_is_not_warned_of_whatever_the_settings_are(self) -> None:
+        self.make_large_round()
+        self.settings = {**self.settings, "steps": {**self.settings["steps"], "palette": {"colours": ["#ff0000"]}}}
+        self.assertNotIn("warnings", fix.show(self.project, "potions-01", self.home)["items"][0])
+        self.assertFalse(any("made with" in text for text in self.retouch(seed=5).get("warnings", [])))
+
+    def test_a_size_that_changed_in_the_style_is_told_as_that_and_not_as_a_subject_that_changed_shape(self) -> None:
+        self.make_large_round(said={"settings": pixel.settings_digest(self.settings, "potions", "average")})
+        self.settings = {**self.settings, "size": {"height": 9}}
+        self.new_small = solid(GREEN, 12, 9)
+        done = self.retouch(seed=5)
+        why = done["pixel"]["kept_new"][0]["why"]
+        self.assertIn("size", why)
+        self.assertIn("changed since this picture was made", why)
+        self.assertNotIn("changed shape", why)
+
+    def test_a_method_that_the_catalogue_does_not_have_is_said_before_anything_is_sent(self) -> None:
+        self.make_large_round(said={"method": "nonsense"})
+        one = fix.show(self.project, "potions-01", self.home)["items"][0]
+        self.assertEqual(one["how"], "redo")
+        self.assertIn("nonsense", one["why"])
+        self.refused("nonsense")
+        self.assertEqual(self.calls, [])
+
+    def test_a_command_step_that_the_project_has_not_approved_or_does_not_have_is_said_before_anything_is_sent(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": {"tidy": {"run": ["python", "tidy.py", "{out}"]}}})
+        self.make_large_round()
+        for name, words in (("tidy", ("tidy", "approve")), ("missing", ("missing", "keepcool.json"))):
+            with self.subTest(name):
+                self.settings = {"size": {"height": 8}, "steps": {"reduce": {"method": "average"}, "clean": {"command": name}}}
+                one = fix.show(self.project, "potions-01", self.home)["items"][0]
+                self.assertEqual(one["how"], "redo")
+                for word in words:
+                    self.assertIn(word, one["why"])
+                self.refused(*words)
+        self.assertEqual(self.calls, [])
+
+    # Numbers of a reduction that somebody wrote by hand
+
+    def test_numbers_of_a_grid_that_would_run_for_ever_or_leave_no_cell_are_refused_in_words_at_once(self) -> None:
+        for change in (
+            {"cell": 1e-9}, {"cell": 1e-320}, {"cell": float("inf")}, {"cell": float("nan")}, {"cell": 10**400}, {"cell": 0.5}, {"cell": 41.0},
+            {"phase": [10**400, 0.0]}, {"phase": [float("inf"), 0.0]}, {"phase": [-1.0, 0.0]}, {"phase": [5.0, 0.0]},
+            {"from": [10**12, 24]}, {"from": [40, 10**400]}, {"cell": 1000.0, "cells": [0, 0]},
+            {"from": [40, 4], "cell": 30.0, "cells": [1, 0], "first_cell_at": [0, 0]},
+        ):
+            with self.subTest(change=change):
+                started = time.monotonic()
+                with self.assertRaises(FixError):
+                    fix.reduction_of({"pixel": {"numbers": {"reduce": {**GRID, **change}}}})
+                self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_show_and_retouch_answer_at_once_for_numbers_that_would_run_for_ever(self) -> None:
+        self.make_large_round(numbers={**GRID, "cell": 1e-9})
+        started = time.monotonic()
+        one = fix.show(self.project, "potions-01", self.home)["items"][0]
+        self.assertEqual(one["how"], "redo")
+        self.refused("grid")
+        self.assertLess(time.monotonic() - started, 5.0)
+
+    # What is said before anything is sent
+
+    def test_a_large_picture_of_sixteen_bits_or_a_damaged_one_is_said_before_anything_is_sent(self) -> None:
+        self.make_large_round()
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        name = rounds.read(folder)["items"][0]["large"]
+        original = (folder / name).read_bytes()
+        for content, word in ((deep_png(40, 24), "16 bits"), (original[:70], "cannot be read")):
+            with self.subTest(word):
+                (folder / name).write_bytes(content)
+                one = fix.show(self.project, "potions-01", self.home)["items"][0]
+                self.assertEqual(one["how"], "redo")
+                self.assertIn(word, one["why"])
+                self.refused(word)
+
+    def test_a_small_picture_of_sixteen_bits_or_a_damaged_one_is_said_before_anything_is_sent(self) -> None:
+        self.make_large_round()
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        name = rounds.read(folder)["items"][0]["file"]
+        original = (folder / name).read_bytes()
+        for content, word in ((deep_png(*SMALL), "16 bits"), (original[:40], "cannot be read")):
+            with self.subTest(word):
+                (folder / name).write_bytes(content)
+                one = fix.show(self.project, "potions-01", self.home)["items"][0]
+                self.assertEqual(one["how"], "redo")
+                if word == "16 bits":
+                    self.assertIn(word, one["why"])
+                self.refused(word)
+
+    def test_a_grey_profile_is_dropped_from_a_small_grey_picture_that_is_written_as_colour_and_it_is_said(self) -> None:
+        self.make_large_round()
+        folder = self.project / "keepcool" / "rounds" / "potions-01"
+        name = rounds.read(folder)["items"][0]["file"]
+        (folder / name).write_bytes(grey_png(*SMALL, 168, [(b"gAMA", struct.pack(">I", 45455)), (b"iCCP", PROFILE)]))
+        done = self.retouch(seed=5)
+        item, newer = self.item_of()
+        self.assertEqual([each[0] for each in pictures.colour_chunks((newer / item["file"]).read_bytes())], [b"gAMA"])
+        self.assertTrue(any("grey" in text and "iCCP" in text for text in done["warnings"]), done["warnings"])
+
+    # Ctrl-C while the chain runs
+
+    def test_ctrl_c_while_the_chain_runs_still_makes_the_round_with_the_large_pictures_and_then_raises_again(self) -> None:
+        self.make_large_round()
+        self.interrupt = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.retouch(images=2, seed=5)
+        items = self.round_of("potions-02")["items"]
+        self.assertEqual([each["id"] for each in items], ["potion", "potion-2"])
+        folder = self.project / "keepcool" / "rounds" / "potions-02"
+        for each in items:
+            self.assertIn("interrupted", each["pixel_refused"])
+            self.assertNotIn("large", each)
+            self.assertEqual(pictures.read((folder / each["file"]).read_bytes()).width, 40)
 
 
 class RealChain(Voted):

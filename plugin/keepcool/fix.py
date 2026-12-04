@@ -31,8 +31,10 @@ the retouch workflow reads it whichever channel its mask node is set to. A pictu
 wants) is padded by repeating its edge, and cut back afterwards.
 
 A picture whose large version was kept (pixel art) is retouched there: the marks, which are on the small picture, are brought to the large one (the numbers of the
-reduction in its origin say where each small pixel came from), the large picture is retouched as any other, and the chain is run again on the results with the settings the
-picture had, so that each new try has a small picture and the retouched large one. Outside the marks (grown by one small pixel) the new small picture is the old one, when the
+reduction in its origin say where each small pixel came from), the large picture is retouched as any other, and the chain is run again on the results with the settings of now (the
+style and the recipe as they are today, and the method the picture was made with), so that each new try has a small picture and the retouched large one. The origin of a
+picture that the chain made keeps a SHA-256 of the settings it used; if the settings of now are not those, the retouch says so in words: the part that is drawn again has the new
+settings and the rest of the picture the old ones. A round from before that hash has none, and nothing is said of it. Outside the marks (grown by one small pixel) the new small picture is the old one, when the
 two have the same size. If the marks cannot be brought to the large picture (an old round whose numbers lack the place of the subject, marks on the margin, a large picture that
 is not a PNG, the chain off or its environment missing) the picture stays "redo" and "show" says why. The colour chunks of a PNG (gAMA, cHRM, sRGB, iCCP, cICP) are kept in what
 is retouched. Nothing is written in the project but through inside.py, and a picture is read as it is, never through a link.
@@ -52,6 +54,7 @@ import secrets
 import struct
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -67,6 +70,12 @@ MOST_BYTES = 100 * 1024 * 1024
 #: The most marks of one answer that are worked with, once those that lie inside another are joined to it; and the most that are looked at to join them.
 MOST_MARKS = 100
 _MOST_MARKS_LOOKED_AT = 1000
+
+#: The largest side, in pixels, that numbers of a reduction may name: they are read from a file of the project, and nothing is looped over a length that is not this small.
+_MOST_SIDE = 65536
+
+#: With more boxes than this the mask of the large picture is worked out a row at a time as sets of bits (see _mask_of_boxes()) and not box by box.
+_MANY_BOXES = 200
 
 #: What the new small picture and the old one must have in common for the old one to be the same picture at the same place.
 _PLACE = ("from", "subject_box", "drawn", "placed_at", "to", "scale", "cell", "phase", "first_cell_at", "cells")
@@ -414,6 +423,65 @@ def _mask(width: int, height: int, marks: "list[dict]", grow: int, feather: int)
     return bytes(mask)
 
 
+def _large_mask(width: int, height: int, boxes: "list[dict]", grow: int, feather: int) -> bytes:
+    """The mask of the boxes of whole pixels that large_marks() gives: _mask() for a few, _mask_of_boxes() for the many that a line over a whole picture makes."""
+    return (_mask_of_boxes if len(boxes) > _MANY_BOXES else _mask)(width, height, boxes, grow, feather)
+
+
+def _smear(bits: int, by: int, full: int) -> int:
+    """A row of pixels, one bit for each (bit x is the pixel x), with every pixel set made by pixels on each side of it as far as by."""
+    covered = 0
+    while covered < by:
+        step = min(covered + 1, by - covered)
+        bits |= (bits << step) | (bits >> step)
+        covered += step
+    return bits & full
+
+
+def _mask_of_boxes(width: int, height: int, boxes: "list[dict]", grow: int, feather: int) -> bytes:
+    """_mask() for boxes of whole pixels inside the picture, in a time that does not grow with the number of boxes.
+
+    Each row of the picture is a number with a bit for each pixel. The pixels within r of a box (r a whole number of pixels) are found by putting together,
+    for every row within r, that row with each of its pixels widened by as much as a circle of radius r reaches at that distance: a few operations on whole rows, and
+    not a loop over a pixel or over a box. That is done for r = grow, which is 255 and exact, and then for each of the feather pixels more, each of which has the value
+    that the middle of its step has in _mask(): so a pixel of the soft edge is at most half a step of the fall (255 / feather) from the value _mask() gives it.
+    """
+    reach = grow + feather
+    full = (1 << width) - 1
+    rows = [0] * height
+    for box in boxes:
+        left, right, top, bottom = max(0, box["x0"]), min(width - 1, box["x1"]), max(0, box["y0"]), min(height - 1, box["y1"])
+        if left <= right and top <= bottom:
+            bits = ((1 << (right - left + 1)) - 1) << left
+            for y in range(top, bottom + 1):
+                rows[y] |= bits
+    widened: "dict[int, list[int]]" = {}
+
+    def widened_by(room: int) -> "list[int]":
+        if room not in widened:
+            widened[room] = [_smear(bits, room, full) if bits else 0 for bits in rows]
+        return widened[room]
+
+    levels: "list[tuple[int, int]]" = [(grow, 255)]  # the radius and the value of what is first within it
+    if feather:
+        levels += [(radius, max(1, round(255 * (reach - radius + 0.5) / feather))) for radius in range(grow + 1, reach + 1)]
+    out = [0] * height
+    for position, (radius, value) in enumerate(levels):
+        step = value - (levels[position + 1][1] if position + 1 < len(levels) else 0)  # nothing is lost where the levels lie one inside the other: the values add up
+        table = bytearray(256)
+        table[ord("1")] = step  # a "0" in the text of a row is nothing, a "1" is the step
+        rooms = [math.isqrt(radius * radius - dy * dy) for dy in range(-radius, radius + 1)]
+        for y in range(height):
+            within = 0
+            for dy, room in zip(range(-radius, radius + 1), rooms):
+                if 0 <= y + dy < height and rows[y + dy]:
+                    within |= widened_by(room)[y + dy]
+            if within:
+                text = format(within, f"0{width}b")[::-1].encode("ascii")
+                out[y] += int.from_bytes(text.translate(bytes(table)), "little")
+    return b"".join(each.to_bytes(width, "little") for each in out)
+
+
 def _inside_distance(y: int, top: float, bottom: float) -> float:
     """How far a row is from the rows of a box, 0 inside it."""
     return max(top - y, 0, y - bottom)
@@ -467,9 +535,10 @@ def _from_segment(x: float, y: float, x0: float, y0: float, x1: float, y1: float
 
 def mask_picture(mask: bytes, width: int, height: int) -> pictures.Picture:
     """The mask as a picture: white where to change, and the same as the alpha turned round (clear where to change)."""
-    out = bytearray()
-    for value in mask:
-        out += bytes((value, value, value, 255 - value))
+    out = bytearray(len(mask) * 4)
+    for channel in range(3):
+        out[channel::4] = mask
+    out[3::4] = mask.translate(bytes(255 - value for value in range(256)))
     return pictures.Picture(width, height, bytes(out))
 
 
@@ -512,10 +581,20 @@ def _grid_lines(length: int, size: float, start: float) -> "list[tuple[int, int]
     return [(near, far) for near, far in zip(found[:-1], found[1:]) if far - near >= 0.5 * size]
 
 
+def _finite(value: Any) -> bool:
+    """Whether value is a number that is not a boolean, not infinite and not NaN (and one that is a whole number too large to be a float is not)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _pair(numbers: dict, name: str) -> "tuple[int, int]":
     value = numbers.get(name)
-    if not (isinstance(value, list) and len(value) == 2 and all(type(each) is int and each >= 0 for each in value)):
-        raise FixError(f'the numbers of its reduction have "{name}" as {value!r}, and the chain writes two whole numbers there.')
+    if not (isinstance(value, list) and len(value) == 2 and all(type(each) is int and 0 <= each <= _MOST_SIDE for each in value)):
+        raise FixError(f'the numbers of its reduction have "{name}" as {str(value)[:60]}, and the chain writes two whole numbers there, none above {_MOST_SIDE}.')
     return value[0], value[1]
 
 
@@ -551,9 +630,11 @@ def reduction_of(origin: Any) -> dict:
         if name not in numbers:
             raise FixError(f"the numbers of how the grid made it small lack {name}, so a place of the small picture cannot be told in the large one.")
     cell, phase = numbers["cell"], numbers["phase"]
-    if not (isinstance(cell, (int, float)) and not isinstance(cell, bool) and cell > 0 and isinstance(phase, list) and len(phase) == 2 and all(isinstance(each, (int, float)) and not isinstance(each, bool) for each in phase)):
-        raise FixError("the numbers of the grid are not what the chain writes.")
+    if not (_finite(cell) and 1 <= cell <= max(wide, high) and isinstance(phase, list) and len(phase) == 2 and all(_finite(each) and 0 <= each <= cell for each in phase)):
+        raise FixError(f"the numbers of the grid are not what the chain writes: a cell is a number of pixels from 1 to the side of the picture, and where the grid starts is from 0 to a cell, found {str(cell)[:30]} and {str(phase)[:60]}.")
     columns, rows = _grid_lines(wide, cell, phase[0]), _grid_lines(high, cell, phase[1])
+    if not columns or not rows:
+        raise FixError("the numbers of the grid leave no cell in the large picture, so the cells of the large picture cannot be found.")
     if [len(columns), len(rows)] != list(_pair(numbers, "cells")) or list(_pair(numbers, "first_cell_at")) != [columns[0][0], rows[0][0]] or box[2] > len(columns) or box[3] > len(rows) or [box[2] - box[0], box[3] - box[1]] != [across, down]:
         raise FixError("the numbers of the grid do not agree with each other, so the cells of the large picture cannot be found.")
     return numbers
@@ -611,6 +692,7 @@ def large_marks(numbers: dict, marks: "list[dict]", small: "tuple[int, int]") ->
     wide, high = numbers["from"]
     zone = bytearray(width * height)
     found: "list[dict]" = []
+    seen: "set[tuple[int, int, int, int]]" = set()
     for left, top, right, bottom in marked_cells(marks, width, height):
         for row in range(max(0, top - 1), min(height - 1, bottom + 1) + 1):
             start = row * width
@@ -622,7 +704,9 @@ def large_marks(numbers: dict, marks: "list[dict]", small: "tuple[int, int]") ->
         for name, (low, high_), side in (("x", sideways, wide), ("y", upright, high)):
             first = min(side - 1, max(0, math.ceil(low - 0.5)))
             box[name + "0"], box[name + "1"] = first, min(side - 1, max(first, math.ceil(high_ - 0.5) - 1))
-        if box not in found:
+        place = (box["x0"], box["y0"], box["x1"], box["y1"])
+        if place not in seen:
+            seen.add(place)
             found.append(box)
     if not found:
         raise FixError("the marks are on the margin of the small picture, where the large one had no subject: there is nothing of the large picture that they mark.")
@@ -635,11 +719,66 @@ def _png_size(data: bytes) -> "tuple[int, int]":
     return struct.unpack(">II", data[16:24])
 
 
-def _large_job(root: Path, folder: Path, document: dict, item: dict, origin: dict, marks: "list[dict]", small: "tuple[int, int]", home: "str | Path | None") -> dict:
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+#: How many values each pixel of a PNG has, by its colour type.
+_VALUES_OF = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+
+def _deep(data: bytes) -> bool:
+    """Whether data is a PNG with 16 bits for each colour."""
+    return data[:8] == _PNG_SIGNATURE and data[24:25] == b"\x10"
+
+
+def _png_damage(data: bytes) -> "str | None":
+    """What is wrong with a PNG that can be told without opening its pixels (a chunk cut short or that fails its check, no end, pixels of another size than the header says); None if nothing is.
+
+    It is a look at the whole file at the speed of the library of zlib, and it is not a replacement for reading the picture.
+    """
+    at, header, packed, ended = len(_PNG_SIGNATURE), None, bytearray(), False
+    while at + 12 <= len(data):
+        length, name = struct.unpack(">I4s", data[at : at + 8])
+        body, check = data[at + 8 : at + 8 + length], data[at + 8 + length : at + 12 + length]
+        if len(body) < length or len(check) < 4:
+            return "it is cut short"
+        if struct.pack(">I", zlib.crc32(name + body)) != check:
+            return f"its {name.decode('latin-1')} part fails its check"
+        at += 12 + length
+        if name == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body) if len(body) == 13 else None
+        elif name == b"IDAT":
+            packed += body
+        elif name == b"IEND":
+            ended = True
+            break
+    if header is None or not ended:
+        return "it is cut short" if header else "it has no header"
+    width, height, depth, kind, _, _, interlace = header
+    if kind not in _VALUES_OF or interlace not in (0, 1):
+        return "its header is not one that a PNG has"
+    expected = height * (1 + -(-width * depth * _VALUES_OF[kind] // 8))
+    try:
+        opened = zlib.decompressobj().decompress(bytes(packed), expected + 1)  # one more than it should have, so that a bomb is not opened whole
+    except zlib.error:
+        return "its pixels are damaged"
+    if interlace == 0 and len(opened) != expected:
+        return "its pixels are not as many as its header says"
+    return None
+
+
+_SETTINGS_CHANGED = (
+    "the settings of the pixel art chain are not the ones this picture was made with (its style or recipe changed since): the part that is drawn again is made small with the settings "
+    "of now and the rest of the picture keeps what it had, so the two may not fit at the edge of the marks"
+)
+
+
+def _large_job(root: Path, folder: Path, document: dict, item: dict, origin: dict, marks: "list[dict]", small: "tuple[int, int]", home: "str | Path | None", small_data: "bytes | None" = None) -> dict:
     """What the retouch of an item that has a large picture needs, or FixError saying what is missing, in words that end up as the reason it is redone.
 
-    The large picture (a PNG, as large as the numbers say), the marks brought to it, the small pixels that are marked, the settings of the chain that the item had,
-    the method it was made small with, and the old numbers. Nothing is sent anywhere and nothing is written.
+    The large picture (a PNG, as large as the numbers say, with 8 bits and not damaged), the marks brought to it, the small pixels that are marked, the settings of the chain
+    as they are now (and whether they are not the ones the picture was made with), the method it was made small with, and the old numbers. Everything that can be seen to make the
+    chain stop is told here: a small picture of 16 bits, a subject that a former retouch moved, a method that is not in the catalogue, a command that the project has not approved.
+    Nothing is sent anywhere and nothing is written.
     """
     large = _large_of(lambda name: _round_file(folder, name), item.get("large"))
     if large is None:
@@ -647,6 +786,16 @@ def _large_job(root: Path, folder: Path, document: dict, item: dict, origin: dic
     data = large.read_bytes()
     if pictures.kind_of(data[:16]) != "png":
         raise FixError(f'the large picture of "{item["id"]}" is not a PNG, and only a PNG can be retouched here')
+    if _deep(data):
+        raise FixError(f'the large picture of "{item["id"]}" is a PNG with 16 bits for each colour: it would come back with 8, everywhere, and not the original outside the mask. Make it 8 bits first')
+    damage = _png_damage(data)
+    if damage:
+        raise FixError(f'the large picture of "{item["id"]}" cannot be read: {damage}')
+    if small_data is not None and _deep(small_data):
+        raise FixError(f'the small picture of "{item["id"]}" is a PNG with 16 bits for each colour: the new one would have 8, and the part outside the marks would not be the old one. Make it 8 bits first')
+    said_before = origin.get("pixel")
+    if isinstance(said_before, dict) and said_before.get("mixed") is True:
+        raise FixError("a retouch moved the subject of this small picture: outside its marks it is made of the pixels of the picture before, so the numbers of its reduction are not the place the pixels came from any more, and a new mark could not be brought to the large picture")
     numbers = reduction_of(origin)
     if _png_size(data) != tuple(numbers["from"]):
         raise FixError(f"the large picture is {' by '.join(map(str, _png_size(data)))} pixels and the small one was made from one of {' by '.join(map(str, numbers['from']))}: it is not the picture the numbers tell of.")
@@ -662,7 +811,12 @@ def _large_job(root: Path, folder: Path, document: dict, item: dict, origin: dic
         raise FixError(f"the settings of the pixel art chain for this picture cannot be read: {error}") from None
     if not pixel.is_on(settings, document["family"], method):
         raise FixError("the pixel art chain is not on for this picture any more (its style and recipe turn no step on), so a retouched large picture could not be made small again")
-    return {"data": data, "numbers": numbers, "settings": settings, "method": method, **large_marks(numbers, marks, small)}
+    unusable = pixel.cannot_run(root, settings, document["family"], method, trust.allowed(root, Path(home) if home else None))
+    if unusable:
+        raise FixError(f"the pixel art chain could not make the retouched large picture small again: {unusable}")
+    before = said.get("settings")
+    changed = isinstance(before, str) and before != pixel.settings_digest(settings, document["family"], method)
+    return {"data": data, "numbers": numbers, "settings": settings, "method": method, "settings_changed": changed, **large_marks(numbers, marks, small)}
 
 
 # What is marked in a round that was answered
@@ -688,12 +842,13 @@ def _answered(project: Path, round_name: str, home: "str | Path | None") -> "tup
 
 
 def _file_of(folder: Path, item: dict, frame: int) -> Path:
+    """The file of the picture (or of a frame of it) that round.json names: its name is looked at as text first, before the disk is asked anything about it (see _round_file())."""
     frames = item.get("frames") or []
-    name = frames[frame]["file"] if frames else item.get("file")
-    path = (folder / name).resolve() if isinstance(name, str) else None
-    if path is None or not path.is_relative_to(folder.resolve()) or not path.is_file():
-        raise FixError(f'the picture of "{item.get("id")}" is not in the round any more.')
-    return path
+    try:
+        name = frames[frame]["file"] if frames else item.get("file")
+        return _round_file(folder, name)
+    except (ValueError, OSError, IndexError, KeyError, TypeError):
+        raise FixError(f'the picture of "{item.get("id")}" is not in the round any more.') from None
 
 
 def _retouch_problem(project: Path) -> "str | None":
@@ -712,7 +867,7 @@ def _retouch_problem(project: Path) -> "str | None":
 
 
 def _drawn_by_comfy(origin: Any) -> bool:
-    return isinstance(origin, dict) and isinstance(origin.get("workflow"), dict) and isinstance(origin.get("parameters"), dict) and isinstance(origin.get("prompt"), str) and isinstance(origin.get("seed"), int)
+    return isinstance(origin, dict) and isinstance(origin.get("workflow"), dict) and isinstance(origin.get("parameters"), dict) and isinstance(origin.get("prompt"), str) and isinstance(origin.get("negative", ""), str) and isinstance(origin.get("seed"), int)
 
 
 def show(project: "str | Path", round_name: str, home: "str | Path | None" = None) -> dict:
@@ -737,9 +892,10 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
             found.append(one)
             continue
         frame = almost.get("frame", 0)
-        size, picture = None, None
+        size, picture, small_data = None, None, None
         try:
-            picture = pictures.read(_file_of(folder, item, frame).read_bytes())
+            small_data = _file_of(folder, item, frame).read_bytes()
+            picture = pictures.read(small_data)
             size = (picture.width, picture.height)
         except (FixError, OSError, pictures.PictureError, IndexError):
             pass
@@ -764,8 +920,10 @@ def show(project: "str | Path", round_name: str, home: "str | Path | None" = Non
         large_problem = None
         if item.get("large") and marks and size and not item.get("frames") and _drawn_by_comfy(origin):
             try:
-                job = _large_job(root, folder, document, item, origin, marks, size, home)
+                job = _large_job(root, folder, document, item, origin, marks, size, home, small_data)
                 one["on_large"] = {"size": list(job["numbers"]["from"]), "count": len(job["marks"]), "boxes": [[mark["x0"], mark["y0"], mark["x1"], mark["y1"]] for mark in job["marks"][:20]]}
+                if job["settings_changed"]:
+                    warnings.append(_SETTINGS_CHANGED)
             except FixError as error:
                 large_problem = str(error)
         one["how"], one["why"] = _how(item, origin, bool(marks) and size is not None, retouch, large_problem)
@@ -835,6 +993,19 @@ def _words(text: str, more: "str | None", whole: "str | None", which: str) -> st
     return ", ".join(words)
 
 
+def _colour_of(data: bytes, warn: "Callable[[str], None]") -> "list[tuple[bytes, bytes]]":
+    """The colour chunks of a PNG that are carried over to what is made of it (pictures.colour_chunks()), but for the profile of a grey picture.
+
+    What is made is written as RGBA, and a grey profile (it has one curve for all three channels) is not read by browsers for colour pictures: it would show other greys than the
+    picture had. So it is dropped, and warn says so.
+    """
+    chunks = pictures.colour_chunks(data, warn)
+    if data[:8] == _PNG_SIGNATURE and data[25:26] in (b"\x00", b"\x04") and any(name == b"iCCP" for name, _ in chunks):
+        warn("the picture is grey and has a grey colour profile (iCCP), which a colour picture cannot carry (browsers ignore it there, and the greys change): the profile was left out")
+        chunks = [(name, body) for name, body in chunks if name != b"iCCP"]
+    return chunks
+
+
 def retouch(
     project: "str | Path",
     round_name: str,
@@ -862,10 +1033,12 @@ def retouch(
     server at the end if this run started it; the default leaves it as it is.
 
     An item that has a large picture (pixel art) is retouched on that: the marks are brought to it, grow and feather are pixels of the large picture,
-    and each retouched large picture is made small again by the chain, with the settings the item had; the new item has the small picture as its
+    and each retouched large picture is made small again by the chain, with the settings of now and the method the item had (a warning says when the settings are not the ones the item was made with); the new item has the small picture as its
     file and the retouched one as its large. Outside the marks (grown by one small pixel) the small picture is the old one when it has the size of
-    the old one. A try that the chain refuses goes in with the retouched large picture as its file and says why. Everything that can be seen to be
-    missing for this (the numbers of the reduction, the environment of the chain, its settings) is told before anything is sent to the server.
+    the old one; if the subject is then not where it was, the origin of the try says "mixed" and no later retouch of it is made on the large picture. A try that the chain refuses (or whose
+    small picture cannot be read) goes in with the retouched large picture as its file and says why; so do all of them if Ctrl-C comes while the chain runs, and then the interruption goes on.
+    Everything that can be seen to be missing for this (the numbers of the reduction, a picture of 16 bits or a damaged one, the environment of the chain, its settings, a method that does not
+    exist, a command that is not approved) is told before anything is sent to the server.
     """
     if type(images) is not int or not 1 <= images <= MOST_IMAGES:
         raise FixError(f"--images is how many pictures are drawn, from 1 to {MOST_IMAGES}: {images!r} was given.")
@@ -897,27 +1070,36 @@ def retouch(
     if problem:
         raise FixError(f"cannot retouch: {problem}.")
     small = _file_of(folder, item, 0)
-    job = None
-    if item.get("large"):
-        small_picture = pictures.read(small.read_bytes())
-        try:
-            job = _large_job(root, folder, document, item, origin, marks, (small_picture.width, small_picture.height), home)
-        except FixError as error:
-            raise FixError(f'"{item_id}" has a large version that was kept, and it cannot be retouched there ({error}): draw it again with generate redo.') from None
-        sent = job["data"]
-    else:
-        sent = small.read_bytes()
-    if sent[:8] == b"\x89PNG\r\n\x1a\n" and sent[24:25] == b"\x10":
-        raise FixError(f'"{item_id}" is a PNG with 16 bits for each colour: it would come back with 8, everywhere, and not the original outside the mask. Make it 8 bits first.')
+    small_data = small.read_bytes()
     warnings: "list[str]" = []
 
     def warn(text: str) -> None:
         warnings.append(text)
         say(text)
 
-    colour = pictures.colour_chunks(sent, warn)
-    original = pictures.read(sent)
-    mask = _mask(original.width, original.height, job["marks"], grow, feather) if job else mask_of(original.width, original.height, marks, grow, feather)
+    job = None
+    if item.get("large"):
+        try:
+            small_picture = pictures.read(small_data)
+        except pictures.PictureError as error:
+            raise FixError(f'the picture of "{item_id}" cannot be read: {error}') from None
+        try:
+            job = _large_job(root, folder, document, item, origin, marks, (small_picture.width, small_picture.height), home, small_data)
+        except FixError as error:
+            raise FixError(f'"{item_id}" has a large version that was kept, and it cannot be retouched there ({error}): draw it again with generate redo.') from None
+        sent = job["data"]
+        if job["settings_changed"]:
+            warn(_SETTINGS_CHANGED)
+    else:
+        sent = small_data
+    if _deep(sent):
+        raise FixError(f'"{item_id}" is a PNG with 16 bits for each colour: it would come back with 8, everywhere, and not the original outside the mask. Make it 8 bits first.')
+    colour = _colour_of(sent, warn)
+    try:
+        original = pictures.read(sent)
+    except pictures.PictureError as error:
+        raise FixError(f'the picture of "{item_id}" cannot be read: {error}') from None
+    mask = _large_mask(original.width, original.height, job["marks"], grow, feather) if job else mask_of(original.width, original.height, marks, grow, feather)
     if not any(mask):
         raise FixError("the marks leave nothing of the picture to change.")
     flat, flat_mask = pad(original, mask)
@@ -949,9 +1131,10 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
     problems = recipes._server_problems(client.address, [filled])
     if problems:
         raise FixError(f"ComfyUI at {client.address} cannot do this retouch: " + " | ".join(problems))
-    done = server.wait_until_free(home, say=say)
-    if not done["free"]:
-        raise FixError(f"the graphics card stayed busy for {done['waited_s']:g} seconds: {done['why']}")
+    if not remote.in_use(home):  # the card that wait_until_free() looks at is the one of this machine, and not the one that draws
+        done = server.wait_until_free(home, say=say)
+        if not done["free"]:
+            raise FixError(f"the graphics card stayed busy for {done['waited_s']:g} seconds: {done['why']}")
     token = secrets.token_hex(3)
     work = root / "keepcool" / "generated" / f"fix-{round_name}-{item['id']}-{token}"
     inside.write(root, work / "image.png", pictures.write_png(flat))
@@ -1012,6 +1195,9 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
     formats.write(inside.place(root, work / "sources.json"), "sources", {"items": entries, "created": formats.timestamp()})
     corrected = rounds.create(root, kind=document["kind"], source={"folder": work.relative_to(root).as_posix(), "family": document["family"]}, family=document["family"], corrects=round_name, only=[item["id"]], home=home)
     _restore_origins(root, corrected, {each["id"]: each["origin"] for each in entries})
+    if small_said is not None and small_said["interrupted"]:
+        say(f"interrupted while the chain ran: the round {corrected.name} was made with the large pictures, which are not small yet")
+        raise KeyboardInterrupt
     return {
         "round": corrected.name,
         "corrects": round_name,
@@ -1031,16 +1217,24 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
 def _made_small(root: Path, work: Path, entries: "list[dict]", document: dict, item: dict, small: Path, job: dict, home: "str | Path | None", say: "Callable[[str], None]", warnings: "list[str]") -> dict:
     """Makes the retouched large pictures of the tries small again, once for all of them, and puts the results in the entries: file (the small picture), large, and origin["pixel"].
 
-    The chain is run with the settings the item had and the method it was made small with, and only if the project approves what it would run (as everywhere). A try that
-    the chain refuses, or all of them if it cannot run, keeps the retouched large picture as its file, with "pixel_refused" saying why and a warning in the result. Outside
-    the marks (grown by one small pixel) the new small picture is the old one if the two are the same size; if not, the new one is kept as it is and the result says so.
-    Returns {"made": [ids], "stitched": [ids], "moved": [{"item", "why"}], "kept_new": [{"item", "why"}], "refused": [{"item", "why"}]}.
+    The chain is run with the settings as they are now and the method the item was made small with, and only if the project approves what it would run (as everywhere). A try that
+    the chain refuses or makes a picture that cannot be read, or all of them if it cannot run or is interrupted, keeps the retouched large picture as its file, with "pixel_refused"
+    saying why and a warning in the result. Outside the marks (grown by one small pixel) the new small picture is the old one if the two are the same size; if not, the new one is
+    kept as it is and the result says so. If the subject is not where it was, the old pixels outside the marks are not where the numbers of the new picture say they came from, and
+    its origin says "mixed", so that no later retouch trusts the numbers.
+    Returns {"made": [ids], "stitched": [ids], "moved": [{"item", "why"}], "kept_new": [{"item", "why"}], "refused": [{"item", "why"}], "interrupted": whether Ctrl-C came while the chain ran}.
     """
     family, method = document["family"], job["method"]
+
+    def note(text: str) -> None:
+        if text not in warnings:
+            warnings.append(text)
+            say(text)
+
     old_data = small.read_bytes()
     old = pictures.read(old_data)
-    old_colour = pictures.colour_chunks(old_data)
-    report: dict = {"made": [], "stitched": [], "moved": [], "kept_new": [], "refused": []}
+    old_colour = _colour_of(old_data, note)
+    report: dict = {"made": [], "stitched": [], "moved": [], "kept_new": [], "refused": [], "interrupted": False}
     say(f"making {len(entries)} retouched large picture(s) small again")
     try:
         done = pixel.process(root, None, family, item["subject"], [work / "large" / f"{entry['id']}.png" for entry in entries], work / "chain", home, trust.allowed(root, Path(home) if home else None), method, settings=job["settings"])
@@ -1048,32 +1242,47 @@ def _made_small(root: Path, work: Path, entries: "list[dict]", document: dict, i
             raise pixel.PixelError("the chain is not on for it")
     except (pixel.PixelError, formats.FormatError, rounds.RoundError, OSError) as error:
         done = {"files": [], "numbers": {}, "warnings": [], "refused": {}, "failure": str(error)}
+    except KeyboardInterrupt:  # the drawings are done and are on the disk: they go into a round, and then the interruption goes on
+        report["interrupted"] = True
+        done = {"files": [], "numbers": {}, "warnings": [], "refused": {}, "failure": "the run was interrupted (Ctrl-C) while the chain ran"}
     for text in done["warnings"]:
         if text not in warnings:
             warnings.append(text)
     made_files = {Path(name).stem: Path(name) for name in done["files"]}
+
+    def refuse(entry: dict, why: str) -> None:
+        entry["pixel_refused"] = why
+        report["refused"].append({"item": entry["id"], "why": why})
+        warnings.append(f"{entry['id']}: the chain did not make the retouched large picture small ({why}), so the large picture is the picture of this try")
+
     for entry in entries:
         name = f"{entry['id']}.png"
         why = done.get("failure") or done["refused"].get(name) or (None if entry["id"] in made_files else "the chain made no picture of it")
         if why:
-            entry["pixel_refused"] = why
-            report["refused"].append({"item": entry["id"], "why": why})
-            warnings.append(f"{entry['id']}: the chain did not make the retouched large picture small ({why}), so the large picture is the picture of this try")
+            refuse(entry, why)
             continue
-        new_data = made_files[entry["id"]].read_bytes()
-        new = pictures.read(new_data)
+        try:
+            new_data = made_files[entry["id"]].read_bytes()
+            new = pictures.read(new_data)
+        except (pictures.PictureError, OSError) as error:  # the last step may be a command that writes a kind of picture that is not read here
+            refuse(entry, f"the small picture the chain made cannot be read here: {error}")
+            continue
         numbers = done["numbers"].get(name, {})
+        mixed = False
         if (new.width, new.height) == (old.width, old.height):
             moved = [each for each in _PLACE if (job["numbers"].get(each)) != (numbers.get("reduce") or {}).get(each)]
             new_data = pictures.write_png(_outside_marks(old, new, job["zone"]), old_colour)
             report["stitched"].append(entry["id"])
             if moved:
-                report["moved"].append({"item": entry["id"], "why": f"outside the marks it is the old small picture, but the subject is not at the same place as before ({', '.join(moved)} changed), so the join may show"})
+                mixed = True
+                report["moved"].append({"item": entry["id"], "why": f"outside the marks it is the old small picture, but the subject is not at the same place as before ({', '.join(moved)} changed), so the join may show, and no later retouch of this picture can say where its pixels came from"})
+        elif job["settings_changed"]:
+            report["kept_new"].append({"item": entry["id"], "why": f"the new small picture is {new.width} by {new.height} pixels and the old one {old.width} by {old.height}: the size in the style (or its margins) changed since this picture was made, so it is left as the chain made it and the part outside the marks is not the old one"})
         else:
             report["kept_new"].append({"item": entry["id"], "why": f"the new small picture is {new.width} by {new.height} pixels and the old one {old.width} by {old.height} (the subject changed shape), so it is left as the chain made it and the part outside the marks is not the old one"})
         inside.write(root, work / "small" / name, new_data)
         entry["file"], entry["large"] = f"small/{name}", f"large/{name}"
-        entry["origin"]["pixel"] = {**pixel.applied(job["settings"], family, method), "numbers": numbers}
+        entry["origin"]["pixel"] = {**pixel.applied(job["settings"], family, method), "numbers": numbers, **({"mixed": True} if mixed else {})}
         report["made"].append(entry["id"])
     for each in report["moved"] + report["kept_new"]:
         warnings.append(f"{each['item']}: {each['why']}")
