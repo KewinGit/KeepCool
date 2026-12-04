@@ -260,9 +260,12 @@ class Choose(Case):
         picture.evaluate("e => scrollTo(0, scrollY + e.getBoundingClientRect().bottom - innerHeight + 70)")
         picture.click()
         picture.click()
-        page.locator(".reasons").wait_for()
-        bar, panel = page.locator(".bar").bounding_box(), page.locator(".reasons").bounding_box()
-        self.assertLessEqual(panel["y"] + panel["height"], bar["y"])
+        panel = page.wait_for_selector(".reasons")
+        # Two frames later the page has drawn the panel and has seen itself grow, which its observer of the size answers by placing the panel again.
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        self.assertTrue(panel.evaluate("e => e.isConnected"), "the panel that opened is the one that stays: it is moved, not built again")
+        bar, box = page.locator(".bar").bounding_box(), panel.bounding_box()
+        self.assertLessEqual(box["y"] + box["height"], bar["y"])
 
     def test_what_a_touch_does_is_said_even_under_a_lead_of_its_own(self) -> None:
         self.assertEqual(self.open().locator(".lead, .how").all_text_contents(), ["Tap: like, reject, nothing. Hold to enlarge."])

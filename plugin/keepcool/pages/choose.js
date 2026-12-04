@@ -73,17 +73,27 @@ export function buildChoose(page, main) {
 
   function showReasons(item) {
     hideReasons();
-    const grid = grids.get(item.subject);
-    const all = [...grid.querySelectorAll('.tile')];
-    const columns = getComputedStyle(grid).gridTemplateColumns.split(' ').length;
-    const place = all.indexOf(tiles.get(item.id).tile);
     const panel = h('div', { class: 'reasons', role: 'group', 'aria-label': words.reasons },
       h('p', {}, words.whyReject(item.full)),
       chipRow(page.chips, [...(choices.reasons[item.id] || [])], words.reasons, (chosen) => choices.setReasons(item.id, chosen)),
       h('button', { class: 'linkbtn', type: 'button', onclick: hideReasons }, words.close));
-    grid.insertBefore(panel, all[place - (place % columns) + columns] || null);
-    panel.scrollIntoView({ block: 'nearest' }); // it opens under the row of the picture, which may be behind the bar
     openReasons = { item, panel };
+    placeReasons();
+  }
+  /**
+   * Puts the open panel under the row of its picture. The same panel is moved, and only when its row changed: opening it makes the page taller, which the
+   * observer of the size below sees a frame later, and a panel built again there would take the place of the one just shown, with what has the focus in it.
+   */
+  function placeReasons() {
+    const { item, panel } = openReasons;
+    const grid = grids.get(item.subject);
+    const all = [...grid.querySelectorAll('.tile')];
+    const columns = getComputedStyle(grid).gridTemplateColumns.split(' ').length;
+    const place = all.indexOf(tiles.get(item.id).tile);
+    const before = all[place - (place % columns) + columns] || null;
+    if (panel.parentNode === grid && panel.nextSibling === before) return;
+    grid.insertBefore(panel, before);
+    panel.scrollIntoView({ block: 'nearest' }); // the row of the picture may be behind the bar
   }
   function hideReasons() {
     if (openReasons) openReasons.panel.remove();
@@ -212,7 +222,7 @@ export function buildChoose(page, main) {
 
   main.append(first, second);
   // The columns change with the width: the reasons panel goes back under its row.
-  new ResizeObserver(() => { layout(); if (openReasons) showReasons(openReasons.item); }).observe(main);
+  new ResizeObserver(() => { layout(); if (openReasons) placeReasons(); }).observe(main);
   if (choices.step === 2 && !count('like')) choices.step = 1;
   showStep();
 }

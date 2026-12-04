@@ -610,7 +610,12 @@ class TestWait(WithFake):
     def test_the_gap_is_real_in_the_fake(self) -> None:
         self.fake.gap_s = 0.2
         job = self.comfy.submit(workflow(), round="r", project="p", item="i")
-        self.until(lambda: not self.fake.running)
+
+        def in_the_gap() -> bool:  # nothing running is true as well before the worker takes the job, which is waiting in the queue then
+            with self.fake.lock:
+                return not any(entry[1] == job for entry in (*self.fake.heap, *self.fake.running.values())) and job not in self.fake.history
+
+        self.until(in_the_gap)
         self.assertTrue(self.comfy.queue().empty())
         self.assertEqual(json.loads(raw(self.fake, "GET", f"/history/{job}")[1]), {}, "in neither the queue nor the history")
         self.until(lambda: job in self.fake.history)

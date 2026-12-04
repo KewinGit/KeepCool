@@ -81,6 +81,11 @@ class Fake(FakeComfy):
     def asked_for(self) -> "list[str]":
         return [entry["prompt"][3]["keepcool"]["item"] for entry in sorted(self.history.values(), key=lambda entry: entry["prompt"][0])]
 
+    def holds(self, job: str) -> bool:
+        """Whether the job with this id is waiting or running: one that a client is still sending is not, until the server has read it."""
+        with self.lock:
+            return any(entry[1] == job for entry in (*self.heap, *self.running.values()))
+
 
 class Case(unittest.TestCase):
     def setUp(self) -> None:
@@ -839,11 +844,17 @@ class Stopping(Case):
                     items = formats.read(state_path, "run")["passes"][0]["items"]
                 except (FileNotFoundError, formats.FormatError, IndexError):
                     items = []
-                if any(each["state"] == "done" for each in items) and any(each["state"] == "queued" for each in items):
-                    break
+                # "queued" is written a moment before the job goes out, so that the yes counts it first: a run killed in that moment leaves a job that the
+                # server never got, and that picture is told as not had, which is another case. The run is killed once the server holds the job, and with
+                # the lock of the server held until the process is gone, so that the job cannot end meanwhile and the run cannot be sending the next one.
+                with self.fake.lock:
+                    if any(each["state"] == "done" for each in items) and any(each["state"] == "queued" and self.fake.holds(each["job"]) for each in items):
+                        killed.kill()
+                        killed.wait()
+                        break
                 time.sleep(0.02)
             else:
-                self.fail("the run never had a picture done and another in the queue")
+                self.fail("the run never had a picture done and its next job in the queue of the server")
         finally:
             killed.kill()
             killed.communicate()
