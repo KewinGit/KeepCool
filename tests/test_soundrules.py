@@ -356,7 +356,7 @@ class Round(unittest.TestCase):
                     {"id": "rose", "subject": "rose", "file": "rose.png", "family": "things"},
                     {"id": "hit", "subject": "hit", "file": "hit.wav", "family": "things", "sound": {"genre": "effect", "duration": 0.1}},
                     {"id": "theme", "subject": "theme", "file": "theme.wav", "family": "things", "sound": {"genre": "music", "loop": True, "loudness": -16}},
-                    {"id": "blip", "subject": "blip", "file": "blip.wav", "family": "things", "sound": "not an object"},
+                    {"id": "blip", "subject": "blip", "file": "blip.wav", "family": "things"},
                 ]
             },
         )
@@ -417,7 +417,7 @@ class Round(unittest.TestCase):
         self.assertEqual(job["sounds"]["hit"]["genre"], "effect")
         self.assertEqual(job["sounds"]["hit"]["duration"], 0.1)
         self.assertEqual((job["sounds"]["theme"]["loop"], job["sounds"]["theme"]["loudness"]), (True, -16))
-        self.assertNotIn("genre", job["sounds"]["blip"])  # what the item says of its sound is read with care: an item whose "sound" is not an object says nothing
+        self.assertNotIn("genre", job["sounds"]["blip"])  # an item that says nothing of its sound has no genre (a "sound" that is not an object is refused when the round is made)
         self.assertTrue(Path(job["sounds"]["hit"]["file"]).is_file())
         self.assertEqual({request["rule"]: (request["check"], request["items"], request["with"]) for request in job["requests"]}[effects], ("sound-duration", ["hit"], {"max_s": 0.05}))
         self.assertEqual({request["rule"] for request in job["requests"]}, {loops, effects, *(f"starter-{key}" for key in SOUND_KEYS)})
