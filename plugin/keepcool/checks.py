@@ -486,7 +486,7 @@ def _measures_of(said: dict) -> dict:
 
 
 def for_page(project: "str | Path", round_name: str) -> "dict[str, list[dict]]":
-    """The marks of the last run, as the page of the round shows them: {"<item id>": [{"text", "frame"?}]}.
+    """The marks of the last run, as the page of the round shows them: {"<item id>": [{"text", "frame"?, "measures"?}]} ("measures" is what a check of a sound found).
 
     Each text starts with the text of its rule. Only checks that came out count, and only rules that are
     still active. Nothing if the checks were not run. A checks.json that cannot be read is an error, not "all pass".
@@ -506,7 +506,7 @@ def for_page(project: "str | Path", round_name: str) -> "dict[str, list[dict]]":
             continue
         for identifier, marks in entry["items"].items():
             for mark in marks:
-                told.setdefault(identifier, []).append({"text": f"{rule['text'].rstrip(' .')}: {mark['text']}", **({"frame": mark["frame"]} if "frame" in mark else {})})
+                told.setdefault(identifier, []).append({"text": f"{rule['text'].rstrip(' .')}: {mark['text']}", **({"frame": mark["frame"]} if "frame" in mark else {}), **({"measures": mark["measures"]} if "measures" in mark else {})})
     return told
 
 

@@ -6,6 +6,7 @@ import { changeSection, checksOf, correctedPart, noteField, redoneSection } from
 import { PlaceScreen } from './place.js';
 import { sequencesOf } from './sequence.js';
 import { soundButton } from './sound.js';
+import { beforePlayer, showAlmost, soundDetails } from './soundcard.js';
 
 /** One tap likes, two reject, three nothing. A tap on an "almost" starts again from like. */
 const NEXT = { like: 'reject', reject: null };
@@ -32,6 +33,12 @@ export function buildChoose(page, main) {
 
   // Step one
 
+  /** "Almost" on a sound is not a drawing: it is a note, and the sound is made again with a new seed and those words. */
+  function almostButton(item) {
+    return h('button', { class: 'pen', type: 'button', 'data-a': 'almost', 'aria-pressed': 'false', 'aria-label': `${words.almost}: ${item.full}`,
+      onclick: () => choices.set(item.id, choices.get(item.id) === 'almost' ? null : 'almost') }, icon('pencil'), h('span', {}, words.almost));
+  }
+
   function buildTile(item) {
     const picture = pictureOf(item);
     const badge = h('span', { class: 'vb' });
@@ -45,7 +52,7 @@ export function buildChoose(page, main) {
       item.type === 'audio' ? '' : h('button', { class: 'exp', type: 'button', 'aria-label': `${words.enlarge}: ${item.full}`, onclick: () => enlarge(item) }, h('span', {}, icon('expand'))));
     const children = [frame];
     const checks = checksOf(page, item.id);
-    if (checks.length) {
+    if (checks.length && item.type !== 'audio') {  // the marks of a sound are in its details, with their numbers
       const text = h('p', { class: 'warntxt', hidden: true }, checks.map((check) => check.text).join(' · '));
       const button = h('button', { class: 'warnb', type: 'button', 'aria-label': words.checkFailed, 'aria-expanded': 'false', onclick: () => {
         text.hidden = !text.hidden;
@@ -55,10 +62,16 @@ export function buildChoose(page, main) {
       children.push(text);
     }
     children.push(h('div', { class: 'cap' }, h('span', {}, item.variant || item.name),
-      item.type === 'audio' ? '' : h('button', { class: 'pen', type: 'button', 'aria-label': `${words.almostDraw}: ${item.full}`, onclick: () => enlarge(item, true) }, icon('pencil'))));
+      item.type === 'audio' ? almostButton(item) : h('button', { class: 'pen', type: 'button', 'aria-label': `${words.almostDraw}: ${item.full}`, onclick: () => enlarge(item, true) }, icon('pencil'))));
+    let note = null;
+    if (item.type === 'audio') {
+      children.push(soundDetails(words, item, checks), beforePlayer(words, item));
+      note = h('div', { class: 'anotewrap hidden' });
+      children.push(note);
+    }
     children.push(correctedPart(page, item, group(item)));
-    const tile = h('div', { class: 'tile', 'data-id': item.id }, children);
-    tiles.set(item.id, { tile, pic, badge, reasonMark, picture });
+    const tile = h('div', { class: 'tile' + (item.type === 'audio' ? ' sndtile' : ''), 'data-id': item.id }, children);
+    tiles.set(item.id, { tile, pic, badge, reasonMark, picture, note });
     return tile;
   }
 
@@ -67,7 +80,9 @@ export function buildChoose(page, main) {
   for (const subject of subjects) {
     const grid = h('div', { class: 'grid' }, subject.items.map(buildTile));
     grids.set(subject.subject, grid);
-    first.append(h('section', { class: 'subj' }, h('header', {}, h('h2', {}, subject.title), subject.items.length > 1 ? h('small', {}, words.tries(subject.items.length)) : ''), grid));
+    const size = page.seriesOf(subject.items[0]);
+    first.append(h('section', { class: 'subj' }, h('header', {}, h('h2', {}, subject.title), subject.items.length > 1 ? h('small', {}, words.tries(subject.items.length)) : ''),
+      size ? h('p', { class: 'series mut small' }, words.seriesOf(size)) : '', grid));
   }
   first.append(changeSection(page), redoneSection(page), ...noteField(page));
 
@@ -107,15 +122,20 @@ export function buildChoose(page, main) {
 
   const second = h('section', {});
   let pickers = [];
+  let series = [];  // the lines that say how many of a series are chosen
 
   function buildSecond() {
     for (const picker of pickers) picker.picture.end();
     pickers = [];
     second.replaceChildren(h('h2', {}, words.pickTitle), h('p', { class: 'mut' }, words.pickHint));
+    series = [];
     for (const subject of subjects) {
       const liked = subject.items.filter((item) => choices.get(item.id) === 'like');
+      const size = page.seriesOf(subject.items[0]);
+      const line = size ? h('p', { class: 'series', role: 'status' }) : '';
+      if (size) series.push({ line, item: subject.items[0] });
       second.append(h('section', { class: 'subj' },
-        h('header', {}, h('h2', {}, subject.title), liked.length ? h('small', {}, words.likedCount(liked.length)) : ''),
+        h('header', {}, h('h2', {}, subject.title), liked.length ? h('small', {}, words.likedCount(liked.length)) : ''), line,
         liked.length ? h('div', { class: 'grid g2' }, liked.map((item) => buildPicker(item, liked))) : h('p', { class: 'empty' }, words.pickNone)));
     }
   }
@@ -125,13 +145,16 @@ export function buildChoose(page, main) {
     const badge = h('span', { class: 'vb' });
     const state = h('span', {});
     const pic = h('button', { class: 'pic wide', type: 'button', onclick: () => {
-      if (choices.approved[item.id]) delete choices.approved[item.id]; else choices.approved[item.id] = true;
+      if (choices.approved[item.id]) delete choices.approved[item.id];
+      else if (page.seriesRoom(item)) choices.approved[item.id] = true;
+      else { page.seriesFull(item); return; }  // a series is approved together, and its places are taken
       page.saved();
       page.refresh();
     } }, picture.element, badge);
     longPress(pic, () => page.big(item, { items: liked }));
-    const tile = h('div', { class: 'tile' },
+    const tile = h('div', { class: 'tile' + (item.type === 'audio' ? ' sndtile' : '') },
       h('div', { class: 'frame' }, pic, picture.over || '', item.type === 'audio' ? '' : h('button', { class: 'exp', type: 'button', 'aria-label': `${words.enlarge}: ${item.full}`, onclick: () => page.big(item, { items: liked }) }, h('span', {}, icon('expand')))),
+      item.type === 'audio' ? soundDetails(words, item, checksOf(page, item.id)) : '',
       h('div', { class: 'pcap' }, h('span', {}, h('b', {}, item.name), item.variant ? ` · ${item.variant}` : ''), state));
     const place = (page.data.places || {})[item.id];
     if (place) {
@@ -196,8 +219,12 @@ export function buildChoose(page, main) {
 
   page.refresh = () => {
     for (const item of page.items) {
-      const { tile, pic, badge, reasonMark } = tiles.get(item.id);
+      const { tile, pic, badge, reasonMark, note } = tiles.get(item.id);
       const now = choices.get(item.id);
+      if (note) {  // a sound that is almost right has a note, which is added to the words of the new one
+        showAlmost(note, words, item, choices);
+        tile.querySelector('[data-a=almost]').setAttribute('aria-pressed', String(now === 'almost'));
+      }
       if (now) tile.dataset.v = now; else delete tile.dataset.v;
       badge.replaceChildren(...(now ? [icon({ like: 'heart', reject: 'cross', almost: 'pencil' }[now], now === 'like')] : []));
       const given = (choices.reasons[item.id] || []).length;
@@ -207,6 +234,7 @@ export function buildChoose(page, main) {
     }
     if (openReasons && choices.get(openReasons.item.id) !== 'reject') hideReasons();
     for (const { paint } of pickers) if (paint) paint();
+    for (const { line, item } of series) line.textContent = page.seriesLine(item);
     for (const sequence of page.sequences) sequence.paint();
     const liked = count('like');
     const button = (label, onclick, primary, disabled) => h('button', { class: 'btn' + (primary ? ' primary' : ''), type: 'button', disabled, onclick }, label);

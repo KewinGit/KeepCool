@@ -369,6 +369,15 @@ class ForThePage(Case):
             {"rose": [{"text": "One flower: two flowers"}], "sway": [{"text": "One flower: it jumps", "frame": 1}]},
         )
 
+    def test_the_numbers_that_led_to_a_mark_go_to_the_page_with_it(self) -> None:
+        self.command("look", writes({"rose": {"text": "too loud", "measures": {"true_peak_dbfs": -0.1, "ceiling_dbtp": -1}}, "sway": "it jumps"}))
+        self.rule(text="Quiet.")
+        self.run_checks()
+        self.assertEqual(
+            checks.for_page(self.project, self.round),
+            {"rose": [{"text": "Quiet: too loud", "measures": {"true_peak_dbfs": -0.1, "ceiling_dbtp": -1}}], "sway": [{"text": "Quiet: it jumps"}]},
+        )
+
     def test_an_item_that_two_rules_mark_has_both_in_the_order_of_the_rules(self) -> None:
         self.command("look", writes({"rose": "x"}))
         self.command("other", writes({"rose": "y"}))

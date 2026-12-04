@@ -9,6 +9,7 @@ import { openBig } from './big.js';
 import { buildChoose } from './choose.js';
 import { buildExplore } from './explore.js';
 import { buildVerdict } from './verdict.js';
+import { seriesText } from './soundcard.js';
 
 const BUILDERS = { choose: buildChoose, explore: buildExplore, verdict: buildVerdict };
 
@@ -105,6 +106,16 @@ function answersOf(page) {
   return answers;
 }
 
+/** Once, at the top, when the round has sounds: whether they are played from copies at one loudness or as they are. */
+function levelNote(page) {
+  const { words, data } = page;
+  if (!page.items.some((item) => item.type === 'audio')) return '';
+  const sounds = data.sounds || {};
+  // Three cases, each said as it is: copies at one loudness; no audio environment on this machine; the environment is there and the program failed.
+  const said = sounds.ready ? words.levelNote(sounds.target) : sounds.environment === true ? words.levelFailed(sounds.why || '') : words.noLevelNote;
+  return h('p', { class: 'levelnote' + (sounds.ready ? '' : ' own') }, icon('sound'), said);
+}
+
 function head(page) {
   const { words, data } = page;
   const { round } = data;
@@ -129,6 +140,7 @@ function head(page) {
     h('h1', {}, data.title),
     h('p', { class: 'lead' }, data.lead || how),
     data.lead ? h('p', { class: 'mut small how' }, how) : '',
+    levelNote(page),
     (round.uncommitted || []).length ? h('p', { class: 'uncommitted' }, icon('warn'), words.uncommittedLine) : '',
     h('details', { class: 'det' }, h('summary', {}, words.roundDetails),
       h('dl', {}, rows.map(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])),
@@ -271,6 +283,16 @@ async function start() {
   document.title = `${data.title} · KeepCool`;
   data.places = bare(data.places);  // by the id of an item, like the choices
   data.checks = bare(data.checks);
+  const sounds = bare((data.sounds || {}).items);  // what was made of each sound: its measures and its copy at the common loudness
+  for (const item of data.round.items) {
+    if (item.type !== 'audio') continue;
+    const made = sounds[item.id] || {};
+    if (made.copy && made.copy.file) item.listening = made.copy;
+    if (made.measures) item.measures = made.measures;
+    const was = item.before && item.before.file ? sounds[`${item.id}-before`] : null;  // the sound it replaced, at the same loudness too
+    if (was && was.copy && was.copy.file) item.before.listening = was.copy;
+  }
+  data.earlier = bare(data.earlier);  // how many sounds of a series are approved already, in the round that this one corrects
   const subjects = bySubject(data.round.items, words);
   const page = { data, words, language, subjects, items: data.round.items, chips: reasonChips(data, words), approving: false, newer: 0 };
 
@@ -299,12 +321,21 @@ async function start() {
   page.choices = new Choices(page.sync.draft, () => { page.saved(); page.refresh(); });
   page.sequences = [];
   page.saved = () => page.sync.save(page.choices.asDraft());
+  /** A sound of a recipe that asks for a series: how many of its subject are approved together (0 for anything else). */
+  page.seriesOf = (item) => (item.type === 'audio' && item.sound && Number.isInteger(item.sound.series) && item.sound.series >= 2 ? item.sound.series : 0);
+  page.approvedIn = (item) => (data.earlier[item.subject] || 0) + page.items.filter((other) => other.subject === item.subject
+    && (page.choices.get(other.id) === 'approve' || (page.choices.get(other.id) === 'like' && page.choices.approved[other.id]))).length;
+  /** Whether another sound of this subject can be approved: not more than the series asks for. */
+  page.seriesRoom = (item) => { const size = page.seriesOf(item); return !size || page.approvedIn(item) < size; };
+  page.seriesLine = (item) => { const size = page.seriesOf(item); return size ? seriesText(words, size, page.approvedIn(item)) : ''; };
+  /** Says why a sound cannot be approved: a series is approved together, and its places are taken. */
+  page.seriesFull = (item) => ask(words.seriesFull(page.seriesOf(item)), { yes: words.ok });
   page.send = () => send(page);
   page.big = (item, options = {}) => {
     const view = openBig({
       items: options.items || [item], index: options.items ? options.items.indexOf(item) : 0, frame: options.frame, draw: options.draw, tab: options.tab,
       page: {
-        words, chips: page.chips, places: data.places, verdicts: page.verdicts,
+        words, chips: page.chips, places: data.places, verdicts: page.verdicts, checks: (id) => checksOf(page, id), seriesRoom: (item) => page.seriesRoom(item), seriesFull: (item) => page.seriesFull(item),
         get: (id) => page.choices.get(id), set: (id, value) => page.choices.set(id, value),
         reasons: (id) => page.choices.reasons[id] || [], setReasons: (id, chosen) => page.choices.setReasons(id, chosen),
         marks: (id) => page.choices.marks[id], setMarks: (id, marks) => page.choices.setMarks(id, marks),

@@ -5,6 +5,7 @@ import { durationsOf, Player, Screen } from './motion.js';
 import { changeSection, checksOf, correctedPart, noteField, redoneSection } from './page.js';
 import { sequencesOf } from './sequence.js';
 import { soundButton } from './sound.js';
+import { beforePlayer, showAlmost, soundDetails } from './soundcard.js';
 
 const BADGES = { approve: ['star', 'approved'], reject: ['cross', 'rejected'], almost: ['pencil', 'almost'] };
 
@@ -21,18 +22,26 @@ export function buildVerdict(page, main) {
   function buildCard(item) {
     const badge = h('span', { class: 'stbadge' });
     const shown = item.type === 'audio' ? soundPart(item) : picturePart(item);
-    const toggle = (value) => () => choices.set(item.id, choices.get(item.id) === value ? null : value);
+    const sound = item.type === 'audio';
+    const toggle = (value) => () => {
+      const now = choices.get(item.id) === value;
+      if (value === 'approve' && !now && !page.seriesRoom(item)) { page.seriesFull(item); return; }  // a series is approved together, and its places are taken
+      choices.set(item.id, now ? null : value);
+    };
     const button = (name, shape, label, onclick) => h('button', { type: 'button', 'data-a': name, 'aria-pressed': 'false', 'aria-label': `${label}: ${item.full}`, onclick }, icon(shape), label);
-    const acts = h('div', { class: 'acts' },
+    const acts = h('div', { class: 'acts' + (sound ? ' three' : '') },
       button('approve', 'star', words.approve, toggle('approve')), button('reject', 'cross', words.reject, toggle('reject')),
-      item.type === 'audio' ? '' : [button('almost', 'pencil', words.almost, () => inspect(item, true)), button('inspect', 'eye', words.inspect, () => inspect(item))]);
+      sound ? button('almost', 'pencil', words.almost, toggle('almost')) : [button('almost', 'pencil', words.almost, () => inspect(item, true)), button('inspect', 'eye', words.inspect, () => inspect(item))]);
     const reasons = h('div', { class: 'reasonwrap hidden' });
-    const checks = checksOf(page, item.id).map((check) => h('button', { class: 'chk', type: 'button', onclick: () => { if (frames) frames.open(check.frame); } }, icon('warn'), h('span', {}, check.text)));
+    const note = sound ? h('div', { class: 'anotewrap hidden' }) : null;  // a sound that is almost right has a note, which is added to the words of the new one
+    const checks = (sound ? [] : checksOf(page, item.id)).map((check) => h('button', { class: 'chk', type: 'button', onclick: () => { if (frames) frames.open(check.frame); } }, icon('warn'), h('span', {}, check.text)));
     const frames = item.frames && item.frames.length > 1 ? framesPart(item) : null;
     const meta = [item.frames ? words.framesMs(item.frames.length, durationsOf(item).reduce((sum, ms) => sum + ms, 0)) : '', item.frames && !item.before ? '' : item.variant].filter(Boolean).join(' · ');
     const card = h('article', { class: 'card', 'data-id': item.id, 'aria-label': item.full },
-      h('div', { class: 'card-h' }, h('strong', {}, item.name), badge), meta ? h('p', { class: 'meta' }, meta) : '', shown.element, checks, correctedPart(page, item, items), acts, reasons, frames ? frames.element : '');
-    cards.set(item.id, { card, badge, reasons, shown, frames, acts });
+      h('div', { class: 'card-h' }, h('strong', {}, item.name), badge), meta ? h('p', { class: 'meta' }, meta) : '', shown.element,
+      sound ? [soundDetails(words, item, checksOf(page, item.id)), beforePlayer(words, item), page.seriesOf(item) ? h('p', { class: 'series', role: 'status' }) : ''] : '',
+      checks, correctedPart(page, item, items), acts, note || '', reasons, frames ? frames.element : '');
+    cards.set(item.id, { card, badge, reasons, shown, frames, acts, note });
     return card;
   }
 
@@ -134,7 +143,12 @@ export function buildVerdict(page, main) {
     if (!rest.length) { ask(words.allGoodNone, { yes: words.ok }); return; }
     const checked = rest.filter((item) => checksOf(page, item.id).length).length;
     if (!await ask(words.allGoodAsk(rest.length), { lines: [checked ? words.allGoodChecked(checked) : ''], yes: words.approveAll, no: words.cancel })) return;
-    for (const item of rest) choices.choices[item.id] = 'approve';
+    let left = 0;
+    for (const item of rest) {
+      if (!page.seriesRoom(item)) { left += 1; continue; }  // what a series has no place for is not approved
+      choices.choices[item.id] = 'approve';
+    }
+    if (left) ask(words.seriesLeft(left), { yes: words.ok });
     page.saved();
     page.refresh();
   }
@@ -142,8 +156,13 @@ export function buildVerdict(page, main) {
   page.refresh = () => {
     const counts = { approve: 0, reject: 0, almost: 0 };
     for (const item of items) {
-      const { card, badge, reasons, frames, acts } = cards.get(item.id);
+      const { card, badge, reasons, frames, acts, note } = cards.get(item.id);
       const now = choices.get(item.id);
+      if (note) {
+        showAlmost(note, words, item, choices);
+      }
+      const line = card.querySelector('.series');
+      if (line) line.textContent = page.seriesLine(item);
       if (now) { counts[now] += 1; card.dataset.v = now; } else delete card.dataset.v;
       badge.replaceChildren(...(now ? [icon(BADGES[now][0], now === 'approve'), words[BADGES[now][1]]] : []));
       for (const button of acts.querySelectorAll('button[data-a]')) button.setAttribute('aria-pressed', String(button.dataset.a === now));

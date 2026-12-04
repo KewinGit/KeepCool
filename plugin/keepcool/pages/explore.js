@@ -5,6 +5,7 @@ import { Player, Screen } from './motion.js';
 import { changeSection, checksOf, noteField, redoneSection } from './page.js';
 import { sequencesOf } from './sequence.js';
 import { playInARow, Sound, soundWave } from './sound.js';
+import { soundDetails } from './soundcard.js';
 
 const NEXT = { like: 'reject', reject: null };
 
@@ -48,7 +49,7 @@ export function buildExplore(page, main) {
     const button = (value, shape, label) => h('button', { class: 'sb', type: 'button', 'data-a': value, 'aria-label': `${label}: ${item.full}`, onclick: toggle(value) }, icon(shape));
     const buttons = [button('like', 'heart', words.like), button('reject', 'cross', words.reject)];
     const note = notePart(item);
-    const card = h('article', { class: 'snd', 'data-id': item.id, 'aria-label': item.full }, soundWave(sound, words),
+    const card = h('article', { class: 'snd', 'data-id': item.id, 'aria-label': item.full }, soundWave(sound, words), soundDetails(words, item, checksOf(page, item.id)),
       h('div', { class: 'sfoot' }, h('strong', {}, item.name, item.variant ? h('small', {}, item.variant) : ''), buttons, note.button), note.box);
     painters.push(() => {
       const now = choices.get(item.id);

@@ -33,7 +33,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import beforeafter, checks, formats, inside, locks, pages, pageserver, rounds, scenes, trust, votes
+from . import approvals, beforeafter, checks, formats, inside, locks, pages, pageserver, rounds, scenes, soundpage, trust, votes
 from .votes import VotesError
 
 #: How long open_page waits for the server to say where the page is, before it gives up and stops it.
@@ -105,7 +105,8 @@ def _open_alone(project: Path, folder: Path, title: str, lead: "str | None", hom
     try:
         # What the checks found (when they were run, they are not run here) and what was redone go into the page, so that it shows both.
         marks = checks.for_page(project, round_name)
-        pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)), checks=marks, redone=document.get("redone"))
+        # The sounds are measured and given a copy at one loudness, once (soundpage.py): the page plays the copies, and says so, or says that it plays the originals.
+        pages.build(project, folder, title=title, lead=lead, places=scenes.places(project, folder, trust.allowed(project, home)), checks=marks, redone=document.get("redone"), sounds=soundpage.prepare(project, folder, document, home), earlier=approvals.series_so_far(project, document))
         draft = _draft_of(home, [page["id"] for _, page in gone])
         command = _server_command(folder, title, document["kind"], project, answers, home, linger_s, draft)
         opened = _launch(command, home / "logs" / f"{round_name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log")
@@ -357,7 +358,7 @@ def _told(project: Path, document: dict, voted: dict) -> dict:
     for item in items:
         if item.get("choice") != "almost":
             continue
-        one = {"id": item["id"], "subject": item.get("subject")}
+        one = {"id": item["id"], "subject": item.get("subject"), **({"type": "audio"} if item.get("type") == "audio" else {})}  # a sound has no marks: kc-sound makes it again from the note
         if item.get("almost", {}).get("text"):
             one["text"] = item["almost"]["text"]
         if item.get("marked"):

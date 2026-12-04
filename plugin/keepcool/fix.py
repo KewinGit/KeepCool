@@ -242,6 +242,8 @@ def open_picture(
             raise FixError(f'the registry has no approved item "{approved}".')
         item = {"subject": entry["subject"], "family": entry["family"], "origin": entry.get("origin") or {}}
         listed = entry["files"]
+        if "series" in listed:
+            raise FixError(f'"{approved}" is a series of sounds, and fix marks pictures: a sound of a series that is almost right is marked "almost" in its round and made again with generate correct.')
         try:
             if listed.get("frames"):
                 item["frames"] = []

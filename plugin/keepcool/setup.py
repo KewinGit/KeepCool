@@ -312,7 +312,7 @@ def _live_rounds(home: Path, project: Path) -> "tuple[set[str], list[str]]":
 def _stored(project: Path) -> "set[tuple[str, str]] | None":
     """The items whose pictures the registry keeps, each as its round and its id. None if the registry cannot be read."""
     try:
-        return {(entry["round"], entry["item"]) for entry in approvals._load(project)["approved"]}
+        return {pair for entry in approvals._load(project)["approved"] for pair in approvals.members_of(entry)}  # every sound of a series is kept
     except (OSError, formats.FormatError):
         return None
 

@@ -80,6 +80,9 @@ The server is stopped at the end only if this run started it, its queue is empty
 keep it when the round will probably be drawn again: always after a run, and after a redo while a redone subject has a pass left.
 The skill stops it with "comfy stop" when the round is done.
 
+Correcting: correct() makes again the items of a voted round that were almost right, with a new seed and the person's note added to the prompt, by the same machinery as redo (the same plan,
+its ceiling, the recipe and the workflow or command as they were), and makes the round that corrects the voted one (rounds.create with corrects), with only those items.
+
 Sounds: a recipe of sounds (see recipes.py) goes the same way, with the sounds of a job fetched in place of pictures (comfy.sounds() and download_sound()),
 and the pixel art chain and the rules that add words to prompts left out. The item of a sound in the round has "sound" (what the recipe says of it) and
 "provenance" (recipes.provenance_of), next to its origin, which says the seed and the words, so a sound is drawn again as a picture is: redo, with the same
@@ -1708,7 +1711,7 @@ def _round_made(root: Path, document: dict, one: dict) -> "Path | None":
         if one["action"] == "run":
             same = set(origins) == done and all(origin.get("plan") == document["id"] and "pass" not in origin for origin in origins.values())
         else:
-            same = made.get("replaces") in (one.get("of"), one.get("round")) and done <= set(origins) and all(origins[name].get("plan") == document["id"] and origins[name].get("pass") == one["number"] for name in done)
+            same = (made.get("replaces") in (one.get("of"), one.get("round")) or (one.get("corrects") and made.get("corrects") == one.get("of"))) and done <= set(origins) and all(origins[name].get("plan") == document["id"] and origins[name].get("pass") == one["number"] for name in done)
         if same:
             return entry
     return None
@@ -2240,8 +2243,12 @@ def redo(
     keep_server: "bool | None" = None,
     pause_s: float = 0.0,
     say: "Callable[[str], None]" = _say,
+    corrects: bool = False,
 ) -> dict:
     """Draws again some items of a round that nobody has seen, each with a change, and makes the round that replaces it. See the top of this file.
+
+    corrects says that round_name is a round that was voted, and that the items are some that were almost right in it (see correct()): the round that
+    is made is then the round that corrects it, with only those items, each next to what it was; there is no limit of two passes, and the plan's own ceiling holds.
 
     redone says why each item is redone (item id to words). Each needs a change: words for the prompt or for the negative prompt,
     or a new seed. images, if given, must be the number of items. The pictures of all the passes of the plan, this one included, may
@@ -2249,8 +2256,8 @@ def redo(
     """
     root = _project(project)
     how, prompt, negative, new_seed = how or {}, prompt or {}, negative or {}, list(new_seed or [])
-    earlier = _earlier(root, round_name, redone, home)
-    took_place = _round_that_took_the_place(root, round_name)
+    earlier = _voted_round(root, round_name, redone) if corrects else _earlier(root, round_name, redone, home)
+    took_place = round_name if corrects else _round_that_took_the_place(root, round_name)
     if took_place != round_name:  # a run that stopped made this round without all its pictures, and the run that went on made a round with them: that is the one to redo
         say(f"the round {round_name} was made by a run that stopped, and the run that went on made the round {took_place} with all the pictures in its place: {took_place} is the one that is redone")
         round_name = took_place
@@ -2262,7 +2269,7 @@ def redo(
     wanted = rounds._wanted({identifier: {"why": why, **({"how": how[identifier]} if identifier in how else {})} for identifier, why in redone.items()})
     _look_before_redo(root, earlier, wanted, home, say)
     try:
-        passes = rounds._passes(earlier, wanted)
+        passes = {} if corrects else rounds._passes(earlier, wanted)
     except rounds.RoundError as error:
         raise GenerateError(str(error)) from None
     for name, given in (("--how", how), ("--prompt", prompt), ("--negative", negative)):
@@ -2294,10 +2301,14 @@ def redo(
     for identifier in wanted:
         job = _again(root, items[identifier]["origin"], identifier)
         change: dict = {}
-        if identifier in prompt:
-            job["prompt"], change["prompt"] = _add_words(job["prompt"], prompt[identifier], identifier, "prompt")
-        if identifier in negative:
-            job["negative"], change["negative"] = _add_words(job["negative"], negative[identifier], identifier, "negative prompt")
+        for words, which, name in ((prompt, "prompt", "prompt"), (negative, "negative", "negative prompt")):
+            if identifier in words:
+                try:
+                    job[which], change[which] = _add_words(job[which], words[identifier], identifier, name)
+                except GenerateError:
+                    if not corrects:
+                        raise
+                    # A correction always has a new seed, so words that the sound has already are no reason to refuse it.
         if identifier in new_seed:
             seed = job["seed"]
             while seed == job["seed"]:
@@ -2313,7 +2324,8 @@ def redo(
     request = request_for(round_name)
     before = {name: request_for(name) for name in _rounds_taken_over_by(root, round_name)}  # a pass of the same redo that was stopped on a round that this one took the place of is the same pass
     the_wanted = wanted
-    how_to_go_on = f"run the same redo again, with the same arguments, and it goes on from where it was: {_redo_command(round_name, wanted, changed, {'how': how, 'prompt': prompt, 'negative': negative})}"
+    again_with = f"generate correct --project <project> --round {shlex.quote(round_name)}" + "".join(f" --item {shlex.quote(identifier)}" for identifier in wanted) if corrects else _redo_command(round_name, wanted, changed, {"how": how, "prompt": prompt, "negative": negative})
+    how_to_go_on = f"run the same redo again, with the same arguments, and it goes on from where it was: {again_with}"
     state_now = _read_state(inside.place(root, folder / "state.json")) or {"passes": []}
     unasked: "str | None" = None  # the command that connects to ComfyUI, if the pictures that are not had of the same redo could not be looked for for want of a server
     mine = next((one for one in state_now["passes"] if one["action"] == "redo" and one.get("of") == round_name and one["state"] == "done" and one.get("digest") == request), None)
@@ -2344,7 +2356,7 @@ def redo(
                 f"the plan {plan_id} allows {document['at_most']} pictures with the redoing, {spent} are used{told}, and this would make {len(jobs)} more. "
                 "A yes covers exactly what was shown: make a new plan for what is still wrong."
             )
-        return {}, _copy(jobs), {"of": round_name, "digest": request, "changes": changed, "redone": the_wanted}
+        return {}, _copy(jobs), {"of": round_name, "digest": request, "changes": changed, "redone": the_wanted, **({"corrects": True} if corrects else {})}
 
     def made_from(one: dict) -> "tuple[dict, dict[str, dict]]":
         """The round that the new one is made from and takes the place of, and the items of the pass that are put in it.
@@ -2353,6 +2365,8 @@ def redo(
         (somebody saw it, or another round took its place already).
         """
         made = {each["item"]: each for each in one["items"] if each["state"] == "done"}
+        if corrects:  # the round that was voted stays as it is: the new one only has what was corrected
+            return earlier, made
         if one.get("reopened") and one.get("round"):
             with contextlib.suppress(rounds.RoundError, formats.FormatError, OSError):
                 its_round = rounds._replaceable(root, one["round"], home)
@@ -2373,16 +2387,71 @@ def redo(
                 out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], **_files_of(made[identifier]),
                             "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])}),
                             **recipes.sound_fields(job, extra["version"]), **({"provenance": made[identifier]["provenance"]} if isinstance(made[identifier].get("provenance"), dict) else {})})  # a sound drawn again says its new seed and words, not those of the one it replaces
-            else:
+            elif not corrects:
                 out.append(_kept(root, base["folder"], old, kept_folder, document["family"]))
         return out
 
     def create(one: dict) -> dict:
         base, made = made_from(one)
+        if corrects:
+            return {"corrects": round_name, "only": [identifier for identifier in wanted if identifier in made]}
         return {"replaces": base["name"], "redone": {identifier: {**wanted[identifier], "how": wanted[identifier].get("how") or _how(one["changes"][identifier])} for identifier in wanted if identifier in made}}
 
-    keep = any(number < rounds.MOST_PASSES for number in passes.values())
+    keep = any(number < rounds.MOST_PASSES for number in passes.values())  # a correction is the last word of the person, so the server is not kept for another one
     return _go(root, folder, document, "redo", prepare, entries, create, keep_server, keep, home, pause_s, say, how_to_go_on, unasked)
+
+
+def _voted_round(root: Path, round_name: str, redone: "dict[str, str]") -> dict:
+    """The voted round whose almost-right items are corrected: {"folder", "name", "document"}, as rounds._replaceable gives the round that is redone."""
+    if not redone:
+        raise GenerateError("say which items to correct, and why.")
+    try:
+        rounds._almost_right(root, round_name)  # it is voted and not cleaned away, and has items that were almost right
+        folder = root / "keepcool" / "rounds" / round_name
+        return {"folder": folder, "name": round_name, "document": rounds.read(folder)}
+    except (rounds.RoundError, formats.FormatError, OSError) as error:
+        raise GenerateError(str(error)) from None
+
+
+def correct(
+    project: "str | Path",
+    round_name: str,
+    *,
+    items: "list[str] | None" = None,
+    prompt: "dict[str, str] | None" = None,
+    negative: "dict[str, str] | None" = None,
+    home: "str | Path | None" = None,
+    keep_server: "bool | None" = None,
+    pause_s: float = 0.0,
+    say: "Callable[[str], None]" = _say,
+) -> dict:
+    """Makes again what a person marked as almost right in a voted round, and makes the round that corrects it.
+
+    The items are those of items, or all that were almost right. Each is made again with a new seed, and with the words that the person wrote
+    added to its prompt (the note of the vote, as it is, unless prompt says other words for it: the prompt words are in English, and a note may not be);
+    negative adds to the negative prompt. It is the redo of this module (the same plan, the same recipe and workflow or command, the same ceiling of the
+    plan) on a round that was seen, so that the round it makes is the one that corrects the voted one: rounds.create(corrects=...), with only these items, each
+    with what it was before and what was asked. No other yes is needed, because the person asked for it in the page; the plan's "at_most" holds all the same.
+    """
+    root = _project(project)
+    try:
+        asked = rounds._almost_right(root, round_name)
+    except rounds.RoundError as error:
+        raise GenerateError(str(error)) from None
+    chosen = list(dict.fromkeys(items)) if items else list(asked)
+    lacking = [identifier for identifier in chosen if identifier not in asked]
+    if lacking:
+        raise GenerateError(f'the round "{round_name}" has no item that was almost right with the id: {", ".join(lacking)}. Those that were: {", ".join(asked)}.')
+    words = dict(prompt or {})
+    stray = [identifier for identifier in (*words, *(negative or {})) if identifier not in chosen]
+    if stray:
+        raise GenerateError(f"--prompt and --negative name {', '.join(stray)}, which is not one of the items to correct.")
+    for identifier in chosen:
+        said = asked[identifier]["almost"].get("text")
+        if identifier not in words and isinstance(said, str) and said.strip():
+            words[identifier] = said.strip()
+    redone = {identifier: "almost right" + (f": {asked[identifier]['almost']['text'].strip()}" if isinstance(asked[identifier]["almost"].get("text"), str) and asked[identifier]["almost"]["text"].strip() else "") for identifier in chosen}
+    return redo(root, round_name, redone, prompt=words, negative=negative, new_seed=chosen, home=home, keep_server=keep_server, pause_s=pause_s, say=say, corrects=True)
 
 
 def _earlier(root: Path, round_name: str, redone: "dict[str, str]", home: "str | Path | None") -> dict:
@@ -2470,6 +2539,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         ("plan", "say what a recipe would draw, how many pictures, how long, and what is missing, and write the plan"),
         ("run", "draw a plan, after a yes: the number of pictures must be the one in the plan"),
         ("redo", "draw again some items of a round that nobody has seen, each with a change, and make the round that replaces it"),
+        ("correct", "make again what was almost right in a round that was voted (a new seed, the person's words added to the prompt), and make the round that corrects it"),
     ):
         one = actions.add_parser(action, help=words)
         one.add_argument("--project", default=".", help="the folder of the project")
@@ -2486,6 +2556,11 @@ def main(arguments: "list[str] | None" = None) -> int:
         if action == "run":
             one.add_argument("--plan", required=True, help="the id of the plan")
             one.add_argument("--images", required=True, type=int, help="the number of pictures that the person said yes to: it must be the one in the plan")
+        elif action == "correct":
+            one.add_argument("--round", required=True, help="the round that was voted, with items that were almost right")
+            one.add_argument("--item", action="append", dest="items", help="an item to correct; all that were almost right if none is given; may be repeated")
+            one.add_argument("--prompt", action="append", default=[], metavar="ITEM=WORDS", help="the words to add to the prompt of an item, in English, instead of the note that was written (which is added as it is if this is not given)")
+            one.add_argument("--negative", action="append", default=[], metavar="ITEM=WORDS", help="words to add to the negative prompt of an item")
         else:
             one.add_argument("--round", required=True, help="the round to draw again some of, which nobody has seen")
             one.add_argument("--redone", action="append", default=[], metavar="ITEM=WHY", help="an item to draw again, and why; repeat for each")
@@ -2504,6 +2579,8 @@ def main(arguments: "list[str] | None" = None) -> int:
             result = plan(options.project, options.recipe, subjects=options.subjects, include_approved=options.all, kind=options.kind, label=options.label, home=options.home, models_folder=options.models_folder, compare=not options.no_compare)
         elif options.action == "run":
             result = run(options.project, options.plan, options.images, home=options.home, keep_server=_flags(options), pause_s=options.pause_s)
+        elif options.action == "correct":
+            result = correct(options.project, options.round, items=options.items, prompt=_split(options.prompt, "prompt", "words"), negative=_split(options.negative, "negative", "words"), home=options.home, keep_server=_flags(options), pause_s=options.pause_s)
         else:
             result = redo(
                 options.project,

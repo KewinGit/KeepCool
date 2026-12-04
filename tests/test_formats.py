@@ -142,6 +142,8 @@ SAMPLES = {
         "reasons": ["dull glass"],
         "places": {"red-potion-1": {"file": "places/red-potion-1.png"}},
         "checks": {"red-potion-1": [{"text": "two objects"}]},
+        "sounds": {"ready": True, "items": {}},
+        "earlier": {"door": 2},
         "decided": {"decision": "kept", "decided": "2026-01-31T09:30:00Z", "round": "potions-01"},
         "redone": [{"subject": "red-potion", "file": "images/old.png", "why": "two objects"}],
     },
@@ -164,6 +166,7 @@ SAMPLES = {
             "page": ["The enlarged view is cut off."],
         },
     },
+    "listening": {"target": -18.0, "items": {"door-1": {"sha256": "ab" * 32, "copy": {"file": "listening/door-1.mp3"}}}},
     "registry": {
         "approved": [
             {
@@ -677,6 +680,51 @@ class RegistryKind(Case):
         self.refused("registry", '"potions/red-potion"', "twice")
         self.read_with(self.entry(), self.entry(id="potions/red-potion-2"))
         self.refused("registry", "potions-02", "red-potion-1", "twice")
+
+    def series(self, **changes: object) -> dict:
+        members = [{"item": "door-1", "file": "keepcool/approved/doors/door/series/001-door-1.flac"}, {"item": "door-2", "file": "keepcool/approved/doors/door/series/002-door-2.flac"}]
+        return {**self.entry(id="doors/door", family="doors", subject="door", type="audio", round="doors-01", item="door-1"), "files": {"series": members}, "series": 2, "items": ["door-1", "door-2"], **changes}
+
+    def test_a_series_of_sounds_is_version_2_and_a_registry_without_one_stays_version_1(self) -> None:
+        formats.write(self.path, "registry", {"approved": [self.series()]})
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["version"], 2)
+        self.assertEqual(formats.read(self.path, "registry")["approved"][0]["items"], ["door-1", "door-2"])
+        formats.write(self.path, "registry", SAMPLES["registry"])
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["version"], 1)
+
+    def test_a_registry_written_as_version_1_is_still_read(self) -> None:
+        self.put({"format": "keepcool/registry", "version": 1, **SAMPLES["registry"]})
+        self.assertEqual(formats.read(self.path, "registry")["approved"], SAMPLES["registry"]["approved"])
+
+    def test_a_series_that_is_not_whole_is_refused_and_named(self) -> None:
+        for change, words in (
+            ({"series": 1}, '"series"'),
+            ({"items": ["door-2", "door-1"]}, '"items"'),
+            ({"replaces": "doors/door-0"}, '"replaces"'),
+            ({"files": {"series": []}}, '"series"'),
+            ({"files": {"series": [{"item": "door-1", "file": "../x.flac"}]}, "items": ["door-1"]}, '"series"'),
+            ({"files": {"series": [{"item": "a", "file": "a.flac"}, {"item": "a", "file": "b.flac"}]}, "items": ["a", "a"]}, "twice"),
+            ({"files": {"series": [{"item": "a", "file": "a.flac"}], "file": "a.flac"}, "items": ["a"]}, '"files"'),
+        ):
+            with self.subTest(change=change):
+                self.read_with(self.series(**change))
+                self.refused("registry", '"doors/door"', words)
+
+    def test_the_members_of_a_series_count_as_items_of_their_round(self) -> None:
+        self.read_with(self.series(), self.series(id="doors/door-2", item="door-2", items=["door-2"], files={"series": [{"item": "door-2", "file": "x.flac"}]}, series=2))
+        self.refused("registry", "doors-01", "door-2", "twice")
+
+    def test_a_series_that_carries_the_sounds_of_the_one_it_replaced_is_whole(self) -> None:
+        old = self.series()
+        new = self.series(id="doors/door-2", round="doors-02", replaces=["doors/door"], item="door-1", items=["door-1", "door-3"],
+                          files={"series": [{"item": "door-1", "file": "a.flac", "round": "doors-01"}, {"item": "door-3", "file": "b.flac"}]})
+        self.read_with(old, new)
+        formats.write(self.path, "registry", {"approved": [old, new]})
+        self.assertEqual(formats.read(self.path, "registry")["approved"][1]["files"]["series"][0]["round"], "doors-01")
+        self.read_with(old, {**new, "replaces": []})  # when it replaces nothing, the same sounds are kept twice
+        self.refused("registry", "doors-01", "twice")
+        self.read_with({**new, "files": {"series": [{"item": "door-1", "file": "a.flac", "round": 3}, {"item": "door-3", "file": "b.flac"}]}})
+        self.refused("registry", '"round"')
 
     def test_a_field_of_a_later_release_is_kept(self) -> None:
         formats.write(self.path, "registry", {"approved": [self.entry(licence="mit")]})

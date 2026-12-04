@@ -30,6 +30,7 @@ const SHAPES = {
   rectangle: '<rect x="5" y="6" width="14" height="12"/>', line: '<path d="M5 19L19 5"/>',
   eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   sound: '<path d="M4 10v4h4l5 4V6L8 10zM16 9c1.5 1.7 1.5 4.3 0 6M18.5 6.5c3 3 3 8 0 11"/>',
+  loop: '<path d="M4 11V9a3 3 0 0 1 3-3h11l-3-3M20 13v2a3 3 0 0 1-3 3H6l3 3"/>',
 };
 
 /** An empty object that inherits nothing: what it is asked for under a name (an item called "constructor", say) is there only if it was put there. */

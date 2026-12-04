@@ -617,14 +617,42 @@ def _product_problems(product: Any) -> list[str]:
     return problems
 
 
+def _series_files_problems(series: Any) -> list[str]:
+    """The members of an approved series of sounds: each says which item of the round it is and where its file is kept."""
+    if not isinstance(series, list) or not series or not all(isinstance(one, dict) and _has_text(one.get("item")) and is_project_path(one.get("file")) for one in series):
+        return ['field "files": "series" must be a list of objects, with at least one, each with an "item" and a "file" that is a path inside the project, and maybe the "round" it comes from']
+    if not all("round" not in one or _has_text(one["round"]) for one in series):
+        return ['field "files": the "round" of a sound of a series must be a text']
+    if len({one["item"] for one in series}) != len(series):
+        return ['field "files": "series" names the same item twice']
+    return []
+
+
+def _series_problems(entry: dict) -> list[str]:
+    """An entry that is a series says how many sounds were asked for, which items they are and, if it took the place of earlier series, which."""
+    problems = []
+    members = entry["files"].get("series") if isinstance(entry.get("files"), dict) else None
+    if type(entry.get("series")) is not int or entry["series"] < 2:
+        problems.append(f'field "series" must be a whole number of at least 2, found {_show(entry.get("series"))}')
+    if not isinstance(members, list):
+        problems.append('field "series" needs "files" to have a "series"')
+    elif entry.get("items") != [one.get("item") for one in members if isinstance(one, dict)]:
+        problems.append('field "items" must list the items of "files": "series", in the same order')
+    if "replaces" in entry and not (isinstance(entry["replaces"], list) and all(_has_text(one) for one in entry["replaces"])):
+        problems.append(f'field "replaces" must be a list of ids of entries, found {_show(entry["replaces"])}')
+    return problems
+
+
 def _files_problems(files: Any) -> list[str]:
     """The files kept of an approved item: one file or the frames of an animation, and maybe a large one."""
     if not isinstance(files, dict):
         return [f'field "files" must be an object, found {_spell(files)}']
     problems = []
     frames = files.get("frames")
-    if ("file" in files) == ("frames" in files):
-        problems.append('field "files" needs a "file" or "frames", and only one')
+    if sum(name in files for name in ("file", "frames", "series")) != 1:
+        problems.append('field "files" needs a "file", "frames" or "series", and only one')
+    elif "series" in files:
+        problems += _series_files_problems(files["series"])
     elif "file" in files and not is_project_path(files["file"]):
         problems.append(f'field "files": "file" must be a path inside the project, found {_show(files["file"])}')
     elif "frames" in files and not (
@@ -648,6 +676,10 @@ def _entry_problems(entry: dict) -> list[str]:
         problems.append(f'field "approved" must be {_spell_type("timestamp")}, found {_show(entry.get("approved"))}')
     if "origin" in entry and not isinstance(entry["origin"], dict):
         problems.append(f'field "origin" must be an object, found {_spell(entry["origin"])}')
+    if isinstance(entry.get("files"), dict) and "series" in entry["files"]:
+        problems += _series_problems(entry)
+    elif "series" in entry or "items" in entry or "replaces" in entry:
+        problems.append('fields "series", "items" and "replaces" belong to an entry whose "files" has a "series"')
     frames = entry["files"].get("frames") if isinstance(entry.get("files"), dict) else None
     problems += animation_fields_problems(entry, len(frames) if isinstance(frames, list) else None)
     if entry.get("product") is not None:
@@ -655,17 +687,29 @@ def _entry_problems(entry: dict) -> list[str]:
     return problems
 
 
+def _registry_needs_two(document: dict) -> bool:
+    """Version 2 of the registry is only needed by an entry that is a series of sounds."""
+    return any(isinstance(entry, dict) and isinstance(entry.get("files"), dict) and "series" in entry["files"] for entry in document.get("approved", []) if isinstance(document.get("approved"), list))
+
+
 def registry_problem(document: dict) -> "str | None":
     """Each approved picture is whole, and no id, and no item of a round, is there twice."""
     problems, ids, items = [], {}, {}
+    replaced = {old for entry in document["approved"] if isinstance(entry.get("replaces"), list) for old in entry["replaces"]}  # a series that another took the place of stays, with its sounds, which the new one may carry
     for position, entry in enumerate(document["approved"]):
         found = _entry_problems(entry)
         if found:
             problems.append(f"entry {_label(position, entry.get('id'), _has_text(entry.get('id')))}: " + "; ".join(found))
         if _has_text(entry.get("id")):
             ids.setdefault(entry["id"], []).append(position)
-        if _has_text(entry.get("round")) and _has_text(entry.get("item")):
-            items.setdefault(f"{entry['round']}/{entry['item']}", []).append(position)
+        if _has_text(entry.get("round")) and entry.get("id") not in replaced:
+            if isinstance(entry.get("files"), dict) and isinstance(entry["files"].get("series"), list):  # a sound of a series may come from the round that was corrected
+                members = [(one.get("round", entry["round"]), one.get("item")) for one in entry["files"]["series"] if isinstance(one, dict)]
+            else:
+                members = [(entry["round"], entry.get("item"))]
+            for member_round, member in members:
+                if _has_text(member) and _has_text(member_round):
+                    items.setdefault(f"{member_round}/{member}", []).append(position)
     problems += _twice(ids, "registry id") + _twice(items, "the item of a round")
     return "; ".join(problems) or None
 
@@ -2126,7 +2170,7 @@ KINDS: dict[str, Kind] = {
             "view",
             1,
             required={"title": "string", "project": "string", "language": "string", "round": "object"},
-            optional={"lead": "string", "reasons": "array", "places": "object", "checks": "object", "redone": "array", "decided": "object"},
+            optional={"lead": "string", "reasons": "array", "places": "object", "checks": "object", "redone": "array", "decided": "object", "sounds": "object", "earlier": "object"},
             object_lists=("redone",),
         ),
         # keepcool/votes/<round>.json in the project: what the person chose, and the unconfirmed hypotheses on the rejects.
@@ -2161,7 +2205,10 @@ KINDS: dict[str, Kind] = {
             check=proposal_problem,
         ),
         # keepcool/registry.json in the project: the approved images, where they come from, where they ended up.
-        Kind("registry", 1, required={"approved": "array"}, object_lists=("approved",), check=registry_problem),
+        # Version 2 is written only when an entry is a series of sounds approved together; a registry without one is still written as version 1.
+        Kind("registry", 2, required={"approved": "array"}, object_lists=("approved",), check=registry_problem, upgrades={1: lambda document: document}, needs_current=_registry_needs_two),
+        # listening/listening.json in the folder of a round of sounds: the measures and the listening copy that the page shows for each sound, kept so that they are made once.
+        Kind("listening", 1, required={"items": "object"}, optional={"target": "number"}),
         # <family>.json in the folder the project exports to: the sheet picture of a family of approved animations, and where each frame and signal is in it.
         Kind("sheet", 1, required={"image": "string", "cell": "array", "columns": "integer", "origin": "array", "animations": "object"}, check=sheet_problem),
         # keepcool/combinations.json in the project: what a person decided about each combination that changed (model files, workflow, version of

@@ -244,6 +244,7 @@ body.rule-page .flagbtn{display:none}
 .commands{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 .commands .card-h strong,.commands .meta{min-width:0;overflow-wrap:anywhere}
 .acts.two{grid-template-columns:repeat(2,1fr)}
+.acts.three{grid-template-columns:repeat(3,1fr)}
 .argv{margin:6px 0 10px;padding:10px 12px 10px 40px;background:var(--bg);border-radius:6px;overflow-x:auto}
 .argv li{margin:2px 0;color:var(--mut)}
 code{font:13.5px/1.5 ui-monospace,Consolas,monospace;color:var(--ink);overflow-wrap:anywhere;white-space:pre-wrap;direction:ltr;unicode-bidi:bidi-override}
@@ -260,6 +261,38 @@ code{font:13.5px/1.5 ui-monospace,Consolas,monospace;color:var(--ink);overflow-w
 .wave small{position:absolute;right:10px;bottom:6px;font-size:12px;opacity:.85}
 .wave.broken{opacity:.5}
 .sfoot{display:flex;align-items:center;gap:6px;padding:6px 8px 8px 12px}
+/* what is read next to a sound: measures, how it is heard, the marks of the checks, the note of "almost", the series */
+.sinfo{padding:8px 12px 4px;min-width:0}
+.mchips{display:flex;flex-wrap:wrap;gap:6px 8px;margin:0 0 6px}
+.mchip{display:inline-flex;flex-direction:column;justify-content:center;min-width:0;padding:4px 10px;background:var(--bg);border:1px solid var(--line);border-radius:6px;font-size:15px;line-height:1.25;font-variant-numeric:tabular-nums}
+.mchip small{font-size:12px;color:var(--mut)}
+.mchip.loop{flex-direction:row;align-items:center;gap:6px;color:var(--appr);border-color:var(--appr)}
+.slevel{margin:0 0 6px;font-size:13px;color:var(--mut);overflow-wrap:anywhere}
+.slevel.own{color:var(--almost)}
+.marks{display:flex;flex-direction:column;gap:6px;margin:0 0 6px}
+.mk{display:flex;gap:8px;align-items:flex-start;padding:6px 8px;border-left:4px solid var(--almost);background:var(--bg);border-radius:0 6px 6px 0;color:var(--almost);font-size:14px;line-height:1.3}
+.mk .mkt{display:block;color:var(--ink);overflow-wrap:anywhere}
+.mk .mkm{display:block;margin-top:2px;font:12.5px/1.35 ui-monospace,Consolas,monospace;color:var(--mut);overflow-wrap:anywhere}
+.levelnote{display:flex;gap:8px;align-items:flex-start;margin:0 0 10px;padding:8px 10px;background:var(--surf);border-radius:6px;font-size:14px;color:var(--mut)}
+.levelnote.own{color:var(--almost);border:1px solid var(--almost)}
+.anote,.anotewrap{padding:0 12px 10px}
+.anote p{margin:0 0 4px}
+.anote input{width:100%;min-height:44px;padding:0 10px;font:inherit;color:var(--ink);background:var(--bg);border:1.5px solid var(--almost);border-radius:6px}
+.series{margin:0 0 8px;font-weight:600;color:var(--appr)}
+.series.small{font-weight:400}
+.sbefore{padding:0 12px 8px}
+.sbefore p{margin:0 0 4px}
+.sbig{display:flex;flex-direction:column;align-items:center;gap:10px;width:100%;max-width:560px;padding:8px;color:var(--ink)}
+.sbig .sinfo{width:100%}
+/* a sound in the grid of a round of choices: wide, and as high as its player */
+.grid:has(.sndtile){grid-template-columns:minmax(0,1fr)}
+@media(min-width:760px){.grid:has(.sndtile){grid-template-columns:repeat(2,minmax(0,1fr))}}
+.sndtile .pic{aspect-ratio:auto;height:96px}
+.sndtile .cap{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sndtile .pen{width:auto;margin-right:6px;display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;background:transparent;border:1.5px solid var(--line);border-radius:8px}
+.sndtile .pen[aria-pressed=true]{border-color:var(--almost);color:var(--almost)}
+.card .anotewrap{padding:8px 0 0}
+.card .sinfo{padding:6px 0 0}
 .sfoot strong{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
 .sfoot strong small{display:block;font-weight:400;color:var(--mut);font-size:14px}
 .sb{width:48px;height:48px;flex:none;border:1.5px solid var(--line);border-radius:8px;background:transparent;display:flex;align-items:center;justify-content:center}

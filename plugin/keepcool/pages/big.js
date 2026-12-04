@@ -5,6 +5,7 @@ import { chipRow, h, icon, isChange, justLongPressed } from './kit.js';
 import { Player, Screen } from './motion.js';
 import { PlaceScreen } from './place.js';
 import { soundButton } from './sound.js';
+import { almostBox, beforePlayer, soundDetails } from './soundcard.js';
 
 /**
  * Opens the large view.
@@ -100,7 +101,8 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
 
   function viewOf(name) {
     if (item().type === 'audio') {
-      return { element: soundButton(item(), words), controls: [], ready: Promise.resolve(), fit() {}, pause() {}, end() {}, frame: () => null };
+      const element = h('div', { class: 'sbig' }, soundButton(item(), words), soundDetails(words, item(), page.checks ? page.checks(item().id) : []), beforePlayer(words, item()));
+      return { element, controls: [], ready: Promise.resolve(), fit() {}, pause() {}, end() {}, frame: () => null };
     }
     if (name === 'place') return placeView();
     if (name === 'compare') return compareView();
@@ -221,17 +223,22 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
     verdicts.replaceChildren(...page.verdicts.map(({ value, label, icon: shape }) => h('button', {
       type: 'button', class: 'btn', 'data-v': value, 'aria-pressed': String(now === value),
       onclick: () => {
-        if (value === 'almost') { drawing = true; tab = 'big'; render(); return; }
+        if (value === 'almost' && item().type !== 'audio') { drawing = true; tab = 'big'; render(); return; }  // a sound is not drawn on: its note is written below
+        if (value === 'approve' && now !== value && page.seriesRoom && !page.seriesRoom(item())) { page.seriesFull(item()); return; }  // a series is approved together, and its places are taken
         page.set(item().id, now === value ? null : value);
         buildVerdicts();
         view.fit(...room());
       },
-    }, icon(shape, now === value && value !== 'almost'), label)).filter((button) => item().type !== 'audio' || button.dataset.v !== 'almost'));
+    }, icon(shape, now === value && value !== 'almost'), label)));
     reasons.replaceChildren();
     if (now === 'reject') {
       reasons.append(h('p', { class: 'mut small' }, words.why), chipRow(page.chips, [...page.reasons(item().id)], words.reasons, (chosen) => page.setReasons(item().id, chosen)));
     }
-    reasons.classList.toggle('hidden', now !== 'reject');
+    if (now === 'almost' && item().type === 'audio') {
+      const id = item().id;
+      reasons.append(almostBox(words, item(), (page.marks(id) || {}).text, (text) => page.setMarks(id, { marks: [], text })));
+    }
+    reasons.classList.toggle('hidden', now !== 'reject' && !(now === 'almost' && item().type === 'audio'));
   }
 
   // Drawing

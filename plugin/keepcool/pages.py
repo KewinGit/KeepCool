@@ -46,11 +46,14 @@ def build(
     places: "dict | None" = None,
     checks: "dict | None" = None,
     redone: "list | None" = None,
+    sounds: "dict | None" = None,
+    earlier: "dict | None" = None,
 ) -> Path:
     """Writes the page of a round into its folder, which is returned ready to be served.
 
     checks is {"<item id>": [{"text": ..., "frame": ...}]}: what the checks of the rules found. redone
-    lists what was redone before the person saw it; if it is not given, it is what the round says.
+    lists what was redone before the person saw it; if it is not given, it is what the round says. earlier is, for a round that corrects another, how many sounds of each series are approved already (approvals.series_so_far), which count towards the N. sounds is what soundpage.prepare made of the
+    sounds of the round (their measures and the listening copies, or why there are none): the page shows it next to each sound.
     """
     project = Path(project).resolve()
     folder = inside.place(project, folder)
@@ -71,7 +74,7 @@ def build(
     if lead:
         view["lead"] = lead
     redone = [_without_picture(entry) for entry in (document.get("redone", []) if redone is None else redone)]
-    for name, value in (("places", places), ("checks", checks), ("redone", redone)):
+    for name, value in (("places", places), ("checks", checks), ("redone", redone), ("sounds", sounds), ("earlier", earlier)):
         if value:
             view[name] = value
     from . import beforeafter  # here, not at the top: beforeafter reaches pixel and trust, which use this module

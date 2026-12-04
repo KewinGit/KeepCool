@@ -10,7 +10,13 @@ keepcool/registry.json, the list of the approved pictures that goes into git. An
      "files": {"file": "keepcool/approved/potions/red-potion/item.png", "large": ".../large.png"},
      "origin": {...}, "approved": "2026-01-31T09:30:00Z", "product": null}
 
-An animation has "frames", a list of {"file", "ms"}, in place of "file". "large" is a second, larger picture of
+An animation has "frames", a list of {"file", "ms"}, in place of "file".
+
+A series of sounds (the recipe says "series": N) is approved together, as one entry whose "files" has a "series" in place of "file": a list of {"item", "file"}, one for
+each sound, kept in a folder of their own. The entry also says "series" (N), "items" (the ids of the sounds in the round, in its order), and "replaces", the ids of the
+entries of the same subject that this series took the place of, if there were any. A series is whole: it replaces the earlier series of its subject entirely, never
+sound by sound, and those entries and their files stay where they are, since nothing is ever deleted here. A registry that has such an entry is version 2; one without is still version 1.
+Fewer than N approved sounds are kept as the series they are, and the answer of store() says so under "short"; more than N is refused, with a problem for the subject. "large" is a second, larger picture of
 the item, the one it was before it was reduced, which a round may name in its round.json. The id is the name of
 the family and the name of the item, with -2, -3 added to the item when that id is taken: a subject may have more
 than one approved picture, and nothing is ever un-approved by itself.
@@ -174,10 +180,11 @@ def store(project: "str | Path", round_name: str) -> dict:
     with locks.alone(registry):
         _clear_stages(project, root)
         found = _load(project)
-        done = {(entry["round"], entry["item"]): entry["id"] for entry in found["approved"]}
+        done = {pair: entry["id"] for entry in found["approved"] for pair in members_of(entry)}
         taken = {entry["id"] for entry in found["approved"]}
         planned: "list[tuple[dict, dict]]" = []
-        for vote in asked:
+        series, loose = _series_of(document, asked)
+        for vote in loose:
             identifier = vote.get("id")
             if (round_name, identifier) in done:
                 answer["kept"].append(done[(round_name, identifier)])
@@ -186,6 +193,18 @@ def store(project: "str | Path", round_name: str) -> dict:
                 planned.append((vote, _plan(project, folder.resolve(), document, vote)))
             except _Problem as problem:
                 answer["problems"].append({"item": str(identifier), "problem": str(problem)})
+        for subject, (size, votes_of) in series.items():
+            members = [str(vote.get("id")) for vote in votes_of]
+            if all((round_name, member) in done for member in members):
+                answer["kept"].append(done[(round_name, members[0])])
+                continue
+            try:
+                plan = _plan_series(project, folder.resolve(), document, subject, size, votes_of, _completed(project, found, document, subject))
+                planned.append((votes_of[0], plan))
+                if len(plan["items"]) < size:  # more than asked is a problem, not a shortfall
+                    answer.setdefault("short", {})[subject] = {"asked": size, "approved": len(plan["items"])}
+            except _Problem as problem:
+                answer["problems"].append({"item": subject, "problem": str(problem)})
         created: "list[Path]" = []
         stage: "Path | None" = None
         new: "list[dict]" = []
@@ -200,7 +219,13 @@ def store(project: "str | Path", round_name: str) -> dict:
                     _publish(stage, target)
                     created.append(target)
                     stage = None
-                new.append(_entry(project, target, entry_id, document, vote, plan))
+                made = _entry(project, target, entry_id, document, vote, plan)
+                if "series" in plan["files"]:  # a series takes the place of the one before it, whole: none of its sounds stays beside the new ones
+                    gone = {old for entry in [*found["approved"], *new] for old in entry.get("replaces", [])}
+                    before = [old["id"] for old in found["approved"] if "series" in old["files"] and (old["family"], old["subject"]) == (made["family"], made["subject"]) and old["id"] not in gone]
+                    if before:
+                        made["replaces"] = before
+                new.append(made)
             if new:
                 formats.write(registry, "registry", {**found, "approved": [*found["approved"], *new]})
         except BaseException:
@@ -208,11 +233,107 @@ def store(project: "str | Path", round_name: str) -> dict:
                 _forget(leftover)
             raise
     answer["stored"] = [entry["id"] for entry in new]
+    replaced = {entry["id"]: entry["replaces"] for entry in new if entry.get("replaces")}
+    if replaced:
+        answer["replaced"] = replaced
     _export_on_approval(project, config, new, answer)
     earlier = {entry["id"]: [old["id"] for old in found["approved"] if (old["family"], old["subject"]) == (entry["family"], entry["subject"])] for entry in new}
     if any(earlier.values()):
         answer["earlier"] = {name: ids for name, ids in earlier.items() if ids}
     return answer
+
+
+def _series_of(document: dict, asked: "list[dict]") -> "tuple[dict[str, tuple[int, list[dict]]], list[dict]]":
+    """Splits the approved items into the series of sounds (by subject: its size and the votes, in the order of the round) and the rest.
+
+    An item is a member of a series when it is a sound whose round item says "series" is a whole number of at least 2.
+    """
+    items = {item.get("id"): item for item in document["items"]}
+    series: "dict[str, tuple[int, list[dict]]]" = {}
+    loose = []
+    for vote in asked:
+        item = items.get(vote.get("id"), {})
+        size = item.get("sound", {}).get("series") if isinstance(item.get("sound"), dict) else None
+        if item.get("type") == "audio" and type(size) is int and size >= 2 and isinstance(item.get("subject"), str):
+            series.setdefault(item["subject"], (size, []))[1].append(vote)
+        else:
+            loose.append(vote)
+    order = {item.get("id"): place for place, item in enumerate(document["items"])}
+    for _, votes_of in series.values():
+        votes_of.sort(key=lambda vote: order[vote["id"]])
+    return series, loose
+
+
+def members_of(entry: dict) -> "list[tuple[str, str]]":
+    """The (round, item) pairs that an entry of the registry keeps: its item, or every sound of a series (a member says its own round if it came from another)."""
+    if "series" not in entry["files"]:
+        return [(entry["round"], entry["item"])]
+    return [(member.get("round", entry["round"]), member["item"]) for member in entry["files"]["series"]]
+
+
+def _completed(project: Path, found: dict, document: dict, subject: str) -> "dict | None":
+    """The series that a correction round completes: the current one of this subject, if the round that is corrected is where some of its sounds came from.
+
+    A round made by generate correct holds only the sounds that were almost right, so what is approved in it is the rest of the series of the round it corrects, and
+    not a series of its own. Any other round makes a series that takes the place of the current one whole.
+    """
+    corrected = document.get("corrects")
+    if not corrected:
+        return None
+    family = document["family"] if document["family"].strip() else "family"
+    gone = {old for entry in found["approved"] for old in entry.get("replaces", [])}
+    for entry in reversed(found["approved"]):
+        if "series" in entry["files"] and (entry["family"], entry["subject"]) == (family, subject) and entry["id"] not in gone:
+            return entry if any(round_name == corrected for round_name, _ in members_of(entry)) else None
+    return None
+
+
+def series_so_far(project: "str | Path", document: dict) -> "dict[str, int]":
+    """For the page of a correction round: how many sounds of each series are already approved, in the round that it corrects, and so count towards the N."""
+    try:
+        found = _load(_project(project))
+    except (ApprovalError, OSError, formats.FormatError):
+        return {}
+    counts: "dict[str, int]" = {}
+    for item in document["items"]:
+        subject = item.get("subject")
+        if isinstance(subject, str) and subject not in counts and isinstance(item.get("sound"), dict) and type(item["sound"].get("series")) is int:
+            current = _completed(Path(project), found, document, subject)
+            if current:
+                counts[subject] = len(current["files"]["series"])
+    return counts
+
+
+def _plan_series(project: Path, folder: Path, document: dict, subject: str, size: int, votes_of: "list[dict]", completing: "dict | None" = None) -> dict:
+    """What an approved series is made of: the files of its members, in a folder of their own, and what is told of it. Every member must be keepable.
+
+    completing is the series of the round that is corrected: its sounds stay in the new series (copied from where they are kept), and the sounds approved now
+    join them, up to the size. The new series replaces that one, as every new series replaces the one before it, whole.
+    """
+    copies: "list[tuple[Path, str]]" = []
+    members = []
+    now = {str(vote.get("id")) for vote in votes_of}
+    for old in (completing["files"]["series"] if completing else []):
+        if old["item"] in now:  # approved again now: the new one is the one kept
+            continue
+        source = _file_in(project, old["file"])
+        name = f"series/{len(members) + 1:03d}-{old['item']}{source.suffix.lower()}"
+        copies.append((source, name))
+        members.append({"item": old["item"], "file": name, "round": old.get("round", completing["round"]), **({"origin": old["origin"]} if "origin" in old else {})})
+    if len(members) + len(votes_of) > size:
+        raise _Problem(f"a series of {size} was asked for and {len(members) + len(votes_of)} sounds would be approved ({len(members)} earlier): approve {size - len(members)} at the most")
+    first: "dict | None" = None
+    for vote in votes_of:
+        one = _plan(project, folder, document, vote)
+        first = first or one
+        if "file" not in one["files"]:
+            raise _Problem(f'"{one["id"]}" is not a sound with a file')
+        source = one["copies"][0][0]
+        name = f"series/{len(members) + 1:03d}-{one['id']}{source.suffix.lower()}"
+        copies.append((source, name))
+        members.append({"item": one["id"], "file": name, **({"origin": one["origin"]} if one["origin"] else {})})
+    assert first is not None
+    return {"id": rounds.slug(subject) or "series", "item": first["item"], "items": [member["item"] for member in members], "copies": copies, "files": {"series": members}, "origin": None, "series": size, "adopt": None}
 
 
 def _export_on_approval(project: Path, config: dict, new: "list[dict]", answer: dict) -> None:
@@ -334,9 +455,12 @@ def _entry(project: Path, target: Path, entry_id: str, document: dict, vote: dic
     where = target.relative_to(project).as_posix()
     files: dict = {}
     for name, value in plan["files"].items():
-        files[name] = [{**frame, "file": f"{where}/{frame['file']}"} for frame in value] if name == "frames" else f"{where}/{value}"
+        files[name] = [{**frame, "file": f"{where}/{frame['file']}"} for frame in value] if name in ("frames", "series") else f"{where}/{value}"
     item = plan["item"]
-    entry = {"id": entry_id, "family": document["family"] if document["family"].strip() else "family", "subject": item["subject"], "type": item["type"], "round": document["round"], "item": plan["id"], "files": files}
+    entry = {"id": entry_id, "family": document["family"] if document["family"].strip() else "family", "subject": item["subject"], "type": item["type"], "round": document["round"], "item": plan["items"][0] if "series" in files else plan["id"], "files": files}
+    if "series" in files:  # approved together: the entry says how many were asked for and which items they are
+        entry["series"] = plan["series"]
+        entry["items"] = plan["items"]
     for name in ("loop", "signals"):  # what the project says of an animation, for the export (checked in _plan)
         if name in item:
             entry[name] = item[name]
@@ -461,6 +585,8 @@ def _newer(old: Any, paths: "list[str]") -> dict:
 def _carry_one(project: Path, command: dict, allowed: "Callable[[dict], bool]", entry: dict) -> "list[str]":
     """Runs the hook for one entry and returns the paths it says it wrote."""
     files = entry["files"]
+    if "series" in files:
+        raise _Problem("this entry is a series of sounds, kept as a whole by approve store: a hook carries one file or the frames of an animation, so a series is not carried")
     if "file" in files:
         main = _file_in(project, files["file"])
     else:

@@ -16,6 +16,7 @@ you confirm.
 | `kc-review` | make a round of images, sounds, sequences or scenes, judge it in a local page, carry what was approved into the product |
 | `kc-learn` | turn repeated rejections into a proposed rule, which counts only after you confirm it in its page |
 | `kc-generate` | draw a family of images with ComfyUI from a recipe: a plan, your yes, a round to judge, the redoing of what did not pass |
+| `kc-sound` | make sounds with ComfyUI or a command of the project from a recipe: a plan, your yes, the redoing of what the checks mark, a page where you listen at one loudness, and "almost" and series of sounds |
 | `kc-fix` | correct one picture: mark what is wrong with a box or a line, then only that part is drawn again (or the code that made it is corrected), shown next to what it was |
 
 Claude Code drives it: install the plugin, open your project and ask, for
@@ -433,7 +434,7 @@ left alone. All of them are optional:
 | `duration` | the length in seconds that is asked of the generator and expected of the sound (up to 1000) |
 | `loop` | true when the sound is made to loop |
 | `loudness` | the target in LUFS (from -70 to 0) |
-| `series` | a whole number N: the variants of a subject are then a series of N that are approved together (a game plays one of them at random), instead of alternatives of which one is approved. It is recorded now; approving and exporting series come later |
+| `series` | a whole number N: the variants of a subject are then a series of N that are approved together (a game plays one of them at random), instead of alternatives of which one is approved. The page asks for them together, and they are kept as one series (see "The round of sounds"); exporting them comes later |
 
 A recipe on one of these workflows is written in version 2 of the recipe
 format. A recipe of pictures stays in version 1, and a recipe written before
@@ -701,6 +702,20 @@ stops as it always did, and the same command again looks for the job on the serv
 started, only with an empty queue, never one that has jobs of somebody else, and never while a picture of its pass is not
 had. `servers status` (and `comfy status` or `remote status` when the config has a list) shows every server in
 order: whether it answers, whether it is busy and why, its video memory, and the jobs of KeepCool in its queue.
+
+## The round of sounds
+
+`kc-sound` does for sounds what `kc-generate` does for pictures, with the same commands (`recipe check`, `generate plan`, a yes, `generate run`, `generate redo`, `review open`, `review collect`, `approve store`) and the same rules: nothing is made before a yes, a check only marks, and nothing is approved but by a person in a page.
+
+**Before listening.** The sounds that the checks marked, and those that the reviewer agent asks to redo (it cannot listen: it reads the marks and their measures), are made again with another seed, at most twice for each subject, before the page is opened. The "at_most" that a plan shows is three times its sounds, as for pictures, and what the redoing uses is inside it. For a recipe that has a command of the project, a redo is a new job of that command with a new seed.
+
+**On the page.**
+
+- *Listening copies.* When the page is opened, the audio environment measures each sound and makes a copy brought to -18 LUFS (see "Sounds: measures and listening copies"), once: they are kept in `listening/` in the folder of the round with the SHA-256 of the sound they were made from, and a sound or a target that changed is made again. The page plays the copies, so that a judgement does not depend on how loud a sound is, and says so at the top. The originals are never changed or replaced; where the audio environment is missing, or a copy cannot be fetched, the page plays the original and says that it does. A loop's copy is a WAV, because a lossy encoder adds a little silence at both ends and would make a gap at the seam.
+- *Loops.* A sound whose recipe says `loop` is played round and round with Web Audio, from a buffer decoded once and with the loop of the source node on, which has no gap at the seam (the `loop` of an audio element has one in most browsers). The button counts the passes. In a row, a loop is heard twice and the row goes on.
+- *Measures and marks.* Next to each sound: its length, its loudness and its true peak, for a voice its pitch (median and spread), and the marks of the checks with the numbers that led to them (the same `measures` that `checks.json` keeps). They are shown to be read while listening; none of them hides or blocks a sound.
+- *Almost.* On a sound it is a note ("what should be different?") and not a drawing. After the answers are collected, `python plugin/kc.py generate correct --round <voted round>` makes each such sound again with a new seed, with the same recipe, workflow or command, and adds the note to its prompt (or the words that `--prompt ITEM=WORDS` gives, in English; `--negative` adds to the negative prompt). It is the redo of the plan on a round that was seen, counted in the same "at_most", and it makes the round that corrects the voted one: only those sounds, each next to the one it replaces, which can be played.
+- *Series.* If a recipe says `series: N`, the page says how many of the subject are expected and how many are chosen, and does not let more than N be approved. `approve store` keeps the N as one entry of `registry.json` whose `files` has a `series` (a list of `{item, file}`; the entry also has `series`, `items`, and `replaces`, the ids of the series of the same subject that it replaced). A series replaces the earlier series of its subject whole, never sound by sound, and the older entry and its files stay. The one exception is a round made by `generate correct`, which holds only the sounds that were almost right: what is approved there is added to the series of the round it corrects (a member that comes from that round says its `round`), and the page of the correction counts the sounds already approved. The sound that a corrected one replaced is played at the same loudness as the new one. The registry is written in version 2 only when it has such an entry. Fewer than N approved are kept as the series they are, and the answer says so under `short`. The genre, loop, measures and provenance of an approved sound in the registry, and the export, are not done yet.
 
 ## What is where
 
