@@ -26,7 +26,7 @@ keepcool/recipes/potions.json
  "parameters": {"checkpoint": "<the file name of a checkpoint that models list shows>", "sampler": "dpmpp_2m", "scheduler": "karras"}}
 ```
 
-The workflow `text-to-image` comes with the plugin; `retouch` too. Words in English draw best. Never invent the file name of a checkpoint: take it from `models list`. A style or a subject may differ from the recipe (the narrowest wins), and the active rules of the project add their words to the prompts by themselves.
+The workflow `text-to-image` comes with the plugin; `retouch` too. Words in English draw best. Never invent the file name of a checkpoint: take it from `models list` (if that is empty, `models starter` and `models add --starter KEY` put a model in the list of the project, and it finds one that is on the disk already). The names of the subjects are what the person reads in the pages: write them in their language, and the prompts in English. A style or a subject may differ from the recipe (the narrowest wins), and the active rules of the project add their words to the prompts by themselves.
 
 ## Drawing
 
