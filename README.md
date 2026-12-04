@@ -25,12 +25,15 @@ another machine that you reach with ssh (`python plugin/kc.py remote config ...`
 KeepCool starts it there, reaches it through a tunnel, and downloads its models
 there. If that machine runs Windows, somebody must be logged in on it.
 
-## Install from a local clone
+## Install
 
 ```
-claude plugin marketplace add /path/to/this/clone
+claude plugin marketplace add KewinGit/KeepCool
 claude plugin install keepcool@keepcool
 ```
+
+From a local clone, give its folder instead:
+`claude plugin marketplace add /path/to/this/clone`.
 
 ## First use
 
