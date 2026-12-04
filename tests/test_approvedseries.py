@@ -68,15 +68,15 @@ class ASeriesIsOneEntry(Case):
         self.assertNotIn("file", series["files"])
         plain = next(entry for entry in self.registry() if entry["id"] == "sfx/step")
         self.assertEqual((plain["files"]["file"], "series" in plain), ("keepcool/approved/sfx/step/item.wav", False))
-        self.assertEqual(self.written_version(), 2)
+        self.assertEqual(self.written_version(), 3)  # the entries of sounds say what the sound is (see test_approvedsounds.py)
 
-    def test_a_sound_without_a_series_is_approved_as_before_and_the_registry_stays_version_1(self) -> None:
+    def test_a_sound_without_a_series_is_approved_as_before_and_the_registry_is_version_3(self) -> None:
         folder = self.round(series=1, count=2)
         self.vote(folder, "door-1", "door-2")
         told = self.store(folder)
         self.assertEqual(told["stored"], ["sfx/door-1", "sfx/door-2"])
         self.assertFalse(any("series" in entry["files"] for entry in self.registry()))
-        self.assertEqual(self.written_version(), 1)
+        self.assertEqual(self.written_version(), 3)
 
     def test_storing_again_changes_nothing(self) -> None:
         folder = self.round()

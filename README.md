@@ -260,6 +260,137 @@ func _fire_signals() -> void:
 The hook that carries one approved picture into the product (the `hook` of
 `keepcool.json`) is separate and stays as it is.
 
+## Exporting approved sounds
+
+`python kc.py export` exports the approved sounds of a family as well as its
+animations (same `--family`, `--all`, `--to` and the same `export` section). For each
+subject it exports the latest sound that was approved: a single sound, or, if the
+latest thing approved for the subject is a series, all its members. A family may
+have a sheet, sounds or both; one that has neither (stills) is not exported.
+
+```
+python kc.py export --project . --family sfx --to game/audio
+python kc.py export --project . --all --sound-format wav --bits 24 --target-lufs -16
+```
+
+**What the registry keeps.** When `approve store` keeps a sound, its entry in
+`registry.json` says what the round said of it, under `sound`: `genre`, `loop`
+(false unless the item says so), `measures` and `provenance`. The measures are the
+ones the page of the round made when it was opened (`listening/listening.json`:
+`duration_s`, `loudness_lufs`, `active_rms_dbfs`, `true_peak_dbfs`, and `pitch` for a
+voice), and only if they were made from this very file; a round whose page was never
+opened has none, and the entry says no measures. For a series, `sound` has the genre
+and the loop, and each member of `files.series` has its own `measures` and `provenance`.
+The registry is version 3 when an entry has a `sound`, version 2 when it has only a
+series and no `sound`, and version 1 for pictures only; files written before are read
+as they were, and picture entries do not change.
+
+**What is asked of the sounds**, in the `sounds` object of the `export` section (every
+key may be left out), and on the command line (which wins):
+
+```json
+{"export": {"to": "game/audio", "sounds": {"format": "ogg", "channels": "mono", "sample_rate": 44100, "target_lufs": -16, "true_peak_ceiling_db": -1}}}
+```
+
+| Config | Command line | Meaning |
+|---|---|---|
+| `format` | `--sound-format` | `ogg` (Vorbis, the default), `mp3` or `wav` |
+| `bits` | `--bits` | 16 (default) or 24; only for `wav` |
+| `channels` | `--channels` | `mono` (the channels averaged) or `stereo` (a mono sound copied into both); each sound keeps its own if not said |
+| `sample_rate` | `--sample-rate` | Hz, 8000 to 192000, resampled with `scipy.signal.resample_poly`; each sound keeps its own if not said. MP3 has no place for every rate: one it lacks becomes 48000 and the note of the sound says so |
+| `target_lufs` | `--target-lufs` | bring each sound to this loudness (see below); no change of loudness if not said |
+| `true_peak_ceiling_db` | `--ceiling` | the true peak the gain may not pass, default -1 dBTP; needs a target |
+
+**Where the files go.** For a family `sfx`, in the destination folder: the folder
+`sfx.sounds/` with a file for each sound (`<subject as a file name>.<ext>`; for a series
+`<subject>-1.<ext>`, `-2`, ...) and `sfx.sounds.json`, next to the sheet files of the family.
+Everything is made and checked, in memory and in a temporary folder, before the first
+file is written. A file that is there already is replaced only if an earlier export of
+the family wrote it (it is listed with its SHA-256 in `sfx.sounds.json`) and has not been
+changed since; any other file in the way stops the export, and nothing is written, the
+sheet included. A file of an earlier export that this one does not make any more (a
+subject that went from a single sound to a series, say) is removed if it is unchanged
+(the answer lists it under `removed`); other files in the folder are left alone.
+`keepcool/` is refused as a destination by its name and by where it really is, and no
+link is followed. The work on the sounds is done by the audio environment, in one call
+for the whole export; without it the sounds are not exported and the answer says to run
+`audio setup`, while the animations of the same export still are (the answer has
+`sounds_not_exported`; if there is nothing else to export, the command fails).
+
+**Loudness and the ceiling.** With a target, each sound gets one gain: the one that brings its
+integrated loudness to `target_lufs` (its active RMS in dBFS, for a sound too short for
+LUFS), and never more than the true-peak ceiling allows. There is no limiter, no
+compression and no other change to the sound. A sound that is louder than the target is
+brought down to it. If the ceiling stops the gain, the sound is stopped short of the
+target: its `loudness.limited` is true, `loudness.level` is the level it reached, and the
+answer lists it under `limited` with the target and the level reached. It is exported all
+the same, because a check only marks. The level and the true peak are measured on the
+file as written and read back, because a lossy encoder moves both a little: if the peak
+went over the ceiling the gain is lowered and the file written again, and if the level is off
+by more than 0.1 dB and the ceiling allows it, the gain is corrected once. Without a
+target nothing is changed but what the options say, and the levels in the JSON are
+those of the file as written.
+
+**Same inputs, same bytes** (on one machine and one build of libsndfile), for OGG, MP3
+and WAV, in any process. libsndfile gives each Ogg stream a random serial number, so
+KeepCool replaces the serial number of every page by one worked out from the sound and the
+options and works the page CRCs out again (CRC-32, polynomial 0x04C11DB7, no reflection,
+start 0); the file decodes as before. Another libsndfile may encode other bytes for the
+same sound, so do not compare exports across machines.
+
+**The JSON** for a game, `<family>.sounds.json`, kind `keepcool/sounds`, version 1:
+
+```json
+{
+  "format": "keepcool/sounds",
+  "version": 1,
+  "family": "sfx",
+  "folder": "sfx.sounds",
+  "encoding": {"format": "ogg", "channels": "mono", "sample_rate": 44100, "target_lufs": -16, "true_peak_ceiling_db": -1},
+  "sounds": {
+    "door": {
+      "series": true,
+      "variants": [
+        {
+          "file": "sfx.sounds/door-1.ogg",
+          "sha256": "9b1c...",
+          "format": "ogg",
+          "duration_s": 0.82,
+          "sample_rate": 44100,
+          "channels": 1,
+          "loop": false,
+          "genre": "effect",
+          "loudness": {"method": "lufs", "level": -16.02, "target": -16, "limited": false},
+          "true_peak_dbfs": -3.2,
+          "gain_db": 2.4,
+          "seed": 1234,
+          "provenance": {"version": 1, "generator": "comfyui", "...": "..."},
+          "notes": []
+        }
+      ]
+    }
+  }
+}
+```
+
+- The keys of `sounds` are the subjects as they were written, in alphabetical order. A
+  game that wants a sound picks the subject; if `series` is true it picks one of
+  `variants` at random each time, otherwise there is exactly one variant.
+- `file` is from the folder the JSON is in, with `/`. `sha256` is that of the file.
+- `duration_s`, `sample_rate`, `channels`, `loudness` and `true_peak_dbfs` are measured on the
+  exported file. `loudness.method` is `lufs` or `active-rms` (dBFS; for a sound too short
+  for LUFS); `level` is the level reached (null for silence); `target` is the target or
+  null; `limited` says the sound stopped short of it. `gain_db` is the one gain applied.
+- `loop` is what the project said of the sound (`"loop": true` in its `sound`); play it
+  round and round. MP3 adds a little silence at both ends, so a loop in MP3 has a gap
+  at its seam (the note of the variant says so): use OGG or WAV for loops.
+- `genre`, `seed` and `provenance` come from the registry (null where the sound has none,
+  for instance a registry written before they were kept). `notes` are texts, for a person.
+
+With `"on_approval": true` the sounds of a family are exported as well when one is approved;
+the approval is kept whatever the export says (`export_problem` in the answer of
+`approve store`).
+
 ## What you approve, and what that covers
 
 KeepCool has checks of its own on animations, from the frames alone: a silhouette
@@ -715,7 +846,7 @@ order: whether it answers, whether it is busy and why, its video memory, and the
 - *Loops.* A sound whose recipe says `loop` is played round and round with Web Audio, from a buffer decoded once and with the loop of the source node on, which has no gap at the seam (the `loop` of an audio element has one in most browsers). The button counts the passes. In a row, a loop is heard twice and the row goes on.
 - *Measures and marks.* Next to each sound: its length, its loudness and its true peak, for a voice its pitch (median and spread), and the marks of the checks with the numbers that led to them (the same `measures` that `checks.json` keeps). They are shown to be read while listening; none of them hides or blocks a sound.
 - *Almost.* On a sound it is a note ("what should be different?") and not a drawing. After the answers are collected, `python plugin/kc.py generate correct --round <voted round>` makes each such sound again with a new seed, with the same recipe, workflow or command, and adds the note to its prompt (or the words that `--prompt ITEM=WORDS` gives, in English; `--negative` adds to the negative prompt). It is the redo of the plan on a round that was seen, counted in the same "at_most", and it makes the round that corrects the voted one: only those sounds, each next to the one it replaces, which can be played.
-- *Series.* If a recipe says `series: N`, the page says how many of the subject are expected and how many are chosen, and does not let more than N be approved. `approve store` keeps the N as one entry of `registry.json` whose `files` has a `series` (a list of `{item, file}`; the entry also has `series`, `items`, and `replaces`, the ids of the series of the same subject that it replaced). A series replaces the earlier series of its subject whole, never sound by sound, and the older entry and its files stay. The one exception is a round made by `generate correct`, which holds only the sounds that were almost right: what is approved there is added to the series of the round it corrects (a member that comes from that round says its `round`), and the page of the correction counts the sounds already approved. The sound that a corrected one replaced is played at the same loudness as the new one. The registry is written in version 2 only when it has such an entry. Fewer than N approved are kept as the series they are, and the answer says so under `short`. The genre, loop, measures and provenance of an approved sound in the registry, and the export, are not done yet.
+- *Series.* If a recipe says `series: N`, the page says how many of the subject are expected and how many are chosen, and does not let more than N be approved. `approve store` keeps the N as one entry of `registry.json` whose `files` has a `series` (a list of `{item, file}`; the entry also has `series`, `items`, and `replaces`, the ids of the series of the same subject that it replaced). A series replaces the earlier series of its subject whole, never sound by sound, and the older entry and its files stay. The one exception is a round made by `generate correct`, which holds only the sounds that were almost right: what is approved there is added to the series of the round it corrects (a member that comes from that round says its `round`), and the page of the correction counts the sounds already approved. The sound that a corrected one replaced is played at the same loudness as the new one. Fewer than N approved are kept as the series they are, and the answer says so under `short`. What an approved sound is, and how it is exported, is under "Exporting approved sounds".
 
 ## What is where
 
@@ -732,7 +863,7 @@ order: whether it answers, whether it is busy and why, its video memory, and the
 |---|---|
 | `.claude-plugin/marketplace.json` | the marketplace that lists the plugin, so the repository installs as is |
 | `plugin/` | the plugin: manifest, skills (`kc-*`), agents, scripts and pages |
-| `plugin/audiolab/` | the audio program (sound measures, listening copies, the checks on sounds); runs in its own environment |
+| `plugin/audiolab/` | the audio program (sound measures, listening copies, the checks on sounds, the export of sounds); runs in its own environment |
 | `tests/` | automated tests |
 
 ## Requirements
@@ -753,7 +884,7 @@ The same tests, several files at the same time (three or four minutes instead of
 python -m tests.parallel
 ```
 
-The tests that run the audio program itself (`tests/test_audiolab.py`, `tests/test_soundchecks.py`) need NumPy, SciPy,
+The tests that run the audio program itself (`tests/test_audiolab.py`, `tests/test_soundchecks.py`, `tests/test_audioexport.py`) need NumPy, SciPy,
 soundfile and pyloudnorm and are skipped without them; run them with the Python of the audio environment, for example
 `python -m unittest tests.test_audiolab tests.test_soundchecks` with the interpreter that `audio status` names.
 

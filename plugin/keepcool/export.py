@@ -1,4 +1,4 @@
-"""Exports the approved animations of a family as one sheet picture and one JSON file, for the product to read.
+"""Exports the approved animations of a family as one sheet picture and one JSON file, and its approved sounds as files and one JSON, for the product to read.
 
 For each subject of a family, the latest animation that was approved (see approvals.py; stills are not exported). All of them go
 into one PNG, <family>.png, and a file of the kind "sheet" (see formats.py), <family>.json, says where every frame is:
@@ -31,6 +31,9 @@ unless the whole export is possible (every file is made and checked first), and 
 is there already is replaced only if it is the sheet of the same family from an earlier export. Frames are read with pictures.py, which reads PNG
 and GIF; a frame in another kind of file stops the export and says which.
 
+The approved sounds of the family are exported by soundexport.py in the same run, under the same rules about the folder and about files that are not KeepCool's: as sound
+files in <family>.sounds/ and one JSON, <family>.sounds.json. Nothing is written until the sheets and the sounds are all made and checked.
+
 Standard library only.
 """
 
@@ -45,7 +48,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import approvals, formats, inside, parts, pictures, rounds, sheetformats
+from . import approvals, formats, inside, parts, pictures, rounds, sheetformats, soundexport
 
 #: How many cells a row has when the project does not say.
 DEFAULT_COLUMNS = 16
@@ -66,17 +69,29 @@ class _Frame:
         self.origin = origin
 
 
-def run(project: "str | Path", families: "list[str] | None" = None, to: "str | None" = None, columns: "int | None" = None, formats_to_write: "list[str] | None" = None) -> dict:
+def run(
+    project: "str | Path",
+    families: "list[str] | None" = None,
+    to: "str | None" = None,
+    columns: "int | None" = None,
+    formats_to_write: "list[str] | None" = None,
+    sounds: "dict | None" = None,
+    home: "str | Path | None" = None,
+) -> dict:
     """Exports the families named, or all of them if families is None, and says what was written.
 
     to, columns and formats_to_write, if given, are used in place of the "export" section of keepcool.json ("formats_to_write" is the "formats"
     of the section: a list of sheetformats names, none or both of "godot" and "aseprite"; without it, and without the section's, both are written).
+    sounds, if given, changes what the "sounds" of the section says of the export of sounds (the same names: "format", "bits", "channels", "sample_rate",
+    "target_lufs", "true_peak_ceiling_db"); home is the .keepcool folder of the user, where the audio environment is looked for, if not the usual one.
     The answer is {"exported": [{"family", "image", "data", "animations", "cell", "columns"}]}, with the paths from the project, and, for
-    each format written, "godot" and "aseprite" with the path of its file, and "removed" with the paths of old descriptions that were taken away; and "skipped": [families without an approved animation] when all
-    families were asked for. ExportError if there is nothing to export or no place to put it.
+    each format written, "godot" and "aseprite" with the path of its file, and "removed" with the paths of old descriptions that were taken away; for the families that
+    have approved sounds "sounds": [{"family", "data", "folder", "subjects", "files", "limited", "removed"}] (see soundexport.py; "limited" lists the sounds that stopped short
+    of the target loudness, with the level they reached); and "skipped": [families with neither an approved animation nor a sound] when all families were asked for.
+    "sounds_not_exported" says why, when the sounds could not be exported for want of the audio environment and the animations were. ExportError if there is nothing to export or no place to put it.
 
     Everything is made and checked, the bytes of every file included, before the first file is written; a file that is there already is
-    replaced only if it is from an earlier export of the same family (the sheet, and the description for each tool alike).
+    replaced only if it is from an earlier export of the same family (the sheet, the description for each tool and each sound alike).
     """
     project = approvals._project(project)
     config = approvals._config(project)
@@ -92,10 +107,16 @@ def run(project: "str | Path", families: "list[str] | None" = None, to: "str | N
     problem = formats.export_formats_problem(wanted)
     if problem:
         raise ExportError(f"the formats to write {problem}.")
+    try:
+        wanted_sounds = soundexport.options(section.get("sounds"), sounds)
+    except soundexport.SoundExportError as error:
+        raise ExportError(str(error)) from None
     groups = _groups(approvals._load(project)["approved"])
     chosen, skipped = _choose(groups, families)
     made = []
     for name, entries in chosen:
+        if not any(_animation(entry) for entry in entries):
+            continue
         image, document = _sheet(project, name, entries, wide)
         picture_path, data_path = _target(project, folder / document["image"]), _target(project, folder / f"{name}.json")
         try:
@@ -106,6 +127,17 @@ def run(project: "str | Path", families: "list[str] | None" = None, to: "str | N
         _may_replace(project, picture_path, data_path, document, extras)
         stale = _stale(project, folder, name, document, [one for one in formats.EXPORT_FORMATS if one not in wanted])
         made.append((entries[-1]["family"], picture_path, image, data_path, content, document, extras, stale))
+    made_sounds: "list[dict]" = []
+    not_exported = None
+    try:
+        with_sounds = [(name, [entry for entry in entries if soundexport.is_sound(entry)]) for name, entries in chosen]
+        made_sounds = soundexport.make(project, folder, [(name, found) for name, found in with_sounds if found], wanted_sounds, home)
+    except soundexport.Unavailable as error:
+        if not made:  # nothing else is exported, and a command that did nothing must say so as a failure
+            raise ExportError(str(error)) from None
+        not_exported = str(error)
+    except soundexport.SoundExportError as error:
+        raise ExportError(str(error)) from None
     folder.mkdir(parents=True, exist_ok=True)
     answer: dict = {"exported": []}
     for family, picture_path, image, data_path, content, document, extras, stale in made:
@@ -127,6 +159,16 @@ def run(project: "str | Path", families: "list[str] | None" = None, to: "str | N
                 **({"removed": [path.relative_to(project).as_posix() for path in stale]} if stale else {}),
             }
         )
+    for one in made_sounds:  # the sounds, then their description, then what is old
+        for path, content in one["files"]:
+            inside.write(project, path, content)
+        inside.write(project, one["json_path"], one["content"])
+        for path in one["stale"]:
+            path.unlink()
+    if made_sounds:
+        answer["sounds"] = [one["summary"] for one in made_sounds]
+    if not_exported:
+        answer["sounds_not_exported"] = not_exported
     if families is None:
         answer["skipped"] = skipped
     return answer
@@ -220,20 +262,25 @@ def _animation(entry: dict) -> bool:
     return "frames" in entry["files"]
 
 
+def _exported(entry: dict) -> bool:
+    """Animations (as a sheet) and sounds (as files) are exported; stills are not."""
+    return _animation(entry) or soundexport.is_sound(entry)
+
+
 def _choose(groups: "dict[str, list[dict]]", families: "list[str] | None") -> "tuple[list[tuple[str, list[dict]]], list[str]]":
-    """The groups to export, each as (the name of the family, its entries), and the families that have no animation."""
+    """The groups to export, each as (the name of the family, its entries), and the families that have nothing to export."""
     if families is None:
-        chosen = [(name, entries) for name, entries in groups.items() if any(_animation(entry) for entry in entries)]
+        chosen = [(name, entries) for name, entries in groups.items() if any(_exported(entry) for entry in entries)]
         if not chosen:
-            raise ExportError("no animation is approved yet, so there is nothing to export.")
+            raise ExportError("no animation or sound is approved yet, so there is nothing to export.")
         return chosen, [name for name in groups if name not in dict(chosen)]
     chosen = []
     for family in dict.fromkeys(families):
         found = [name for name, entries in groups.items() if family == name or rounds.slug(family) == name or any(entry["family"] == family for entry in entries)]
         if not found:
             raise ExportError(f'no picture of the family "{family}" is approved.')
-        if not any(_animation(entry) for name in found for entry in groups[name]):
-            raise ExportError(f'the family "{family}" has no approved animation: only animations are exported, not stills.')
+        if not any(_exported(entry) for name in found for entry in groups[name]):
+            raise ExportError(f'the family "{family}" has no approved animation or sound: only those are exported, not stills.')
         chosen += [(name, groups[name]) for name in found if (name, groups[name]) not in chosen]
     return chosen, []
 
@@ -332,27 +379,62 @@ def _load(project: Path, entry: dict) -> "list[_Frame]":
 # From the command line
 
 
+def _number(text: "str | None", name: str, whole: bool) -> "int | float | None":
+    """A number of the command line, or None if it was not given; ExportError if it is not a number."""
+    if text is None:
+        return None
+    try:
+        return int(text) if whole else float(text)
+    except ValueError:
+        raise ExportError(f"{name} must be {'a whole number' if whole else 'a number'}, found {text!r}.") from None
+
+
+def _sound_changes(options: argparse.Namespace) -> dict:
+    """What the command line says of the export of sounds, with the names of the "sounds" of the export section; what it does not say is not here."""
+    found = {
+        "format": options.sound_format,
+        "bits": _number(options.bits, "--bits", True),
+        "channels": options.channels,
+        "sample_rate": _number(options.sample_rate, "--sample-rate", True),
+        "target_lufs": _number(options.target_lufs, "--target-lufs", False),
+        "true_peak_ceiling_db": _number(options.ceiling, "--ceiling", False),
+    }
+    return {name: value for name, value in found.items() if value is not None}
+
+
 def main(arguments: "list[str] | None" = None) -> int:
     """Exports approved animations as a sheet and its JSON, and says in JSON what was written."""
-    parser = argparse.ArgumentParser(prog="python kc.py export", description="One sheet picture and one JSON for each family of approved animations.")
+    parser = argparse.ArgumentParser(prog="python kc.py export", description="One sheet picture and one JSON for each family of approved animations, and the approved sounds of each family as files and one JSON.")
     parser.add_argument("--project", default=".", help="the folder of the project")
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--family", action="append", help="a family to export; may be repeated")
-    which.add_argument("--all", action="store_true", help="every family that has an approved animation")
+    which.add_argument("--all", action="store_true", help="every family that has an approved animation or sound")
     parser.add_argument("--to", help='the folder to write in, inside the project; "export": {"to": ...} of keepcool.json if not given')
     parser.add_argument("--columns", type=int, help='cells in a row; "export": {"columns": ...} of keepcool.json, or 16, if not given')
     parser.add_argument("--formats", help='the descriptions to write next to the sheet, from "godot" and "aseprite", separated by commas (--formats= for none); "export": {"formats": [...]} of keepcool.json, or both, if not given')
+    for flag, words in (
+        ("--sound-format", 'the format of the exported sounds, "ogg", "mp3" or "wav"; "export": {"sounds": {"format": ...}} of keepcool.json, or ogg, if not given'),
+        ("--bits", "the bit depth of a WAV, 16 or 24 (16 if not given)"),
+        ("--channels", '"mono" (the channels averaged) or "stereo" (a mono sound copied); each sound keeps its own if not given'),
+        ("--sample-rate", "the sample rate of the exported sounds, in Hz; each sound keeps its own if not given"),
+        ("--target-lufs", "bring each sound to this loudness, in LUFS (the active RMS in dBFS for a sound too short for LUFS), as far as the ceiling allows"),
+        ("--ceiling", "the true peak that the gain may not pass, in dBTP, with --target-lufs (-1 if not given)"),
+    ):
+        parser.add_argument(flag, help=words + '; "export": {"sounds": {...}} of keepcool.json if not given' if flag != "--sound-format" else words)
+    parser.add_argument("--home", help="the .keepcool folder of the user, where the audio environment is, if not the usual one")
     try:
         options = parser.parse_args(arguments)
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 2
     try:
         chosen = None if options.formats is None else [one.strip() for one in options.formats.split(",") if one.strip()]
-        answer = run(options.project, None if options.all else options.family, options.to, options.columns, chosen)
+        answer = run(options.project, None if options.all else options.family, options.to, options.columns, chosen, _sound_changes(options), options.home)
     except (OSError, formats.FormatError, approvals.ApprovalError, ExportError) as error:
         print(f"keepcool: {' '.join(str(error).split())}", file=sys.stderr)
         return 1
     print(json.dumps(answer))
+    if answer.get("sounds_not_exported"):
+        print(f"keepcool: the sounds were not exported: {answer['sounds_not_exported']}", file=sys.stderr)
     return 0
 
 

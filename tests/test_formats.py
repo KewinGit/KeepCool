@@ -36,6 +36,33 @@ SAMPLES = {
         "origin": [12, 30],
         "animations": {"walk": {"start": 0, "frames": [{"cell": 0, "ms": 100}, {"cell": 1, "ms": 100}], "loop": True, "signals": [{"frame": 1, "name": "footstep"}]}},
     },
+    "sounds": {
+        "family": "sfx",
+        "folder": "sfx.sounds",
+        "encoding": {"format": "ogg"},
+        "sounds": {
+            "door": {
+                "series": False,
+                "variants": [
+                    {
+                        "file": "sfx.sounds/door.ogg",
+                        "sha256": "ab" * 32,
+                        "format": "ogg",
+                        "duration_s": 0.5,
+                        "sample_rate": 48000,
+                        "channels": 1,
+                        "loop": False,
+                        "genre": "effect",
+                        "loudness": {"method": "lufs", "level": -16.0, "target": -16.0, "limited": False},
+                        "true_peak_dbfs": -3.0,
+                        "seed": None,
+                        "provenance": None,
+                        "notes": [],
+                    }
+                ],
+            }
+        },
+    },
     "machine": {
         "comfyui": {"url": "http://127.0.0.1:8188", "start_command": None},
         "load": {"wait_above_gpu_percent": 60, "wait_below_free_vram_mb": 2048},

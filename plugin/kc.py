@@ -15,7 +15,7 @@ COMMANDS = {
     "check": "run the checks of the rules on a round, or say which rules hold for it",
     "proposal": "open the page where a proposed rule is decided, collect what was answered",
     "approve": "keep what was approved, carry it into the product",
-    "export": "one sheet picture and one JSON for each family of approved animations",
+    "export": "one sheet picture and one JSON for each family of approved animations, and the approved sounds as files and one JSON",
     "models": "the models a project needs: what is there, downloading them, which are not needed any more",
     "learn": "what the answers say: hypotheses, rules to propose, whether a rule helps",
     "recipe": "check a recipe, plan what it would draw, list recipes, styles and workflows",

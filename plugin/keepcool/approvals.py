@@ -15,7 +15,8 @@ An animation has "frames", a list of {"file", "ms"}, in place of "file".
 A series of sounds (the recipe says "series": N) is approved together, as one entry whose "files" has a "series" in place of "file": a list of {"item", "file"}, one for
 each sound, kept in a folder of their own. The entry also says "series" (N), "items" (the ids of the sounds in the round, in its order), and "replaces", the ids of the
 entries of the same subject that this series took the place of, if there were any. A series is whole: it replaces the earlier series of its subject entirely, never
-sound by sound, and those entries and their files stay where they are, since nothing is ever deleted here. A registry that has such an entry is version 2; one without is still version 1.
+sound by sound, and those entries and their files stay where they are, since nothing is ever deleted here. A registry that has such an entry is version 2 (and 3 if the entries
+say what their sounds are, see below); one with pictures only is still version 1.
 Fewer than N approved sounds are kept as the series they are, and the answer of store() says so under "short"; more than N is refused, with a problem for the subject. "large" is a second, larger picture of
 the item, the one it was before it was reduced, which a round may name in its round.json. The id is the name of
 the family and the name of the item, with -2, -3 added to the item when that id is taken: a subject may have more
@@ -42,7 +43,11 @@ entry, and the other entries go on.
 
 An animation may also keep its parts file (files.parts, copied from the round: the export reads the points named "origin"
 from it) and the "loop" and "signals" its item carried from the project's sources.json; see export.py for what they mean.
-If keepcool.json says "export": {"on_approval": true, ...}, store() exports the families it stored animations of.
+An approved sound (an entry of type "audio") keeps what its round said of it, under "sound": {"genre", "loop", "measures", "provenance"}: the genre and the loop
+from the item's "sound", the measures of listening/listening.json of the round (only if they were made from this very file), the provenance of the item. In a series
+the entry's "sound" has the genre and the loop, and each member of "files": "series" has its own "measures" and "provenance". An entry with a "sound" makes the
+registry version 3; see formats.py.
+If keepcool.json says "export": {"on_approval": true, ...}, store() exports the families it stored animations or sounds of.
 
 Standard library only.
 """
@@ -51,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import secrets
@@ -319,7 +325,7 @@ def _plan_series(project: Path, folder: Path, document: dict, subject: str, size
         source = _file_in(project, old["file"])
         name = f"series/{len(members) + 1:03d}-{old['item']}{source.suffix.lower()}"
         copies.append((source, name))
-        members.append({"item": old["item"], "file": name, "round": old.get("round", completing["round"]), **({"origin": old["origin"]} if "origin" in old else {})})
+        members.append({"item": old["item"], "file": name, "round": old.get("round", completing["round"]), **{key: old[key] for key in ("origin", "measures", "provenance") if key in old}})
     if len(members) + len(votes_of) > size:
         raise _Problem(f"a series of {size} was asked for and {len(members) + len(votes_of)} sounds would be approved ({len(members)} earlier): approve {size - len(members)} at the most")
     first: "dict | None" = None
@@ -331,9 +337,10 @@ def _plan_series(project: Path, folder: Path, document: dict, subject: str, size
         source = one["copies"][0][0]
         name = f"series/{len(members) + 1:03d}-{one['id']}{source.suffix.lower()}"
         copies.append((source, name))
-        members.append({"item": one["id"], "file": name, **({"origin": one["origin"]} if one["origin"] else {})})
+        members.append({"item": one["id"], "file": name, **({"origin": one["origin"]} if one["origin"] else {}), **{key: one["sound"][key] for key in ("measures", "provenance") if key in one.get("sound", {})}})
     assert first is not None
-    return {"id": rounds.slug(subject) or "series", "item": first["item"], "items": [member["item"] for member in members], "copies": copies, "files": {"series": members}, "origin": None, "series": size, "adopt": None}
+    shared = {key: first["sound"][key] for key in ("genre", "loop") if key in first.get("sound", {})}  # what the sounds of one subject have in common; each member has its own measures and provenance
+    return {"id": rounds.slug(subject) or "series", "item": first["item"], "items": [member["item"] for member in members], "copies": copies, "files": {"series": members}, "origin": None, "series": size, "adopt": None, **({"sound": shared} if shared else {})}
 
 
 def _export_on_approval(project: Path, config: dict, new: "list[dict]", answer: dict) -> None:
@@ -342,7 +349,7 @@ def _export_on_approval(project: Path, config: dict, new: "list[dict]", answer: 
     What happens is told in the answer, under "export" or "export_problem": the pictures are kept whatever the export says.
     """
     wanted = config.get("export", {})
-    families = list(dict.fromkeys(entry["family"] for entry in new if "frames" in entry["files"]))
+    families = list(dict.fromkeys(entry["family"] for entry in new if "frames" in entry["files"] or entry["type"] == "audio"))
     if not wanted.get("on_approval") or not families:
         return
     from . import export  # here, not at the top: the export reads this module's registry
@@ -394,7 +401,42 @@ def _plan(project: Path, folder: Path, document: dict, vote: dict) -> dict:
     if problems:
         raise _Problem("; ".join(problems))
     origin = vote.get("origin") if isinstance(vote.get("origin"), dict) else item.get("origin")
-    return {"id": identifier, "item": item, "copies": copies, "files": files, "origin": origin, "adopt": None}
+    plan = {"id": identifier, "item": item, "copies": copies, "files": files, "origin": origin, "adopt": None}
+    if item["type"] == "audio" and "file" in files:
+        plan["sound"] = _sound_of(folder, item, copies[0][0])
+    return plan
+
+
+def _sound_of(folder: Path, item: dict, source: Path) -> dict:
+    """What the round says of a sound that is approved: its genre, whether it is a loop, its measures and where it came from (its provenance).
+
+    The genre and the loop are what the item says of itself ("sound" in round.json); the provenance is the one the item carries. The measures are the ones the page of
+    the round made when it was opened (listening/listening.json, see soundpage.py), and only if they are of this very file: a sound that was changed since is not
+    given the numbers of the one before. A round that was never opened, or opened with no audio environment, has none, and then the entry says no measures.
+    """
+    said = item.get("sound") if isinstance(item.get("sound"), dict) else {}
+    sound: dict = {}
+    if said.get("genre") in formats.GENRES:
+        sound["genre"] = said["genre"]
+    sound["loop"] = said.get("loop") is True
+    measures = _measured_in_round(folder, item["id"], source)
+    if measures:
+        sound["measures"] = measures
+    if isinstance(item.get("provenance"), dict):
+        sound["provenance"] = item["provenance"]
+    return sound
+
+
+def _measured_in_round(folder: Path, identifier: str, source: Path) -> dict:
+    """The measures that listening/listening.json of the round has for this sound, if they were made from this file; else nothing."""
+    try:
+        made = formats.read(folder / "listening" / "listening.json", "listening")["items"].get(identifier)
+        if not isinstance(made, dict) or made.get("sha256") != hashlib.sha256(source.read_bytes()).hexdigest() or not isinstance(made.get("measures"), dict):
+            return {}
+    except (OSError, formats.FormatError, AttributeError):
+        return {}
+    kept = {name: made["measures"][name] for name in formats.STORED_MEASURES if name in made["measures"]}
+    return kept if not formats.stored_measures_problems(kept, "measures") else {}
 
 
 def _in_round(folder: Path, name: Any, image: bool = False, suffix: "str | None" = None) -> Path:
@@ -461,6 +503,8 @@ def _entry(project: Path, target: Path, entry_id: str, document: dict, vote: dic
     if "series" in files:  # approved together: the entry says how many were asked for and which items they are
         entry["series"] = plan["series"]
         entry["items"] = plan["items"]
+    if plan.get("sound"):  # what a sound is, for the export; in a series each member has its own measures and provenance
+        entry["sound"] = plan["sound"]
     for name in ("loop", "signals"):  # what the project says of an animation, for the export (checked in _plan)
         if name in item:
             entry[name] = item[name]

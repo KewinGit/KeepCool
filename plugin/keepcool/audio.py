@@ -20,6 +20,9 @@ Commands (JSON out), python kc.py audio ...:
 
 The checks of KeepCool on the sounds of a round (soundchecks.py in audiolab) are run from checks.py, with check(): one call for all the sounds and all the rules.
 
+The export of approved sounds (soundexport.py) does its work, in one call for all the sounds, with export_sounds(): channels, sample rate, one gain under a true-peak ceiling, and OGG, MP3
+or WAV (audiolab/exporting.py). It has no command of its own here: it is "python kc.py export".
+
 Reading is WAV, FLAC, OGG (Vorbis or Opus) and MP3, mono or stereo, any sample rate. The same files and settings give the same answer.
 
 Standard library only here; audiolab is the part that is not.
@@ -328,6 +331,15 @@ def check(job: dict, home: "str | Path | None" = None) -> dict:
 def listening_copies(files: "list[str | dict]", out: "str | Path", settings: "dict | None" = None, home: "str | Path | None" = None) -> dict:
     """Copies of the files at one loudness, into the folder out ({"results": [...]}; see audiolab/listening.py). The originals are not touched."""
     return _call("listen", {"files": _listed(files), "out": os.path.abspath(out), "settings": settings or {}}, home)
+
+
+def export_sounds(files: "list[dict]", out: "str | Path", options: dict, settings: "dict | None" = None, home: "str | Path | None" = None) -> dict:
+    """The sounds of an export, brought to the channels, rate and loudness asked for and written into the folder out ({"results": [...]}; see audiolab/exporting.py).
+
+    options is {"format": "ogg" | "mp3" | "wav", "bits": 16 | 24, "channels": 1 | 2 | None, "rate": Hz | None, "target_lufs": LUFS | None, "true_peak_ceiling_db": dBFS}.
+    Each file is {"name", "file"}, and its name is the name of the file that is written there (without its ending). The originals are not touched. All in one run of the environment.
+    """
+    return _call("export", {"files": _listed(files), "out": os.path.abspath(out), "options": options, "settings": settings or {}}, home)
 
 
 def defaults(home: "str | Path | None" = None) -> dict:

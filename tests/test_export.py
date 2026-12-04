@@ -336,7 +336,7 @@ class Commands(Case):
     def test_nothing_approved_says_so(self) -> None:
         code, out, err = self.cli("--all", "--to", "out")
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("no animation is approved", err)
+        self.assertIn("no animation or sound is approved", err)
         self.assertFalse((self.project / "out").exists())
 
     def test_a_family_of_stills_or_one_that_is_not_there_says_so(self) -> None:

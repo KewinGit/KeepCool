@@ -3,6 +3,7 @@
     python -m audiolab measure JOB.json   measures of a list of files
     python -m audiolab listen JOB.json    copies of a list of files at one loudness, into a folder
     python -m audiolab check JOB.json     the checks of KeepCool on the sounds of a round (see soundchecks.py)
+    python -m audiolab export JOB.json    sounds brought to channels, rate and loudness and written as OGG, MP3 or WAV (see exporting.py)
     python -m audiolab defaults           every setting, its default, its range and its meaning
     python -m audiolab versions           the versions of Python, NumPy, SciPy, soundfile, libsndfile and pyloudnorm that run this
 
@@ -10,6 +11,9 @@ What is printed is one JSON object on the last line of the output. A job that ca
 a file that cannot be used is told inside the answer, as its own problem, and does not end the job.
 
 A check job is the one that soundchecks.py describes; its answer is {"results": [...]}, one for each request.
+
+An export job is {"files": [{"name": ..., "file": path}], "out": folder, "options": {"format": "ogg" | "mp3" | "wav", "bits": 16 | 24, "channels": 1 | 2 | null,
+"rate": Hz | null, "target_lufs": LUFS | null, "true_peak_ceiling_db": dBFS}}; its answer is {"results": [...]} with, for each sound, the file it wrote and what was measured on it.
 
 A job is {"files": [{"name": ..., "file": path}], "settings": {...}} (see settings.py), with "pitch": true for measure (the fundamental
 frequency is looked for only if asked, because it costs more), and "out": folder for listen. The answer of measure is {"results": [...]},
@@ -50,8 +54,8 @@ def _files(job: dict) -> "list[dict]":
 
 
 def main(arguments: "list[str]") -> int:
-    if not arguments or arguments[0] not in ("measure", "listen", "check", "defaults", "versions"):
-        _say({"error": "usage: python -m audiolab measure JOB.json | listen JOB.json | check JOB.json | defaults | versions"})
+    if not arguments or arguments[0] not in ("measure", "listen", "check", "export", "defaults", "versions"):
+        _say({"error": "usage: python -m audiolab measure JOB.json | listen JOB.json | check JOB.json | export JOB.json | defaults | versions"})
         return 2
     try:
         if arguments[0] == "versions":
@@ -96,6 +100,11 @@ def main(arguments: "list[str]") -> int:
             files = _files(job)
             if arguments[0] == "measure":
                 _say({"results": measures.measure_all(files, chosen, bool(job.get("pitch")))})
+            elif arguments[0] == "export":
+                from . import exporting
+
+                _job = {**job, "files": files}
+                _say(exporting.run(_job, chosen))
             else:
                 if not isinstance(job.get("out"), str) or not job["out"]:
                     raise ValueError('a listen job needs "out", the folder for the copies')

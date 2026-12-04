@@ -623,6 +623,9 @@ def _series_files_problems(series: Any) -> list[str]:
         return ['field "files": "series" must be a list of objects, with at least one, each with an "item" and a "file" that is a path inside the project, and maybe the "round" it comes from']
     if not all("round" not in one or _has_text(one["round"]) for one in series):
         return ['field "files": the "round" of a sound of a series must be a text']
+    found = [problem for one in series for problem in _stored_sound_problems({name: one[name] for name in ("measures", "provenance") if name in one}, f'field "files": the sound {_show(one["item"])} of a series', ("measures", "provenance"))]
+    if found:
+        return found
     if len({one["item"] for one in series}) != len(series):
         return ['field "files": "series" names the same item twice']
     return []
@@ -669,6 +672,44 @@ def _files_problems(files: Any) -> list[str]:
     return problems
 
 
+#: What an approved sound keeps of what a round measured: numbers or null, and for a voice its pitch, an object of the same.
+STORED_MEASURES = ("duration_s", "loudness_lufs", "active_rms_dbfs", "true_peak_dbfs", "pitch")
+STORED_PITCH = ("median_hz", "p10_hz", "p90_hz", "voiced")
+
+
+def stored_measures_problems(measures: Any, where: str) -> list[str]:
+    """What is wrong with the measures kept for an approved sound: an object of STORED_MEASURES, each a number or null (silence has no level),
+    "pitch" an object of STORED_PITCH of the same."""
+    if not isinstance(measures, dict):
+        return [f"{where} must be an object, found {_spell(measures)}"]
+    problems = []
+    for name, value in measures.items():
+        if name not in STORED_MEASURES:
+            problems.append(f'{where}: "{name}" is not one of {", ".join(STORED_MEASURES)}')
+        elif name == "pitch":
+            if not isinstance(value, dict) or any(key not in STORED_PITCH or not (value[key] is None or _number(value[key])) for key in value):
+                problems.append(f'{where}: "pitch" must be an object with {", ".join(STORED_PITCH)}, each a number or null, found {_brief(value)}')
+        elif not (value is None or _number(value)):
+            problems.append(f'{where}: "{name}" must be a number or null, found {_show(value)}')
+    return problems
+
+
+def _stored_sound_problems(sound: Any, where: str, parts: "tuple[str, ...]") -> list[str]:
+    """What an approved sound says of itself: from "genre" (one of GENRES), "loop" (true or false), "measures" and "provenance", as far as parts allows."""
+    if not isinstance(sound, dict):
+        return [f"{where} must be an object, found {_spell(sound)}"]
+    problems = [f'{where}: "{name}" is not a field here ({", ".join(parts)})' for name in sound if name not in parts]
+    if "genre" in sound and sound["genre"] not in GENRES:
+        problems.append(f'{where}: "genre" must be one of {", ".join(GENRES)}, found {_show(sound["genre"])}')
+    if "loop" in sound and type(sound["loop"]) is not bool:
+        problems.append(f'{where}: "loop" must be true or false, found {_show(sound["loop"])}')
+    if "measures" in sound:
+        problems += stored_measures_problems(sound["measures"], f'{where}: "measures"')
+    if "provenance" in sound:
+        problems += provenance_problems(sound["provenance"], f'{where}: "provenance"')
+    return problems
+
+
 def _entry_problems(entry: dict) -> list[str]:
     problems = [f'field "{name}" is missing or is not a text' for name in ("id", "family", "subject", "type", "round", "item") if not _has_text(entry.get(name))]
     problems += _files_problems(entry["files"]) if "files" in entry else ['field "files" is missing']
@@ -682,14 +723,25 @@ def _entry_problems(entry: dict) -> list[str]:
         problems.append('fields "series", "items" and "replaces" belong to an entry whose "files" has a "series"')
     frames = entry["files"].get("frames") if isinstance(entry.get("files"), dict) else None
     problems += animation_fields_problems(entry, len(frames) if isinstance(frames, list) else None)
+    if "sound" in entry:
+        if entry.get("type") != "audio":
+            problems.append('field "sound" belongs to an entry whose "type" is "audio"')
+        else:
+            series = isinstance(entry.get("files"), dict) and "series" in entry["files"]
+            # A series is made of sounds that were measured and came from somewhere each: those are said by each member, and the entry says what they share.
+            problems += _stored_sound_problems(entry["sound"], 'field "sound"', ("genre", "loop") if series else ("genre", "loop", "measures", "provenance"))
     if entry.get("product") is not None:
         problems += _product_problems(entry["product"])
     return problems
 
 
-def _registry_needs_two(document: dict) -> bool:
-    """Version 2 of the registry is only needed by an entry that is a series of sounds."""
-    return any(isinstance(entry, dict) and isinstance(entry.get("files"), dict) and "series" in entry["files"] for entry in document.get("approved", []) if isinstance(document.get("approved"), list))
+def _registry_version(document: dict) -> int:
+    """The oldest version of the registry that can say what this one says: 3 if an entry says what its sound is (genre, loop, measures, provenance),
+    2 if one is a series of sounds, else 1. A registry of pictures is still written as version 1, so that an older KeepCool reads it."""
+    entries = [entry for entry in document.get("approved", []) if isinstance(entry, dict)] if isinstance(document.get("approved"), list) else []
+    if any("sound" in entry for entry in entries):
+        return 3
+    return 2 if any(isinstance(entry.get("files"), dict) and "series" in entry["files"] for entry in entries) else 1
 
 
 def registry_problem(document: dict) -> "str | None":
@@ -1995,8 +2047,44 @@ def animation_fields_problems(entry: dict, count: "int | None") -> list[str]:
     return problems
 
 
+#: What the export of approved sounds may be asked: the file format (OGG Vorbis, MP3 or WAV), the bits of a WAV, mono or stereo, a sample rate, and a
+#: target loudness with the true-peak ceiling that the gain may not pass (see soundexport.py). The ceiling is -1 dBTP when not said.
+SOUND_FORMATS = ("ogg", "mp3", "wav")
+SOUND_BITS = (16, 24)
+SOUND_CHANNELS = ("mono", "stereo")
+SOUND_RATES = (8000, 192000)
+DEFAULT_CEILING_DB = -1.0
+SOUND_EXPORT_KEYS = ("format", "bits", "channels", "sample_rate", "target_lufs", "true_peak_ceiling_db")
+
+
+def sound_export_problems(sounds: Any, where: str = '"export": "sounds"') -> list[str]:
+    """What is wrong with what is asked of the export of sounds (the "sounds" of the export section, and the same after the command line has changed it)."""
+    if not isinstance(sounds, dict):
+        return [f"{where} must be an object, found {_spell(sounds)}"]
+    problems = [f'{where}: "{name}" is not one of {", ".join(SOUND_EXPORT_KEYS)}' for name in sounds if name not in SOUND_EXPORT_KEYS]
+    if "format" in sounds and sounds["format"] not in SOUND_FORMATS:
+        problems.append(f'{where}: "format" must be one of {", ".join(SOUND_FORMATS)}, found {_brief(sounds["format"])}')
+    if "bits" in sounds:
+        if sounds["bits"] not in SOUND_BITS or type(sounds["bits"]) is not int:
+            problems.append(f'{where}: "bits" must be 16 or 24, found {_brief(sounds["bits"])}')
+        elif sounds.get("format", "ogg") != "wav":
+            problems.append(f'{where}: "bits" is for "format": "wav", the others are lossy and have no bit depth')
+    if "channels" in sounds and sounds["channels"] not in SOUND_CHANNELS:
+        problems.append(f'{where}: "channels" must be "mono" or "stereo", found {_brief(sounds["channels"])}')
+    if "sample_rate" in sounds and not (type(sounds["sample_rate"]) is int and SOUND_RATES[0] <= sounds["sample_rate"] <= SOUND_RATES[1]):
+        problems.append(f'{where}: "sample_rate" must be a whole number of Hz from {SOUND_RATES[0]} to {SOUND_RATES[1]}, found {_brief(sounds["sample_rate"])}')
+    if "target_lufs" in sounds and not (_number(sounds["target_lufs"]) and LOUDNESS_RANGE[0] <= sounds["target_lufs"] <= LOUDNESS_RANGE[1]):
+        problems.append(f'{where}: "target_lufs" must be a number from {LOUDNESS_RANGE[0]:g} to {LOUDNESS_RANGE[1]:g}, found {_brief(sounds["target_lufs"])}')
+    if "true_peak_ceiling_db" in sounds:
+        if not (_number(sounds["true_peak_ceiling_db"]) and -30 <= sounds["true_peak_ceiling_db"] <= 0):
+            problems.append(f'{where}: "true_peak_ceiling_db" must be a number from -30 to 0, found {_brief(sounds["true_peak_ceiling_db"])}')
+        elif "target_lufs" not in sounds:
+            problems.append(f'{where}: "true_peak_ceiling_db" limits the gain that "target_lufs" asks for, and there is no target')
+    return problems
+
+
 def _export_config_problems(export: Any) -> list[str]:
-    """The "export" section of keepcool.json: "to" (a folder inside the project), "columns", "formats" and "on_approval"."""
+    """The "export" section of keepcool.json: "to" (a folder inside the project), "columns", "formats", "sounds" and "on_approval"."""
     if not isinstance(export, dict):
         return [f'field "export" must be an object, found {_spell(export)}']
     problems = []
@@ -2011,10 +2099,12 @@ def _export_config_problems(export: Any) -> list[str]:
         problems.append(f'"export": "columns" must be a whole number from 1 to {MOST_COLUMNS}, found {_brief(export["columns"])}')
     if "formats" in export and (problem := export_formats_problem(export["formats"])):
         problems.append(f'"export": "formats" {problem}')
+    if "sounds" in export:
+        problems += sound_export_problems(export["sounds"])
     if "on_approval" in export and type(export["on_approval"]) is not bool:
         problems.append(f'"export": "on_approval" must be true or false, found {_brief(export["on_approval"])}')
     if export.get("on_approval") is True and "to" not in export:
-        problems.append('"export": "on_approval" needs a "to", the folder the sheets are written in')
+        problems.append('"export": "on_approval" needs a "to", the folder the sheets and the sounds are written in')
     return problems
 
 
@@ -2061,6 +2151,73 @@ def sheet_problem(document: dict) -> "str | None":
             problems.append(f'{where}: "signals" must be an array')
         else:
             problems += [f"{where}: {problem}" for problem in animation_fields_problems(animation, len(frames))]
+    return "; ".join(problems) or None
+
+
+def _sound_variant_problems(where: str, variant: Any) -> list[str]:
+    if not isinstance(variant, dict):
+        return [f"{where} must be an object, found {_spell(variant)}"]
+    problems = []
+    if not is_project_path(variant.get("file")):
+        problems.append(f'{where}: "file" must be a path relative to this file, found {_brief(variant.get("file"))}')
+    if not (isinstance(variant.get("sha256"), str) and _SHA.fullmatch(variant["sha256"])):
+        problems.append(f'{where}: "sha256" must be the SHA-256 of the file, 64 lowercase hexadecimal digits, found {_brief(variant.get("sha256"))}')
+    if variant.get("format") not in SOUND_FORMATS:
+        problems.append(f'{where}: "format" must be one of {", ".join(SOUND_FORMATS)}, found {_brief(variant.get("format"))}')
+    if not (_number(variant.get("duration_s")) and variant["duration_s"] > 0):
+        problems.append(f'{where}: "duration_s" must be a number of seconds above 0, found {_brief(variant.get("duration_s"))}')
+    if type(variant.get("sample_rate")) is not int or variant["sample_rate"] < 1:
+        problems.append(f'{where}: "sample_rate" must be a whole number above 0, found {_brief(variant.get("sample_rate"))}')
+    if variant.get("channels") not in (1, 2) or type(variant.get("channels")) is not int:
+        problems.append(f'{where}: "channels" must be 1 or 2, found {_brief(variant.get("channels"))}')
+    if type(variant.get("loop")) is not bool:
+        problems.append(f'{where}: "loop" must be true or false, found {_brief(variant.get("loop"))}')
+    if variant.get("genre") is not None and variant["genre"] not in GENRES:
+        problems.append(f'{where}: "genre" must be one of {", ".join(GENRES)} or null, found {_brief(variant.get("genre"))}')
+    loudness = variant.get("loudness")
+    if not isinstance(loudness, dict) or loudness.get("method") not in ("lufs", "active-rms", None) or not (loudness.get("level") is None or _number(loudness.get("level"))):
+        problems.append(f'{where}: "loudness" must be {{"method": "lufs" or "active-rms", "level": a number, "target": ..., "limited": ...}}, found {_brief(loudness)}')
+    else:
+        if not (loudness.get("target") is None or _number(loudness.get("target"))):
+            problems.append(f'{where}: the "target" of "loudness" must be a number or null, found {_brief(loudness.get("target"))}')
+        if type(loudness.get("limited")) is not bool:
+            problems.append(f'{where}: the "limited" of "loudness" must be true or false, found {_brief(loudness.get("limited"))}')
+    if not (variant.get("true_peak_dbfs") is None or _number(variant.get("true_peak_dbfs"))):
+        problems.append(f'{where}: "true_peak_dbfs" must be a number or null, found {_brief(variant.get("true_peak_dbfs"))}')
+    if not (variant.get("seed") is None or (type(variant.get("seed")) is int and 0 <= variant["seed"] <= LARGEST_SEED)):
+        problems.append(f'{where}: "seed" must be a whole number or null, found {_brief(variant.get("seed"))}')
+    if variant.get("provenance") is not None:
+        problems += provenance_problems(variant["provenance"], f'{where}: "provenance"')
+    if not (isinstance(variant.get("notes"), list) and all(isinstance(note, str) for note in variant["notes"])):
+        problems.append(f'{where}: "notes" must be a list of texts')
+    return problems
+
+
+def sounds_problem(document: dict) -> "str | None":
+    """The description of the exported sounds of a family is whole: the folder they are in, and for each subject its variants."""
+    problems = []
+    for name in ("family", "folder"):
+        if not _has_text(document.get(name)):
+            problems.append(f'field "{name}" must be a text with something in it, found {_brief(document.get(name))}')
+    if _has_text(document.get("folder")) and (not is_project_path(document["folder"]) or "/" in document["folder"] or "\\" in document["folder"]):
+        problems.append(f'field "folder" must be the name of a folder with no path, found {_brief(document["folder"])}')
+    if "encoding" in document and not isinstance(document["encoding"], dict):
+        problems.append(f'field "encoding" must be an object, found {_spell(document["encoding"])}')
+    seen: "set[str]" = set()
+    for subject, one in document["sounds"].items():
+        where = f'sound "{subject}"'
+        if not isinstance(one, dict) or type(one.get("series")) is not bool or not (isinstance(one.get("variants"), list) and one["variants"]):
+            problems.append(f'{where} must be {{"series": true or false, "variants": [at least one]}}')
+            continue
+        if not one["series"] and len(one["variants"]) != 1:
+            problems.append(f"{where} is not a series and has {len(one['variants'])} variants")
+        for position, variant in enumerate(one["variants"]):
+            problems += _sound_variant_problems(f"{where}, variant {position}", variant)
+            name = variant.get("file") if isinstance(variant, dict) else None
+            if isinstance(name, str):
+                if name.casefold() in seen:
+                    problems.append(f'{where}, variant {position}: the file {name} is the file of another variant')
+                seen.add(name.casefold())
     return "; ".join(problems) or None
 
 
@@ -2205,12 +2362,16 @@ KINDS: dict[str, Kind] = {
             check=proposal_problem,
         ),
         # keepcool/registry.json in the project: the approved images, where they come from, where they ended up.
-        # Version 2 is written only when an entry is a series of sounds approved together; a registry without one is still written as version 1.
-        Kind("registry", 2, required={"approved": "array"}, object_lists=("approved",), check=registry_problem, upgrades={1: lambda document: document}, needs_current=_registry_needs_two),
+        # Version 3 is written when an entry of a sound says what the sound is (its "sound": genre, loop, and for a single sound its measures and its provenance;
+        # a member of a series has its own measures and provenance); the version before is written for a registry that does not need it.
+        Kind("registry", 3, required={"approved": "array"}, object_lists=("approved",), check=registry_problem, upgrades={1: lambda document: document, 2: lambda document: document}, version_for=_registry_version),
         # listening/listening.json in the folder of a round of sounds: the measures and the listening copy that the page shows for each sound, kept so that they are made once.
         Kind("listening", 1, required={"items": "object"}, optional={"target": "number"}),
         # <family>.json in the folder the project exports to: the sheet picture of a family of approved animations, and where each frame and signal is in it.
         Kind("sheet", 1, required={"image": "string", "cell": "array", "columns": "integer", "origin": "array", "animations": "object"}, check=sheet_problem),
+        # <family>.sounds.json in the folder the project exports to: the approved sounds of a family, as files, with what was measured on each as written
+        # (see soundexport.py): the folder, and for each subject its variants (one, or the members of a series).
+        Kind("sounds", 1, required={"family": "string", "folder": "string", "sounds": "object"}, optional={"encoding": "object"}, check=sounds_problem),
         # keepcool/combinations.json in the project: what a person decided about each combination that changed (model files, workflow, version of
         # ComfyUI) once the pictures it drew were shown next to the approved ones: kept or rejected, when, and in which round.
         Kind("combinations", 1, required={"decisions": "array"}, object_lists=("decisions",), check=combinations_problem),
