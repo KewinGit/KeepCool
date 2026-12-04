@@ -884,6 +884,7 @@ class Plan(Case):
         self.assertIn("Comfy Desktop 1 is installed but cannot be used", said)
         self.assertIn("--start-command", said)
         self.assertIn("--address", said)
+        self.assertNotIn("..", said)  # each reason ends its own sentence once, even when it ends with advice
 
     def test_a_way_that_is_not_installed_is_not_mentioned(self) -> None:
         self.make_cli(usable=False)

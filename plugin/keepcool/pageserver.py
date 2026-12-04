@@ -773,7 +773,7 @@ def _handler_for(page: PageServer) -> type:
             kind = TYPES.get(found.suffix.lower())
             # A file is served under its one true name: not through a link, another case, a short name or a
             # trailing dot, which Windows would accept. So a page that works here works on every system.
-            if kind is None or str(found) != str(wanted) or not found.is_file() or not found.is_relative_to(page.page_dir):
+            if kind is None or str(found) != str(wanted) or not found.is_file() or not found.is_relative_to(page.page_dir) or not _written_as_on_disk(page.page_dir, found):
                 return self._json(404, {"error": "Not found."})
             self._send(200, kind, found.read_bytes())
 
@@ -799,6 +799,23 @@ def _handler_for(page: PageServer) -> type:
                 self.wfile.write(content)
 
     return Handler
+
+
+def _written_as_on_disk(root: Path, found: Path) -> bool:
+    """Whether every name from root down to found is written as its folder holds it.
+
+    On a disk that does not tell case apart, as on macOS, INDEX.HTML opens index.html, and resolve() keeps the case it was
+    given, so comparing paths does not see it. The names the folder lists do.
+    """
+    folder = root
+    for part in found.relative_to(root).parts:
+        try:
+            if part not in os.listdir(folder):
+                return False
+        except OSError:
+            return False
+        folder = folder / part
+    return True
 
 
 def _seconds(text: str) -> float:

@@ -289,13 +289,29 @@ def _began_linux(pid: int) -> "str | None":
 
 
 def _ps(arguments: "list[str]") -> str:
-    done = subprocess.run(["ps", *arguments], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False, env={**os.environ, "LC_ALL": "C"})
+    """What ps says, or nothing if it cannot be asked.
+
+    On macOS and the BSDs ps is always /bin/ps, and that one is used: a PATH without /bin (a hook, a test, a launcher that
+    cleans the environment) would otherwise leave KeepCool unable to tell its own server from another process.
+    """
+    program = "/bin/ps" if os.path.isfile("/bin/ps") else "ps"
+    try:
+        done = subprocess.run([program, *arguments], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return ""
     return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
 
 
 def _began_ps(pid: int) -> "str | None":
-    text = " ".join(_ps(["-o", "lstart=", "-p", str(pid)]).split())
-    return text or None
+    """When the process began, as ps tells it, or None if there is none or it has ended.
+
+    A process that has ended and has not been collected yet (state Z) is still listed by ps, with the moment it began: it
+    counts as gone, as on Linux. The moment is written as before, the words of lstart with single spaces.
+    """
+    fields = _ps(["-o", "stat=,lstart=", "-p", str(pid)]).split()
+    if len(fields) < 2 or fields[0].startswith("Z"):
+        return None
+    return " ".join(fields[1:])
 
 
 def parent_table() -> "dict[int, int]":
@@ -1064,7 +1080,7 @@ def _plan(config: Settings) -> "tuple[str, list[str], Path, bool, list[str]]":
         arguments, folder, how, notes = found
         if arguments is not None and folder is not None:
             return how, arguments, folder, True, notes
-        unusable.append(f"{label} is installed but cannot be used: " + "; ".join(notes) + ".")
+        unusable.append(f"{label} is installed but cannot be used: " + "; ".join(note.rstrip(".") for note in notes) + ".")
     if not unusable:
         raise ServerError(f"No ComfyUI answers at {config.address}, and KeepCool has no command to start one on this system. {asked}")
     raise ServerError(f"No ComfyUI answers at {config.address}, and no server was started. " + " ".join(unusable) + f" {asked}")

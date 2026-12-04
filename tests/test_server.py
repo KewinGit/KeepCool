@@ -1219,5 +1219,31 @@ class TheSourceOfTheCommand(unittest.TestCase):
         self.assertNotIn("shell=True", source)
 
 
+class AskingPs(unittest.TestCase):
+    """ps, which tells when a process began on macOS and the BSDs, is asked where the system keeps it."""
+
+    @unittest.skipUnless(os.path.isfile("/bin/ps"), "a system with /bin/ps")
+    def test_ps_answers_even_with_a_path_that_does_not_hold_it(self) -> None:
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            said = server._ps(["-o", "pid=", "-p", str(os.getpid())])
+        self.assertEqual(said.strip(), str(os.getpid()))
+
+    def test_a_process_that_ps_shows_as_ended_began_never(self) -> None:
+        cases = {
+            "Ss   Fri Dec  4 12:07:32 2026  ": "Fri Dec 4 12:07:32 2026",
+            "Z    Fri Dec  4 12:07:32 2026": None,  # ended, not collected yet: listed by ps, but no process
+            "Z+   Fri Dec  4 12:07:32 2026": None,
+            "": None,
+            "S": None,
+        }
+        for said, began in cases.items():
+            with self.subTest(said=said), mock.patch.object(server, "_ps", return_value=said):
+                self.assertEqual(server._began_ps(4242), began)
+
+    def test_a_ps_that_cannot_be_run_says_nothing_and_raises_nothing(self) -> None:
+        with mock.patch.object(server.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory", "ps")):
+            self.assertEqual(server._ps(["-A", "-o", "pid=,ppid="]), "")
+
+
 if __name__ == "__main__":
     unittest.main()

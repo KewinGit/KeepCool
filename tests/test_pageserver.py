@@ -1424,5 +1424,24 @@ class Ending(unittest.TestCase):
                 self.assertEqual(formats.read(page_file, "page")["state"], "cancelled")
 
 
+class NamesAsOnDisk(unittest.TestCase):
+    """A file is served only under the names its folders list, also where the disk does not tell case apart."""
+
+    def test_only_the_names_the_folders_list_are_the_names_of_a_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "art").mkdir()
+            (root / "art" / "one.png").write_bytes(b"x")
+            self.assertTrue(pageserver._written_as_on_disk(root, root / "art" / "one.png"))
+            self.assertFalse(pageserver._written_as_on_disk(root, root / "art" / "ONE.png"))
+            self.assertFalse(pageserver._written_as_on_disk(root, root / "Art" / "one.png"))
+
+    def test_a_folder_that_cannot_be_listed_holds_no_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            with mock.patch.object(pageserver.os, "listdir", side_effect=PermissionError(13, "Permission denied")):
+                self.assertFalse(pageserver._written_as_on_disk(root, root / "index.html"))
+
+
 if __name__ == "__main__":
     unittest.main()
