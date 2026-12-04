@@ -30,6 +30,8 @@ Standard library only; the audio work is the environment's.
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -43,6 +45,10 @@ DATA_SUFFIX = ".sounds.json"
 DEFAULT_FORMAT = "ogg"
 
 _CHANNELS = {"mono": 1, "stereo": 2}
+
+#: The names this export gives its files: a slug of the subject (with a number for a member of a series) and the ending of the format. A name of another form in a description is not
+#: one of ours, and in particular not the short name that Windows gives to a long one (CREAKI~1.OGG), which would be the same file as one that is written now.
+_WRITTEN_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.(?:ogg|mp3|wav)")
 
 
 class SoundExportError(ValueError):
@@ -148,7 +154,7 @@ def _ours(family: Family) -> "dict[str, str]":
     listed = {variant["file"]: variant["sha256"] for one in earlier["sounds"].values() for variant in one["variants"]}
     for name in listed:  # only what this export would have written: <family>.sounds/<name>. Anything else in a file that can be edited is not trusted with a deletion
         parts = name.split("/")
-        if len(parts) != 2 or parts[0] != family.folder_name or parts[1] in ("", ".", "..") or "\\" in parts[1]:
+        if len(parts) != 2 or parts[0] != family.folder_name or not _WRITTEN_NAME.fullmatch(parts[1]):
             raise SoundExportError(f"{family.relative(path)} lists {name}, which is not a file of {family.folder_name}/, so it is not taken for the description of an earlier export: name another folder.")
     return listed
 
@@ -178,13 +184,21 @@ def _may_write(family: Family, earlier: "dict[str, str]") -> None:
             raise SoundExportError(f"{family.relative(path)} is there already and is not a sound of an earlier export (or was changed since), so it is not replaced: name another folder.")
 
 
+def _same(a: Path, b: Path) -> bool:
+    """Whether two paths are one file on the disk, whatever names they are written with."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def _stale(family: Family, earlier: "dict[str, str]") -> "list[Path]":
     """The files an earlier export wrote and this one does not: removed, if they are still what was written."""
     now = {family.relative(one["path"]).casefold() for one in family.files}
     gone = []
     for name, digest in earlier.items():
         path = _target(family.project, family.json_path.parent / name)
-        if family.relative(path).casefold() in now or not path.is_file():
+        if family.relative(path).casefold() in now or not path.is_file() or any(_same(path, one["path"]) for one in family.files):
             continue
         try:
             if hashlib.sha256(path.read_bytes()).hexdigest() == digest:
@@ -199,8 +213,9 @@ def make(project: Path, folder: Path, groups: "list[tuple[str, list[dict]]]", wa
 
     groups are (the name of the family as a file, its entries of the registry). Each answer is {"family", "json_path", "content" (the bytes of the description), "files":
     [(path, bytes)], "stale": [paths to remove], "summary": what the answer of the export tells of it}. SoundExportError if the sounds cannot be exported (and Unavailable
-    if there is no audio environment); the project's own files are not looked at before the environment is known to be there. A file in the way is found once the sounds are made (it
-    may be what this export would write), and still before anything is written.
+    if there is no audio environment). Where the files would go is looked at first, before the environment: a link or a junction in place of <family>.sounds, or on the way to it, is refused
+    even without the environment, and nothing is written. What is in the folder is looked at once the environment is known to be there; a file in the way is found once the sounds are made
+    (it may be what this export would write), and still before anything is written.
     """
     families = [Family(project, folder, name, entries, wanted) for name, entries in groups]
     families = [family for family in families if family.files]

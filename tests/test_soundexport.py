@@ -438,6 +438,16 @@ class WhatIsSafeToDelete(Case):
         self.assertIn("not a file of sfx.sounds/", error)
         self.assertTrue((mine / "door.ogg").is_file())
 
+    def test_a_description_that_names_a_file_by_a_short_name_is_not_trusted_and_nothing_is_removed(self) -> None:
+        self.approve("sfx", "creaking door")
+        self.exported("--family", "sfx", "--to", "game/audio")
+        path = self.audio / "sfx.sounds.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["sounds"]["creaking door"]["variants"][0]["file"] = "sfx.sounds/CREAKI~1.OGG"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        self.assertIn("not a file of sfx.sounds/", self.refused("--family", "sfx", "--to", "game/audio"))
+        self.assertTrue((self.audio / "sfx.sounds" / "creaking-door.ogg").is_file())
+
     def test_a_description_that_points_at_the_sheet_or_above_the_folder_deletes_nothing(self) -> None:
         self.approve("sfx", "door")
         self.exported("--family", "sfx", "--to", "game/audio")
