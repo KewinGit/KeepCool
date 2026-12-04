@@ -83,6 +83,8 @@ ROOM_POLL_S = 2.0
 #: A job that cannot be followed (the server answered badly) is looked at again this often, this many times, before it is taken out of the queue and called failed.
 LOOK_AGAIN_S = 2.0
 MOST_LOOKS = 3
+#: How many runs in a row may find the same job neither in the queue nor in a readable history before its picture is told as lost.
+MOST_UNSURE_RUNS = 3
 
 #: How many of the latest seconds-per-picture of the earlier rounds the estimate is made from.
 SAMPLES = 30
@@ -483,6 +485,7 @@ class _Painter:
         self.jobs = {job["item"]: job for job in one["jobs"]}
         self.workflows: "dict[str, dict]" = {}
         self.version: "str | None" = None
+        self.ended: "str | None" = None  # how the history says that a job ended badly, after ended_badly
 
     def save(self) -> None:
         _put(self.root, self.state_path, "run", self.state)
@@ -503,7 +506,7 @@ class _Painter:
         except comfy.ComfyError:
             self.version = None
         items = self.one["items"]
-        todo = [each for each in items if each["state"] in ("waiting", "queued") or (each["state"] == "failed" and self.one.get("retry"))]
+        todo = [each for each in items if each["state"] in ("waiting", "queued") or (each["state"] == "failed" and self.one.get("retry") and each.get("unsure", 0) < MOST_UNSURE_RUNS)]
         for place, each in enumerate(todo):
             if each["state"] == "failed":
                 each.update(state="waiting", attempts=0)
@@ -525,7 +528,12 @@ class _Painter:
                     self.card()
                     resumed = self.send(job, each)
                 self.client.wait(each["job"])
-                self.collect(each, None if resumed else round(time.time() - each["submitted"], 2))
+                try:
+                    self.collect(each, None if resumed else round(time.time() - each["submitted"], 2))
+                except comfy.Unreachable:
+                    raise
+                except comfy.ComfyError as error:  # the job ended well and its picture cannot be had: that is the fate of this picture, not a reason to ask about the job again or to stop the others
+                    self.fail(each, str(error))
                 return
             except comfy.Failed as failure:
                 if failure.out_of_memory and not each.get("freed"):
@@ -558,23 +566,48 @@ class _Painter:
                         self.say(f"the server could not be asked about {each['item']} ({error}): looking again")
                         time.sleep(LOOK_AGAIN_S)
                         continue
-                    if not self.take_out(each, sure=not resumed):  # it may go on drawing at the server: calling it failed would draw it a second time
+                    self.ended = None
+                    if not self.take_out(each, sure=not resumed):  # it may go on drawing at the server, or have ended well: calling it failed would draw it a second time
+                        each["unsure"] = each.get("unsure", 0) + 1
+                        if each["unsure"] >= MOST_UNSURE_RUNS:
+                            self.fail(each, f"the job of this picture was found {MOST_UNSURE_RUNS} runs in a row neither in the queue of the server nor in a history that could be read ({error}), so nobody can tell whether it ended well. It is told as lost, and nothing more is sent for it, so as not to draw it twice for one yes. If the picture is still wanted, it is a new drawing (a redo) and needs a yes of its own.")
+                            return
                         self.save()
-                        raise _Stopped(f"the server could not be asked about {each['item']} ({error}), and its job could not be taken out of the queue (it may have ended well in the meantime). Run the same command again: it looks for that job first.") from None
+                        raise _Stopped(f"the server cannot say what became of the job of {each['item']} ({error}): it is not in the queue, and the history cannot be read, so it may have ended well. Nothing was drawn again for it, so as not to draw it twice for one yes. Run the same command again: it looks for that job first (after {MOST_UNSURE_RUNS} runs in a row like this, the picture is told as lost).") from None
+                    self.fail(each, self.ended or str(error))
+                    return
                 self.fail(each, str(error))
                 return
 
     def take_out(self, each: dict, sure: bool = False) -> bool:
-        """Takes the job of an item out of the queue of the server, if it is one of ours (sure: this run sent it just now). False if that could not be done for certain: a job that the server says is no longer in its queue may have ended well in the meantime, so only a job that was removed or interrupted counts as out."""
+        """Takes the job of an item out of the queue of the server, if it is one of ours (sure: this run sent it just now). True only if the job is certainly out: the server says it removed or interrupted it, or the history answers and says that it ended badly (then self.ended says how).
+
+        A job that is no longer in the queue and that no readable history speaks of may have ended well in the meantime, so it is not out: False.
+        """
         ours = sure or self.is_ours(each)
         if ours is None:
             return False
         if ours:
             try:
-                return self.client.cancel(each["job"]) in (comfy.REMOVED, comfy.INTERRUPTED)
+                done = self.client.cancel(each["job"])
             except comfy.ComfyError:
                 return False
-        return True
+            if done in (comfy.REMOVED, comfy.INTERRUPTED):
+                return True
+            if done == comfy.LEFT_ALONE:
+                return False
+        return self.ended_badly(each)
+
+    def ended_badly(self, each: dict) -> bool:
+        """Whether the history of the server answers, and says that the job of an item failed or was stopped (what it says is kept in self.ended). A job that ended well, is not there, or whose history cannot be read is not that."""
+        try:
+            self.client.wait(each["job"], timeout_s=0, poll_s=0)  # the job is not in the queue: this is one look at the history (and at the queue, once more), no waiting
+        except (comfy.Failed, comfy.Interrupted) as failure:
+            self.ended = str(failure)
+            return True
+        except comfy.ComfyError:
+            return False
+        return False
 
     def is_ours(self, each: dict) -> "bool | None":
         """Whether the server has a job with this id that this plan sent for this item: the id in a state file is not enough to touch a job. None if the queue could not be read."""
@@ -585,6 +618,7 @@ class _Painter:
         return any(there.id == each["job"] and there.ours and there.item == each["item"] for there in (*queue.running, *queue.pending))
 
     def forget_job(self, each: dict) -> None:
+        each.pop("unsure", None)
         each.pop("job", None)
         each.pop("submitted", None)
         each["state"] = "waiting"
@@ -648,6 +682,7 @@ class _Painter:
         inside.place(self.root, self.folder)
         target = self.client.download(chosen, self.folder)
         each.update(state="done", file=target.relative_to(self.folder.resolve().parent).as_posix())
+        each.pop("unsure", None)
         if seconds is not None:
             each["seconds"] = seconds
         each.pop("job", None)
@@ -814,6 +849,7 @@ def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Paint
         painter.save()
         return None
     _put(root, folder / "sources.json", "sources", {"items": entries, "plan": document["id"], "created": formats.timestamp()})
+    one.pop("replaced_round", None)  # what an earlier run of this pass replaced is not what this one does: it is told again below if this round replaces one
     try:
         made_round = _round_made(root, document, one) if resumed else None
         if made_round is None:

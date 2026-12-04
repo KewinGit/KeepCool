@@ -730,6 +730,26 @@ class Downloading(Case):
         self.assertEqual(result["state"], "downloaded")
         self.assertEqual((theirs.read_bytes(), other.read_bytes()), (BODY + b"more than the model weighs", OTHER[:3000]))
 
+    def test_a_partial_file_that_is_as_large_as_the_model_and_does_not_match_is_left_as_it_is_when_nothing_was_fetched(self) -> None:
+        self.want(self.model())
+        part = self.part_of()
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"y" * len(BODY))  # the size that this project declares, the bytes of something else: nothing is fetched, so nothing here is this call's to delete
+        (result,) = self.download(["a.safetensors"])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn(str(part), result["problem"])
+        self.assertEqual((part.read_bytes(), self.site.seen, self.place().exists()), (b"y" * len(BODY), [], False))
+
+    def test_a_partial_file_that_was_fetched_to_the_end_by_this_call_and_does_not_match_is_deleted(self) -> None:
+        self.want(self.model())
+        self.site.serve("/a.safetensors", body=OTHER)
+        part = self.part_of()
+        part.parent.mkdir(parents=True)
+        part.write_bytes(OTHER[:1000])
+        (result,) = self.download(["a.safetensors"])
+        self.assertEqual(result["state"], "failed")
+        self.assertFalse(part.exists())
+
     def test_a_model_that_declares_the_same_first_digits_has_a_partial_file_of_its_own(self) -> None:
         place = self.place()
         mine, other = "abcdef12" + "0" * 56, "abcdef12" + "1" * 56
@@ -951,6 +971,31 @@ class Unused(Case):
         models._remember_for_remote(self.home, [{"file": "one.safetensors", "folder": "checkpoints"}])
         self.assertEqual(formats.read(self.home / models.FOR_REMOTE_NOTE, "remote_models")["models"], ["checkpoints/one.safetensors"])
         self.assertTrue((self.home / (models.FOR_REMOTE_NOTE + ".damaged")).is_file())
+
+    def test_the_plain_list_that_an_earlier_version_wrote_is_read_as_the_models_kept_for_other_machines(self) -> None:
+        self.needs(self.project)
+        self.needs(self.second)
+        (self.home / models.FOR_REMOTE_NOTE).write_text(json.dumps(["unet/flux/two.gguf"]), encoding="utf-8")
+        self.assertEqual([entry["file"] for entry in self.unused()["unused"]], ["one.safetensors", "three.safetensors"])
+        models._remember_for_remote(self.home, [{"file": "one.safetensors", "folder": "checkpoints"}])
+        self.assertEqual(formats.read(self.home / models.FOR_REMOTE_NOTE, "remote_models")["models"], ["checkpoints/one.safetensors", "unet/flux/two.gguf"])
+        self.assertEqual(sorted(path.name for path in self.home.glob(models.FOR_REMOTE_NOTE + "*")), [models.FOR_REMOTE_NOTE])
+        self.assertEqual([entry["file"] for entry in self.unused()["unused"]], ["three.safetensors"])
+
+    def test_while_a_damaged_list_is_put_aside_nobody_can_tell_what_is_unused_and_a_second_one_does_not_replace_it(self) -> None:
+        self.needs(self.project)
+        self.needs(self.second)
+        note = self.home / models.FOR_REMOTE_NOTE
+        note.write_text("[\"unet/flux/two.g", encoding="utf-8")
+        models._remember_for_remote(self.home, [{"file": "one.safetensors", "folder": "checkpoints"}])
+        found = self.unused()
+        self.assertEqual((found["can_tell"], found["unused"]), (False, None))
+        self.assertIn("cannot tell", found["message"])
+        note.write_text("{not json", encoding="utf-8")
+        models._remember_for_remote(self.home, [{"file": "two.gguf", "folder": "unet/flux"}])
+        aside = self.home / (models.FOR_REMOTE_NOTE + ".damaged")
+        self.assertEqual(aside.read_text(encoding="utf-8"), "[\"unet/flux/two.g")
+        self.assertEqual(len(list(self.home.glob(models.FOR_REMOTE_NOTE + ".damaged*"))), 2)
 
     def test_what_no_project_needs_is_listed_with_where_it_is_and_what_it_weighs(self) -> None:
         self.needs(self.project, self.entry("one.safetensors", "checkpoints"))

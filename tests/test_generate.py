@@ -1012,6 +1012,20 @@ class Believing(Case):
         self.assertEqual((second["round"], second["made"], len(self.fake.history) >= 3), ("potions-01", 3, True))
         self.assertEqual(len(list((self.project / "keepcool" / "rounds").iterdir())), 1)
 
+    def test_a_round_that_replaces_nothing_does_not_say_it_replaced_the_round_of_an_earlier_run(self) -> None:
+        self.fake.explode["blue-potion-1"] = ["error", "error"]
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, _ = self.drawn()
+        self._stopped_after_the_round(made)
+        second = self.run_it(made)
+        self.assertEqual(second["replaced_round"], "potions-01")
+        self._stopped_after_the_round(made)
+        (self.project / "keepcool" / "rounds" / second["round"] / "answers.json").write_text("{}", encoding="utf-8")  # somebody has seen it: it cannot be replaced
+        third = self.run_it(made)
+        self.assertEqual(third["round"], "potions-03")
+        self.assertNotIn("replaced_round", third)
+        self.assertNotIn("replaces", self.round("potions-03"))
+
     def test_a_round_that_somebody_has_seen_is_not_replaced_and_the_new_one_is_made_beside_it(self) -> None:
         self.fake.explode["blue-potion-2"] = ["error"]
         made, _ = self.drawn()
@@ -1532,6 +1546,86 @@ class Hardening(Case):
         failing[0] = False
         second = self.run_it(made)
         self.assertEqual((len(self.fake.history), second["made"]), (1, 1))
+
+    def test_a_picture_that_ended_well_and_cannot_be_fetched_fails_at_once_with_the_true_reason_and_the_others_go_on(self) -> None:
+        real = Comfy._call
+
+        def call(client: Comfy, method: str, path: str, *arguments: object, **options: object) -> "tuple[int, bytes]":
+            if path.startswith("/view") and "red-potion-1" in path:
+                return 404, b""
+            return real(client, method, path, *arguments, **options)
+
+        with mock.patch.object(generate, "LOOK_AGAIN_S", 0.01), mock.patch.object(Comfy, "_call", call):
+            made, result = self.drawn()
+        self.assertFalse(result.get("stopped"), result)
+        self.assertEqual((result["made"], [each["item"] for each in result["failed"]]), (3, ["red-potion-1"]))
+        self.assertIn("does not give", result["failed"][0]["reason"])
+        self.assertFalse([line for line in self.said if "could not be asked" in line], self.said)
+        self.assertEqual(len(self.fake.history), 4)  # nothing was sent again
+
+    def _history_cannot_be_read(self, *names: str, only: "str | None" = None) -> "tuple[dict, list[bool]]":
+        """A plan of one picture for each name, and a server whose history cannot be read (of the job of the item only, if given) while the list says so."""
+        self.recipe(subjects=[{"name": name, "prompt": f"a {name}"} for name in names or ("red potion",)], seeds=[1])
+        failing, sent = [True], {}
+        real_get, real_submit = Comfy._get, Comfy.submit
+
+        def submit(client: Comfy, workflow: dict, **options: object) -> str:
+            sent[options["item"]] = real_submit(client, workflow, **options)
+            return sent[options["item"]]
+
+        def get(client: Comfy, path: str) -> object:
+            if failing[0] and path.startswith("/history/") and (only is None or path.rsplit("/", 1)[1] == sent.get(only)):
+                raise comfy.ComfyError("The server answered with status 500, not 200.")
+            return real_get(client, path)
+
+        for patch in (mock.patch.object(Comfy, "_get", get), mock.patch.object(Comfy, "submit", submit), mock.patch.object(generate, "LOOK_AGAIN_S", 0.01)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return self.plan(), failing
+
+    def test_a_job_that_is_not_in_the_queue_and_whose_history_cannot_be_read_stays_queued_and_is_never_drawn_twice(self) -> None:
+        made, failing = self._history_cannot_be_read()
+        for _ in range(2):
+            result = self.run_it(made)
+            self.assertTrue(result["stopped"], result)
+            self.assertEqual((self.state(made)["passes"][0]["items"][0]["state"], len(self.fake.history)), ("queued", 1))
+        self.assertTrue(any("cannot say" in line or "not be asked" in line for line in self.said), self.said)
+        failing[0] = False
+        third = self.run_it(made)
+        self.assertEqual((third["made"], len(self.fake.history)), (1, 1))
+
+    def test_a_job_that_is_found_like_that_in_three_runs_in_a_row_is_told_as_lost_and_is_not_drawn_again(self) -> None:
+        made, failing = self._history_cannot_be_read()
+        for _ in range(3):
+            self.run_it(made)
+        (item,) = self.state(made)["passes"][0]["items"]
+        self.assertEqual(item["state"], "failed")
+        self.assertIn("lost", item["reason"])
+        self.assertIn("redo", item["reason"])
+        failing[0] = False
+        again = self.run_it(made)
+        self.assertEqual((again["made"], len(self.fake.history)), (0, 1))
+
+    def test_a_job_that_is_told_as_lost_does_not_block_the_other_pictures(self) -> None:
+        made, _ = self._history_cannot_be_read("red potion", "blue potion", only="red-potion-1")
+        results = [self.run_it(made) for _ in range(3)]
+        self.assertEqual(results[0]["stopped"], True)
+        self.assertEqual((results[2]["made"], [each["item"] for each in results[2]["failed"]], len(self.fake.history)), (1, ["red-potion-1"], 2))
+
+    def test_a_job_that_is_not_in_the_queue_and_that_the_history_says_ended_badly_is_out_and_its_picture_fails(self) -> None:
+        self.fake.explode["red-potion-1"] = ["error"]
+        real, first = Comfy.wait, []
+
+        def wait(client: Comfy, job: str, *arguments: object, **options: object) -> str:
+            first.append(job) if not first else None
+            if options.get("timeout_s") is None and job == first[0]:  # the first job only, and only the waiting for it: the look at its history afterwards is real
+                raise comfy.ComfyError("The server answered with status 500, not 200.")
+            return real(client, job, *arguments, **options)
+
+        with mock.patch.object(generate, "LOOK_AGAIN_S", 0.01), mock.patch.object(Comfy, "wait", wait):
+            result = self.run_it(self.plan())
+        self.assertFalse(result.get("stopped"), result)
+        self.assertEqual(len(self.fake.history), 4)
 
     def test_a_job_that_is_not_ours_is_not_taken_out_of_the_queue_when_the_run_is_stopped(self) -> None:
         made = self.plan()

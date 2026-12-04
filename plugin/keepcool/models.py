@@ -479,9 +479,12 @@ def _download_one(model: _Model, models_folder: Path, home: Path) -> dict:
             free = shutil.disk_usage(place.parent).free
             if free < wanted - have:
                 raise ModelsError(f"{label}: not enough room: {_size(wanted - have)} more are needed in {place.parent} and {_size(free)} are free.")
-            if have < wanted:
+            fetched = have < wanted
+            if fetched:
                 _fetch(model.entry["url"], part, have, wanted, label)
             sha = _fingerprint(part, label)
+            if sha != declared and not fetched:  # not deleted: this call put no byte in it, and its name comes from a public fingerprint, so another project that declares exactly its size must not be able to destroy it
+                raise ModelsError(f"{label}: the partial file {part} is as large as the {wanted} bytes declared for this model but its fingerprint is {sha}, not the declared {declared}, so nothing was put in place and the file was left as it is. If it is not wanted, delete it by hand and ask again.")
             if sha != declared:
                 _discard(part)
                 raise ModelsError(
@@ -739,10 +742,26 @@ FOR_REMOTE_NOTE = "models-for-remote.json"
 def _remembered_for_remote(home: Path) -> "set[str]":
     """The models kept for projects of other machines, as _norm names. A missing file is none; a file that is damaged is a FormatError, and nobody can tell then which models are kept."""
     try:
-        found = formats.read(home / FOR_REMOTE_NOTE, "remote_models")
+        names = _note_models(home / FOR_REMOTE_NOTE)
     except FileNotFoundError:
         return set()
-    return {_norm(one) for one in found["models"]}
+    if sorted(home.glob(FOR_REMOTE_NOTE + ".damaged*")):
+        raise formats.FormatError(f"{home / (FOR_REMOTE_NOTE + '.damaged')}: an earlier list of models kept for other machines was found damaged and put aside; what it named is not known.")
+    return {_norm(one) for one in names}
+
+
+def _note_models(path: Path) -> "list[str]":
+    """The models of the list kept for other machines: the file of its own kind, or the plain list of names that the first version wrote (read as the models, not as damage). FileNotFoundError if there is none, FormatError if it is damaged."""
+    try:
+        return formats.read(path, "remote_models")["models"]
+    except formats.FormatError:
+        try:
+            plain = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            raise formats.FormatError(f"{path}: cannot be read.") from None
+        if isinstance(plain, list) and all(isinstance(one, str) and one.strip() for one in plain) and len(set(plain)) == len(plain):
+            return plain
+        raise
 
 
 def _remember_for_remote(home: Path, downloaded: "list[dict]") -> None:
@@ -752,12 +771,16 @@ def _remember_for_remote(home: Path, downloaded: "list[dict]") -> None:
     path = home / FOR_REMOTE_NOTE
     with locks.alone(path):
         try:
-            before = formats.read(path, "remote_models")["models"]
+            before = _note_models(path)
         except FileNotFoundError:
             before = []
-        except formats.FormatError:  # a damaged note is not trusted, and not thrown away: what it said cannot be known, so it is put aside and a new one begins
+        except formats.FormatError:  # a damaged note is not trusted, and not thrown away: what it said cannot be known, so it is put aside (never over one that is already there) and a new one begins
             before = []
+            number = 0
             aside = path.with_name(path.name + ".damaged")
+            while aside.exists():
+                number += 1
+                aside = path.with_name(f"{path.name}.damaged.{number}")
             with contextlib.suppress(OSError):
                 os.replace(path, aside)
         names = {f"{entry['folder']}/{entry['file']}" for entry in downloaded}

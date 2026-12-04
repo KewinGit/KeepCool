@@ -461,14 +461,34 @@ def _seeds(seeds: Any) -> "list[int]":
     return list(range(seeds["from"], seeds["from"] + seeds["count"])) if isinstance(seeds, dict) else list(seeds)
 
 
-def _item_id(subject: str, seed: int) -> str:
+def _item_id(subject: str, seed: int, whole: bool = False) -> str:
+    """The id of the picture of a subject with a seed: the slug and the seed, and for a name too long for that (an id is 60 at most, and the seed must not be what is cut) the slug cut short, a hash of the slug, and the seed.
+
+    These are the ids that plans have always had, and a plan that was interrupted goes on with them. whole: the hash is of the whole name instead
+    of the slug, for a long name whose slug is the one of another long name of the same recipe (see _whole_names).
+    """
     tail = f"-{seed}"
     name = rounds.slug(subject)
     if len(name) + len(tail) <= 60:
         return name + tail
-    # An id is kept whole by rounds.slug, which stops at 60, so the seed must not be what is cut. Two long names that differ only after the cut would get the same id: a short hash of the whole name (not of the slug, which is cut already) tells them apart.
-    mark = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:6]
+    mark = hashlib.sha256((subject if whole else name).encode("utf-8")).hexdigest()[:6]
     return name[: 60 - len(tail) - len(mark) - 1].strip("-") + "-" + mark + tail
+
+
+def _whole_names(document: dict) -> "set[str]":
+    """The long names of a recipe whose ids are made from the whole name: a name that is cut by the slug, and whose slug is that of a name before it, which is different.
+
+    The first of such names keeps the ids that it had before (a plan interrupted earlier must go on), the others are told apart by a hash of the whole name.
+    A name that fits in an id is never in it: two of them with the same slug are a problem (see _subject_ids).
+    """
+    first: "dict[str, str]" = {}
+    found: "set[str]" = set()
+    for subject in document["subjects"]:
+        name = subject["name"]
+        slug = rounds.slug(name)
+        if first.setdefault(slug, name) != name and all(len(slug) + len(f"-{seed}") > 60 for seed in _seeds(subject.get("seeds", document.get("seeds")))):
+            found.add(name)
+    return found
 
 
 class _Work:
@@ -600,7 +620,7 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     for seed in seeds:
         jobs.append(
             {
-                "item": _item_id(subject["name"], seed),
+                "item": _item_id(subject["name"], seed, subject["name"] in _whole_names(document)),
                 "subject": subject["name"],
                 "seed": seed,
                 "style": style_name,
@@ -643,12 +663,15 @@ def _more_pictures(filled: dict, name: str) -> "list[str]":
 def _subject_ids(document: dict) -> "list[str]":
     """The problems of the ids: a subject whose name has no letters or digits, and two subjects that make the same ids."""
     problems, slugs = [], {}
+    whole = _whole_names(document)
     for subject in document["subjects"]:
         slug = rounds.slug(subject["name"])
         if not slug:
             problems.append(f'the subject {formats._show(subject["name"])} has no letters or digits in its name, so it has no id')
         slugs.setdefault(slug, []).append(subject["name"])
-    problems += [f'the subjects {" and ".join(formats._show(each) for each in names)} make the same ids ("{slug}-<seed>")' for slug, names in slugs.items() if slug and len(names) > 1]
+    for slug, names in slugs.items():
+        if slug and len(names) > 1 and (len(set(names)) < len(names) or any(name not in whole for name in names[1:])):
+            problems.append(f'the subjects {" and ".join(formats._show(each) for each in names)} make the same ids ("{slug}-<seed>")')
     return problems
 
 

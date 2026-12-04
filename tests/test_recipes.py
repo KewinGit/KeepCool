@@ -1052,13 +1052,41 @@ class CommandLine(Case):
 
 
 class ItemIds(unittest.TestCase):
-    def test_two_long_names_that_differ_only_after_the_cut_get_different_ids(self) -> None:
-        shared = "a very long name of a subject that goes on and on and on, far past the sixty characters of an id, "
-        first, second = recipes._item_id(shared + "with a red hat", 7), recipes._item_id(shared + "with a blue hat", 7)
+    SHARED = "a very long name of a subject that goes on and on and on, far past the sixty characters of an id, "
+
+    def document(self, *names: str, seeds: "list[int] | None" = None) -> dict:
+        return {"seeds": seeds or [7], "subjects": [{"name": name, "prompt": "p"} for name in names]}
+
+    def ids(self, document: dict) -> "list[str]":
+        whole = recipes._whole_names(document)
+        return [recipes._item_id(subject["name"], seed, subject["name"] in whole) for subject in document["subjects"] for seed in recipes._seeds(document["seeds"])]
+
+    def test_two_long_names_that_differ_only_after_the_cut_get_different_ids_and_the_first_keeps_the_id_it_always_had(self) -> None:
+        document = self.document(self.SHARED + "with a red hat", self.SHARED + "with a blue hat")
+        first, second = self.ids(document)
+        self.assertEqual(recipes._subject_ids(document), [])
         self.assertNotEqual(first, second)
         for one in (first, second):
             self.assertLessEqual(len(one), 60)
             self.assertTrue(one.endswith("-7"))
+        self.assertEqual(first, recipes._item_id(self.SHARED + "with a red hat", 7))
+        self.assertEqual(second.split("-")[-2], hashlib.sha256((self.SHARED + "with a blue hat").encode("utf-8")).hexdigest()[:6])
+
+    def test_the_ids_of_a_long_name_are_the_same_as_those_of_the_versions_before(self) -> None:
+        name = "the very long name of a potion that is red and round and shines in the dark of the cave one"
+        slug = rounds.slug(name)
+        mark = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:6]
+        self.assertEqual(recipes._item_id(name, 1), slug[: 60 - 2 - len(mark) - 1].strip("-") + "-" + mark + "-1")
+        self.assertEqual(recipes._item_id("Red Potion", 3), "red-potion-3")
+
+    def test_two_short_names_with_the_same_slug_or_the_same_name_twice_are_still_a_problem(self) -> None:
+        for names in (("Red Potion", "red potion"), ("Red Potion", "Red Potion"), (self.SHARED + "a", self.SHARED + "b", self.SHARED + "b")):
+            with self.subTest(names=names):
+                self.assertEqual(len(recipes._subject_ids(self.document(*names))), 1)
+
+    def test_two_long_names_that_are_cut_for_some_seeds_only_are_a_problem(self) -> None:
+        # the slug is 58 long: the id fits with a one digit seed and is cut with a two digit one, so the whole name cannot tell the two apart for both
+        self.assertEqual(len(recipes._subject_ids(self.document("A" * 58, "a" * 58, seeds=[1, 10]))), 1)
 
     def test_a_short_name_is_its_slug_and_the_seed(self) -> None:
         self.assertEqual(recipes._item_id("Red Potion", 3), "red-potion-3")
