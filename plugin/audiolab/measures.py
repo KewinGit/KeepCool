@@ -111,16 +111,16 @@ def silences(data: np.ndarray, rate: int, settings: dict) -> dict:
 
 
 def clipping(data: np.ndarray, rate: int, settings: dict, full_scale: float = 1.0) -> dict:
-    """Samples at or above clip_threshold of full scale (full_scale is the largest value the file can hold, under 1.0 for 8 bit PCM): how many, and the longest run of consecutive ones in any channel (a run of two or more is what clipping sounds like)."""
+    """Samples at or beyond clip_threshold of full scale (full_scale is the largest value the file can hold, under 1.0 for 8 bit PCM): how many, and the longest run of consecutive ones of the same sign in any channel (a run of two or more is what clipping sounds like; a jump from the top to the bottom, as a square wave makes, ends a run)."""
     threshold = settings["clip_threshold"] * full_scale
     longest = 0
     total = 0
     for channel in range(data.shape[1]):
-        mask = np.abs(data[:, channel]) >= threshold
-        total += int(mask.sum())
-        starts, ends = runs(mask)
-        if starts.size:
-            longest = max(longest, int((ends - starts).max()))
+        for mask in (data[:, channel] >= threshold, data[:, channel] <= -threshold):
+            total += int(mask.sum())
+            starts, ends = runs(mask)
+            if starts.size:
+                longest = max(longest, int((ends - starts).max()))
     return {"threshold": settings["clip_threshold"], "clipped_samples": total, "longest_run_samples": longest, "longest_run_ms": round(longest * 1000.0 / rate, 4)}
 
 

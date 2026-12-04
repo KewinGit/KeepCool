@@ -28,7 +28,7 @@ that could not run here, see below). A check that does not come
 out does not stop the others, and run again replaces the file. A check only marks: nothing is hidden, and
 the person judges.
 
-KeepCool's own checks look at the frames of the animations of the round, as they are in it (the reduced ones, if the round was
+KeepCool's own checks on frames look at the frames of the animations of the round, as they are in it (the reduced ones, if the round was
 reduced), and are listed in ownchecks.py; what each does is in pixelart/framechecks.py. Some of them (part-disappears, part-jump,
 parts-detached, part-colour, part-flip, point-distance, in pixelart/partchecks.py) also use the parts and named points that a project
 gives for an animation (parts.py); they are never on by default, and an animation that has none, or whose parts do not fit its frames,
@@ -38,6 +38,14 @@ count as rules of every project that has not decided otherwise, so they run in a
 KeepCool of a round are run in one call into the environment of the pixel art chain (pixel.py), which is where Pillow and numpy are.
 Where that is not set up, each of them is "not run", with the problem saying why and how to set it up; it never raises. The entry has
 "keepcool:<name>" as its command. Marks come back in the same form as those of a command and go through the same checks.
+
+KeepCool's own checks on sounds (the ones whose name starts with "sound-", see ownchecks.py and audiolab/soundchecks.py) look at the sound files
+of the items of kind "audio", and hold for sounds only: a rule with no "kinds" never holds for a sound, and a rule that names kinds holds for
+the items of those kinds (and, for sounds, of the genres it lists, if it lists any: the genre is item["sound"]["genre"] in round.json, which an
+item may lack). Their starter rules are on by default too. All the checks on sounds of a round are run in one call into the audio environment
+(audio.py), which is where NumPy and SciPy are; where that is not set up they are "not run" and the problem says how to set it up (audio setup).
+A mark of a check on a sound carries "measures": the numbers that led to it (a true peak, a duration, a correlation), for the page and for the
+reviewer, who cannot listen. A sound that cannot be read is a problem of that item, in the "problem" of the entry, and the other sounds are checked.
 
     python kc.py check --round <round>            runs the checks, says what came out, exit 1 if one did not
     python kc.py check --round <round> --rules    says the active rules that hold for the round, runs nothing
@@ -57,7 +65,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import formats, inside, pixel, recipes, rounds, rules, trust
+from . import audio, formats, inside, ownchecks, pixel, recipes, rounds, rules, trust
 
 #: The longest text of a mark, in characters.
 MOST_TEXT = 300
@@ -67,6 +75,9 @@ MOST_BYTES = 5_000_000
 
 #: What the id of a rule that a project has not taken, and that is on by default, starts with (rules.defaults()).
 DEFAULT_PREFIX = "starter-"
+
+#: What the command of an entry that is a check of KeepCool on sounds starts with ("keepcool:" and the name of the check).
+KEEPCOOL_SOUNDS = "keepcool:sound-"
 
 #: How many problems of one file are told.
 MOST_PROBLEMS = 5
@@ -87,25 +98,32 @@ def _round(project: Path, name: str) -> "tuple[Path, dict]":
 def holding(project: "str | Path", round_name: str) -> "list[dict]":
     """The active rules that hold for something in the round, widest first, each with the items it holds for.
 
-    {"id", "text", "scope", "how" (prompt, check or guidance), "acts", "items": [ids], and "command" for a check}.
+    {"id", "text", "scope", "how" (prompt, check or guidance), "acts", "items": [ids], "kinds" and "genres" if the rule says them, and "command" or "keepcool" for a check}.
     """
     project = Path(project).resolve()
     _, document = _round(project, round_name)
     every = rules.with_defaults(project)
     items: "dict[str, list[str]]" = {}
     animations = {item["id"] for item in document["items"] if item.get("type") == "animation" and item.get("frames")}
+    sounds = {item["id"] for item in document["items"] if item.get("type") == "audio" and item.get("file")}
     for item in document["items"]:
         style = item.get("style") if isinstance(item.get("style"), str) else None
         subject = item.get("subject") if isinstance(item.get("subject"), str) else None
-        for rule in rules.applying(every, style=style, family=document["family"], subject=subject, drawn_by_code=False):
-            if "keepcool" in rule["acts"] and item["id"] not in animations:
-                continue  # the checks of KeepCool look at the frames of an animation
+        kind = item["type"] if item.get("type") in formats.RULE_KINDS else None
+        for rule in rules.applying(every, style=style, family=document["family"], subject=subject, drawn_by_code=False, kind=kind, genre=rules.item_genre(item)):
+            if "keepcool" in rule["acts"]:
+                looks = ownchecks.REGISTRY[rule["acts"]["keepcool"]].looks_at
+                if item["id"] not in (sounds if looks == ownchecks.SOUNDS else animations):
+                    continue  # the checks of KeepCool look at the frames of an animation, or at the file of a sound
             items.setdefault(rule["id"], []).append(item["id"])
     levels = formats.RULE_LEVELS
     held = sorted((rule for rule in every if rule["id"] in items), key=lambda rule: levels.index(rule["scope"]["level"]))
     found = []
     for rule in held:
         one = {"id": rule["id"], "text": rule["text"], "scope": rule["scope"], "how": rule["acts"]["as"], "acts": rule["acts"], "items": items[rule["id"]]}
+        for name in ("kinds", "genres"):
+            if name in rule:
+                one[name] = rule[name]
         if rule["acts"]["as"] == "check":
             if "keepcool" in rule["acts"]:
                 one["keepcool"] = rule["acts"]["keepcool"]
@@ -124,7 +142,7 @@ def run(project: "str | Path", round_name: str, allowed: "Callable[[dict], bool]
     """Runs the check of every active rule that holds for the round, and writes and returns what came out.
 
     allowed says whether a command of the project may run, as for rounds.create(). home is the .keepcool folder of the user, where the
-    environment of the pixel art chain is, for the checks of KeepCool. The result is {"round", "at", "checks": [...]}, the content of checks.json.
+    environments of the pixel art chain and of sounds are, for the checks of KeepCool. The result is {"round", "at", "checks": [...]}, the content of checks.json.
     """
     project = Path(project).resolve()
     folder, document = _round(project, round_name)
@@ -132,7 +150,10 @@ def run(project: "str | Path", round_name: str, allowed: "Callable[[dict], bool]
     declared = formats.read(path, "config").get("commands", {}) if path.is_file() else {}
     known = {item["id"]: item for item in document["items"]}
     held = [rule for rule in holding(project, round_name) if rule["how"] == "check"]
-    own = _own(project, folder, document, [rule for rule in held if "keepcool" in rule], known, home)
+    own_rules = [rule for rule in held if "keepcool" in rule]
+    on_sounds = [rule for rule in own_rules if ownchecks.REGISTRY[rule["keepcool"]].looks_at == ownchecks.SOUNDS]
+    own = _own(project, folder, document, [rule for rule in own_rules if rule not in on_sounds], known, home)
+    own.update(_own_sounds(folder, document, on_sounds, known, home))
     done = [own[rule["id"]] if "keepcool" in rule else _one(project, folder, rule, declared, known, allowed) for rule in held]
     outcome = {"round": round_name, "at": formats.timestamp(), "checks": done}
     formats.write(inside.place(project, folder / "checks.json"), "checks", outcome)
@@ -242,33 +263,103 @@ def _own(project: Path, folder: Path, document: dict, held: "list[dict]", known:
     try:
         answer = pixel.run_own_checks(job, home)
     except pixel.PixelError as error:
-        state = "not run" if not pixel.status(home)["ready"] else "failed"
-        for entry in entries.values():
-            entry["state"] = state
-            entry["problem"] = (
-                f"the checks of KeepCool on frames need the pixel art environment, which is not ready here ({error}). Set it up with: python kc.py pixel setup (it says what it would install; add --yes to do it), or python kc.py pixel use --python PATH"
-                if state == "not run"
-                else str(error)
-            )
+        _unable(
+            entries,
+            error,
+            pixel.status(home)["ready"],
+            f"the checks of KeepCool on frames need the pixel art environment, which is not ready here ({error}). Set it up with: python kc.py pixel setup (it says what it would install; add --yes to do it), or python kc.py pixel use --python PATH",
+        )
         return entries
+    _marked(held, entries, answer, missing, known, "the pixel art environment")
+    return entries
+
+
+def _unable(entries: "dict[str, dict]", error: Exception, ready: bool, how_to_set_up: str) -> None:
+    """Every check of the entries could not run: "not run" if the environment is not there, "failed" if it is and did not do the job."""
+    state = "failed" if ready else "not run"
+    for entry in entries.values():
+        entry["state"] = state
+        entry["problem"] = str(error) if ready else how_to_set_up
+
+
+def _marked(held: "list[dict]", entries: "dict[str, dict]", answer: dict, missing: "dict[str, str]", known: "dict[str, dict]", who: str) -> None:
+    """What an environment said, put into the entries of the rules it was asked about, after the same checks as the marks of a command.
+
+    missing says the items that could not be given to it, and why; those, and the ones it could not look at, are told in the problem of the entry,
+    while the marks of the other items stay.
+    """
     said = {result.get("rule"): result for result in answer.get("results", []) if isinstance(result, dict)}
     for rule in held:
         result = said.get(rule["id"])
         entry = entries[rule["id"]]
         if result is None:
-            entry["problem"] = "the pixel art environment did not answer for this rule"
+            entry["problem"] = f"{who} did not answer for this rule"
         elif result.get("problem"):
             entry["problem"] = str(result["problem"])
         else:
             marks, problem = _judge({"items": result.get("items", {})}, rule["items"], known)
             if problem is None:
                 entry["state"], entry["items"] = "done", marks
-                # The animations that could not be looked at are told, and the marks of the others stay: done, with a problem that names them.
+                # The items that could not be looked at are told, and the marks of the others stay: done, with a problem that names them.
                 unseen = {**{name: why for name, why in missing.items() if name in rule["items"]}, **{name: str(why) for name, why in (result.get("problems") or {}).items()}}
                 if unseen:
                     entry["problem"] = "; ".join(why if why.startswith(f"{name}:") else f"{name}: {why}" for name, why in unseen.items())
             else:
                 entry["problem"] = problem
+
+
+def _sounds(folder: Path, document: dict) -> "tuple[dict[str, dict], dict[str, str]]":
+    """What the checks on sounds are given of each sound of the round: its file, its subject and what the item says of its sound (genre, duration, loudness, loop).
+
+    What the item says is read defensively: a field that is missing or is not what it should be is left out. And, for each sound whose file is not a file of the round
+    any more, why: it is a problem of that item.
+    """
+    root = folder.resolve()
+    found: "dict[str, dict]" = {}
+    missing: "dict[str, str]" = {}
+    for item in document["items"]:
+        if item.get("type") != "audio":
+            continue
+        name = item.get("file")
+        path = (root / name).resolve() if formats.is_project_path(name) else None
+        if path is None or root not in path.parents or not path.is_file():
+            missing[item["id"]] = f"the sound {name} is not a file of the round, so the sound was not checked" if isinstance(name, str) else "the item has no sound file, so the sound was not checked"
+            continue
+        about = item.get("sound") if isinstance(item.get("sound"), dict) else {}
+        entry: dict = {"file": str(path), "subject": item.get("subject") if isinstance(item.get("subject"), str) else None}
+        genre = rules.item_genre(item)
+        if genre is not None:
+            entry["genre"] = genre
+        for key in ("duration", "loudness"):
+            if type(about.get(key)) in (int, float) and about[key] == about[key] and abs(about[key]) != float("inf"):
+                entry[key] = about[key]
+        if about.get("loop") is True:
+            entry["loop"] = True
+        found[item["id"]] = entry
+    return found, missing
+
+
+def _own_sounds(folder: Path, document: dict, held: "list[dict]", known: "dict[str, dict]", home: "str | Path | None") -> "dict[str, dict]":
+    """The checks of KeepCool on sounds of the rules in held, all run in one call into the audio environment: {rule id: entry}.
+
+    As _own(): whatever goes wrong is the state of the checks, never an exception.
+    """
+    entries = {rule["id"]: {"rule": rule["id"], "command": f"keepcool:{rule['keepcool']}", "state": "failed", "items": {}} for rule in held}
+    if not held:
+        return entries
+    sounds, missing = _sounds(folder, document)
+    job = {"sounds": sounds, "requests": [{"rule": rule["id"], "check": rule["keepcool"], "with": rule["acts"].get("with", {}), "items": [name for name in rule["items"] if name in sounds]} for rule in held]}
+    try:
+        answer = audio.check(job, home)
+    except audio.AudioError as error:
+        _unable(
+            entries,
+            error,
+            audio.status(home)["ready"],
+            f"the checks of KeepCool on sounds need the audio environment, which is not ready here ({error}). Set it up with: python kc.py audio setup (it says what it would install; add --yes to do it), or python kc.py audio use --python PATH",
+        )
+        return entries
+    _marked(held, entries, answer, missing, known, "the audio environment")
     return entries
 
 
@@ -319,7 +410,7 @@ def _writable(text: str) -> bool:
 
 
 def _marks(identifier: str, value: Any, item: dict, problems: "list[str]") -> "list[dict]":
-    """The marks of one item, as a list of {"text", "frame"?}; what is wrong with them is added to problems."""
+    """The marks of one item, as a list of {"text", "frame"?, "measures"?}; what is wrong with them is added to problems."""
     many = value if isinstance(value, list) else [value]
     found = []
     for one in many:
@@ -330,15 +421,22 @@ def _marks(identifier: str, value: Any, item: dict, problems: "list[str]") -> "l
             problems.append(f'"{identifier}": a text has half a character in it (a lone surrogate), which cannot be kept')
         elif len(said["text"]) > MOST_TEXT:
             problems.append(f'"{identifier}": a text has {MOST_TEXT} characters at most, and this one {len(said["text"])}')
+        elif "measures" in said and not formats.measures_ok(said["measures"]):
+            problems.append(f'"{identifier}": "measures" of a mark must be an object of at most {formats.MOST_MEASURES} numbers, texts, true, false or null')
         elif "frame" not in said:
-            found.append({"text": said["text"]})
+            found.append({"text": said["text"], **_measures_of(said)})
         else:
             frame, frames = said["frame"], item.get("frames") or []
             if type(frame) is not int or not 0 <= frame < len(frames):
                 problems.append(f'"{identifier}": the frame {json.dumps(frame)} is not one of its {len(frames)} frames (they count from 0)' if frames else f'"{identifier}": it has no frames, so no frame can be told')
             else:
-                found.append({"text": said["text"], "frame": frame})
+                found.append({"text": said["text"], "frame": frame, **_measures_of(said)})
     return found
+
+
+def _measures_of(said: dict) -> dict:
+    """{"measures": ...} if the mark says them, else nothing."""
+    return {"measures": dict(said["measures"])} if "measures" in said else {}
 
 
 # For the page
@@ -390,7 +488,7 @@ def main(arguments: "list[str] | None" = None) -> int:
         print(f"keepcool: {error}", file=sys.stderr)
         return 1
     print(json.dumps(outcome))
-    # A check on by default that could not run (the pixel art environment is not set up) is not a failure of the round: the project did not
+    # A check on by default that could not run (the pixel art or the audio environment is not set up) is not a failure of the round: the project did not
     # ask for it. One line says so. One that the project took (it is in rules.json) is a failure like any other.
     unasked = [entry for entry in outcome["checks"] if entry["state"] == "not run" and entry["rule"].startswith(DEFAULT_PREFIX)]
     bad = [entry for entry in outcome["checks"] if entry["state"] != "done" and entry not in unasked]
@@ -399,8 +497,10 @@ def main(arguments: "list[str] | None" = None) -> int:
     for entry in outcome["checks"]:
         if entry["state"] == "done" and entry.get("problem"):
             print(f"keepcool: the check of {entry['rule']} ({entry['command']}) could not look at everything: {' '.join(entry['problem'].split())}", file=sys.stderr)
-    if unasked:
-        print(f"keepcool: {len(unasked)} checks of KeepCool that are on by default did not run: the pixel-art environment is not set up (python kc.py pixel setup)", file=sys.stderr)
+    for sounds, words in ((False, "the pixel-art environment is not set up (python kc.py pixel setup)"), (True, "the audio environment is not set up (python kc.py audio setup)")):
+        here = [entry for entry in unasked if entry["command"].startswith(KEEPCOOL_SOUNDS) == sounds]
+        if here:
+            print(f"keepcool: {len(here)} checks of KeepCool that are on by default did not run: {words}", file=sys.stderr)
     return 1 if bad else 0
 
 

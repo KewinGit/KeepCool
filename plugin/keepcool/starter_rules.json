@@ -233,6 +233,78 @@
         "as": "check",
         "keepcool": "stray-pixels"
       }
+    },
+    {
+      "key": "sounds-clipping",
+      "default": true,
+      "kinds": ["audio"],
+      "text": {
+        "en": "A sound does not clip: no flat run of samples at full scale.",
+        "it": "Un suono non è saturato: nessuna lunga serie di campioni a fondo scala."
+      },
+      "defect": {
+        "en": "clipped sound",
+        "it": "suono saturato"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "sound-clipping",
+        "with": {"threshold": 0.999, "most_run_ms": 8}
+      }
+    },
+    {
+      "key": "sounds-near-silence",
+      "default": true,
+      "kinds": ["audio"],
+      "text": {
+        "en": "A sound is not silent: it rises above -60 dBFS.",
+        "it": "Un suono non è muto: supera i -60 dBFS."
+      },
+      "defect": {
+        "en": "silent sound",
+        "it": "suono muto"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "sound-near-silence",
+        "with": {"peak_db": -60}
+      }
+    },
+    {
+      "key": "sounds-dc-offset",
+      "default": true,
+      "kinds": ["audio"],
+      "text": {
+        "en": "A sound has no DC offset: its mean stays near zero.",
+        "it": "Un suono non ha offset in continua: la media resta vicina a zero."
+      },
+      "defect": {
+        "en": "DC offset",
+        "it": "offset in continua"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "sound-dc-offset",
+        "with": {"most": 0.05}
+      }
+    },
+    {
+      "key": "sounds-long-silence",
+      "default": true,
+      "kinds": ["audio"],
+      "text": {
+        "en": "A sound has no long silence inside it.",
+        "it": "Un suono non ha lunghi silenzi al suo interno."
+      },
+      "defect": {
+        "en": "long silence inside a sound",
+        "it": "lungo silenzio dentro un suono"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "sound-silences",
+        "with": {"inner_s": 5, "threshold_db": -60}
+      }
     }
   ]
 }

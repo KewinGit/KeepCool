@@ -109,9 +109,12 @@ class Kind:
     check: Callable[[dict], "str | None"] | None = None
     upgrades: dict[int, Callable[[dict], dict]] = field(default_factory=dict)
     needs_current: "Callable[[dict], bool] | None" = None  # whether a document to write uses what only the current version has; if not, the one before is written
+    version_for: "Callable[[dict], int] | None" = None  # for a kind that grew in more than one step: the oldest version that can say what a document says (it replaces needs_current)
 
     def written_version(self, document: dict) -> int:
         """The version a file of this kind is written in: the oldest that can say what the document says, so that a machine with an older KeepCool still reads it."""
+        if self.version_for is not None:
+            return self.version_for(document)
         if self.needs_current is None or self.needs_current(document):
             return self.version
         return self.version - 1
@@ -127,6 +130,18 @@ ROUND_KINDS = ("explore", "choose", "verdict")
 def _rules_need_two(document: dict) -> bool:
     """Version 2 of the rules is only needed by a rule that acts as a check of KeepCool itself."""
     return any(isinstance(rule, dict) and isinstance(rule.get("acts"), dict) and "keepcool" in rule["acts"] for rule in document.get("rules", []) if isinstance(document.get("rules"), list))
+
+
+def _rules_version(document: dict) -> int:
+    """The oldest version of the rules that can say what a document says.
+
+    3 if a rule says which kinds of item it holds for ("kinds", "genres"), else 2 if one acts as a check of KeepCool itself, else 1, so that
+    a machine with an older KeepCool still reads a file that does not use what is new.
+    """
+    rules = document.get("rules")
+    if isinstance(rules, list) and any(isinstance(rule, dict) and ("kinds" in rule or "genres" in rule) for rule in rules):
+        return 3
+    return 2 if _rules_need_two(document) else 1
 
 
 def _checks_need_two(document: dict) -> bool:
@@ -172,6 +187,12 @@ RULE_STATES = ("proposed", "active", "rejected", "retired")
 RULE_LEVELS = ("project", "style", "family", "subject")
 RULE_ACTS = ("prompt", "check", "guidance")
 RULE_ORIGINS = ("rejects", "note", "guide", "starter", "history")
+
+#: The kinds of item a rule may hold for (the types of the items of a round, see rounds.py), and the kinds that a rule with no "kinds" holds for.
+RULE_KINDS = ("image", "animation", "audio")
+PICTURE_KINDS = ("image", "animation")
+#: The genres of a sound, which a rule that holds for sounds may be limited to.
+RULE_GENRES = ("music", "effect", "voice", "ambience")
 
 #: The languages the texts of the starter rules, and the readable file of the rules, come in.
 LANGUAGES = ("en", "it")
@@ -234,6 +255,35 @@ def acts_problems(acts: Any) -> list[str]:
     return problems
 
 
+def kinds_problems(rule: Any) -> list[str]:
+    """What is wrong with the "kinds" and "genres" of a rule, which say what sort of item it holds for, and how they fit the way it acts.
+
+    A rule with neither holds for pictures and animations. "genres" go with sounds: they need "audio" among the kinds. A check of KeepCool
+    on sounds holds for sounds only, and one on frames never for sounds.
+    """
+    if not isinstance(rule, dict):
+        return []
+    problems: list[str] = []
+    for name, choices in (("kinds", RULE_KINDS), ("genres", RULE_GENRES)):
+        if name not in rule:
+            continue
+        value = rule[name]
+        if not (isinstance(value, list) and value and all(isinstance(each, str) and each in choices for each in value) and len(set(value)) == len(value)):
+            problems.append(f'field "{name}" must be a list with one or more of: {", ".join(choices)}, none twice; found {_show(value)}')
+    kinds = rule.get("kinds")
+    if not problems and "genres" in rule and not (isinstance(kinds, list) and "audio" in kinds):
+        problems.append('field "genres" goes with sounds: "kinds" must say "audio" for it')
+    acts = rule.get("acts")
+    if not problems and isinstance(acts, dict) and acts.get("as") == "check" and acts.get("keepcool") in ownchecks.REGISTRY:
+        name = acts["keepcool"]
+        if ownchecks.REGISTRY[name].looks_at == ownchecks.SOUNDS:
+            if kinds != ["audio"]:
+                problems.append(f'the check of KeepCool "{name}" looks at sounds: the rule needs "kinds": ["audio"]')
+        elif isinstance(kinds, list) and "audio" in kinds:
+            problems.append(f'the check of KeepCool "{name}" looks at the frames of animations, not at sounds: "kinds" cannot say "audio" for it')
+    return problems
+
+
 def rule_problems(rule: Any) -> list[str]:
     """Everything wrong with one rule, in words; empty if it is fine. See rules.py for what a rule is."""
     if not isinstance(rule, dict):
@@ -257,6 +307,7 @@ def rule_problems(rule: Any) -> list[str]:
         problems += check(rule[name]) if name in rule else [f'field "{name}" is missing']
     if "evidence" in rule:
         problems += _evidence_problems(rule["evidence"])
+    problems += kinds_problems(rule)
     if "created" not in rule:
         problems.append('field "created" is missing')
     elif not _is_timestamp(rule["created"]):
@@ -350,7 +401,22 @@ def _marks_problems(where: str, items: Any) -> list[str]:
                     problems.append(f'{where} "items": mark {position} of {_show(name)} needs a "text", found {_show(mark)}')
                 elif "frame" in mark and (type(mark["frame"]) is not int or mark["frame"] < 0):
                     problems.append(f'{where} "items": the "frame" of mark {position} of {_show(name)} must be a whole number from 0 up, found {_show(mark["frame"])}')
+                elif "measures" in mark and not measures_ok(mark["measures"]):
+                    problems.append(f'{where} "items": the "measures" of mark {position} of {_show(name)} must be an object of at most {MOST_MEASURES} numbers, texts, true, false or null, found {_brief(mark["measures"])}')
     return problems
+
+
+#: The most numbers that a mark may carry as the measures that led to it.
+MOST_MEASURES = 30
+
+
+def measures_ok(value: Any) -> bool:
+    """Whether the measures of a mark are what a mark may carry: a small object of plain values (numbers that are finite, texts, booleans, null)."""
+    return (
+        isinstance(value, dict)
+        and len(value) <= MOST_MEASURES
+        and all(isinstance(key, str) and (each is None or isinstance(each, (str, bool)) or (type(each) in (int, float) and math.isfinite(each))) for key, each in value.items())
+    )
 
 
 def checks_problem(document: dict) -> "str | None":
@@ -661,6 +727,7 @@ def _starter_problem(document: dict) -> "str | None":
                 continue
             found += [f'field "{name}" needs a text in "{language}"' for language in LANGUAGES if not _has_text(value.get(language))]
         found += acts_problems(rule.get("acts"))
+        found += kinds_problems(rule)
         if "default" in rule and rule["default"] is not True and rule["default"] is not False:
             found.append(f'field "default" must be true or false, found {_show(rule["default"])}')
         elif rule.get("default") and not (isinstance(rule.get("acts"), dict) and "keepcool" in rule["acts"]):
@@ -1829,7 +1896,7 @@ KINDS: dict[str, Kind] = {
         # keepcool/rules.json in the project: the only source of the rules.
         # Version 2: a rule may act as a check of KeepCool itself ({"as": "check", "keepcool": name, "with": {...}}), which a reader of version 1 would refuse.
         # A file with no such rule is still written in version 1.
-        Kind("rules", 2, required={"rules": "array"}, object_lists=("rules",), check=rules_problem, upgrades={1: lambda document: document}, needs_current=_rules_need_two),
+        Kind("rules", 3, required={"rules": "array"}, object_lists=("rules",), check=rules_problem, upgrades={1: lambda document: document, 2: lambda document: document}, version_for=_rules_version),
         # starter_rules.json in the plugin: rules for people who start a project, each with its texts in every language.
         Kind("starter", 1, required={"rules": "array"}, object_lists=("rules",), check=_starter_problem),
         # keepcool/scenes/<name>.json in the project: where an item is seen next to the graphics that exist already.

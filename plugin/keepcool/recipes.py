@@ -726,7 +726,9 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     if sound is not None and parameters.get("variant") == "turbo" and "variant" not in nodes:
         for name, value in TURBO_PARAMETERS.items():
             parameters.setdefault(name, value)
-    holding = [] if sound is not None else rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"])  # the rules are for pictures: see the top of this file
+    # A picture recipe draws still pictures: what a rule says of animations or sounds is not for it. The words of the rules do not
+    # reach a sound recipe at all yet (see the top of this file).
+    holding = [] if sound is not None else rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"], kind="image")
     prompt, given = build_words(style["prompt"] if style else None, subject["prompt"], holding, "prompt")
     negative, given_negative = build_words(style.get("negative") if style else None, subject.get("negative", ""), holding, "negative")
     by_rule: "dict[str, dict]" = {}

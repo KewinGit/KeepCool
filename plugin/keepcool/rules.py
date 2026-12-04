@@ -21,6 +21,11 @@ A rule is:
   generator; "check" runs a command that the project declares in keepcool.json ({"as": "check", "command": name}) or
   one of the checks of KeepCool itself ({"as": "check", "keepcool": name, "with": {...}}, see ownchecks.py); "guidance"
   is advice that only a reader applies.
+- "kinds" says which kinds of item the rule holds for: a list of "image", "animation" and "audio" (the types of the items of a round).
+  A rule with no "kinds" holds for pictures and animations, as every rule did before sounds, and never for a sound. "genres" ("music",
+  "effect", "voice", "ambience") limits a rule that holds for sounds to some of them: it holds for a sound whose genre is known and
+  listed, and for no other. A check of KeepCool on sounds holds for sounds only (see ownchecks.py). applying() and prompt_parts() take
+  the kind (and genre) asked for, so that what a rule says about pictures never reaches a sound, and the other way round.
 - "defect" is the short name of what the rule prevents, such as "two objects". Two rules about the same
   defect in the same place would say the same thing, so may_propose() refuses to start the second.
 - "evidence" lists the rejected items the rule comes from; "origin" says how it was thought of.
@@ -60,7 +65,10 @@ STEPS = {
 }
 
 #: What decide() may replace along with the step. The rest of a rule is its history, which only grows.
-CHANGEABLE = ("text", "scope", "acts", "defect", "evidence")
+CHANGEABLE = ("text", "scope", "acts", "defect", "evidence", "kinds", "genres")
+
+#: What a rule with no "kinds" holds for.
+PICTURES = formats.PICTURE_KINDS
 
 #: Wider scopes first, wherever rules are listed.
 _ORDER = {level: place for place, level in enumerate(formats.RULE_LEVELS)}
@@ -82,6 +90,7 @@ _WORDS = {
         "starter": "from the starter rules", "history": "from the history of the project",
         "unlisted": "Not listed:", "proposed": ("proposed", "proposed"), "rejected": ("rejected", "rejected"), "retired": ("retired", "retired"),
         "own": 'check "{}" of KeepCool',
+        "for": "for {}", "image": "images", "animation": "animations", "audio": "sounds", "genres": "genres {}",
     },
     "it": {
         "title": "Regole", "none": "Nessuna regola attiva.", "project": "Progetto", "style": "Stili", "family": "Famiglie", "subject": "Soggetti",
@@ -91,6 +100,7 @@ _WORDS = {
         "starter": "dalle regole iniziali", "history": "dalla cronologia del progetto",
         "unlisted": "Non elencate:", "proposed": ("proposta", "proposte"), "rejected": ("rifiutata", "rifiutate"), "retired": ("ritirata", "ritirate"),
         "own": 'controllo "{}" di KeepCool',
+        "for": "per {}", "image": "immagini", "animation": "animazioni", "audio": "suoni", "genres": "generi {}",
     },
 }
 
@@ -275,8 +285,12 @@ def add(
     origin: str,
     evidence: "Iterable[dict]" = (),
     state: str = "proposed",
+    kinds: "list[str] | None" = None,
+    genres: "list[str] | None" = None,
 ) -> dict:
     """Adds a rule with the next id, saves, and returns it. RulesError if it would not pass check_rule().
+
+    kinds and genres say which kinds of item and which genres of sound the rule holds for; None leaves the field out (pictures and animations).
 
     Ids go up and are never reused: the next one follows the highest there is, retired rules included,
     which stay in the file. Evidence is kept without repeats, in order. Whether the rule is worth proposing
@@ -284,7 +298,7 @@ def add(
     """
     with _alone(project):
         rules = load(project)
-        made = _make(rules, text=text, scope=scope, acts=acts, defect=defect, origin=origin, evidence=evidence, state=state)
+        made = _make(rules, text=text, scope=scope, acts=acts, defect=defect, origin=origin, evidence=evidence, state=state, kinds=kinds, genres=genres)
         _save(project, rules + [made])
     return made
 
@@ -325,6 +339,7 @@ def _make(rules: "list[dict]", *, state: str, why: "str | None" = None, extra: "
         "origin": fields["origin"],
         "created": now,
         "history": [line],
+        **{name: copy.deepcopy(fields[name]) for name in ("kinds", "genres") if fields.get(name) is not None},
         **(extra or {}),
     }
     problems = check_rule(made)
@@ -368,8 +383,8 @@ def decide(project: "str | Path", identifier: str, state: str, why: "str | None"
     """Moves a rule to a new state, writes a line in its history, saves, and returns the rule.
 
     The steps are those of STEPS: any other is refused. A rejected rule comes back to proposed only if
-    changes brings evidence it did not have. changes may also replace the text, scope, acts, defect and
-    evidence, so that a rule is reworded or widened by the same decision that confirms it. Nothing is
+    changes brings evidence it did not have. changes may also replace the text, scope, acts, defect, evidence, kinds and
+    genres, so that a rule is reworded or widened by the same decision that confirms it. Nothing is
     saved if anything is refused. What is added to the evidence of a rejected rule goes after what it had, so that
     what was said no to is remembered.
     """
@@ -440,14 +455,15 @@ def _covers(wide: dict, narrow: dict) -> bool:
     return wide["level"] == "family" and narrow["level"] == "subject" and narrow.get("family") == wide["name"]
 
 
-def may_propose(rules: "list[dict]", defect: str, scope: dict, evidence: "Iterable[dict]") -> bool:
+def may_propose(rules: "list[dict]", defect: str, scope: dict, evidence: "Iterable[dict]", kinds: "Iterable[str] | None" = None) -> bool:
     """Whether a new rule about this defect, here, with this evidence, would say something new.
 
     False if an active rule has the same defect and the same scope or a wider one (the project is wider
     than a style, a family or a subject; a family is wider than its subjects); if a proposed rule has the
     same defect and scope, which is already waiting; or if a rejected one with the same defect and scope has
     seen all this evidence already, so the person has said no to it. Retired rules never stand in the way.
-    Defects are compared ignoring case and the spaces around them.
+    Defects are compared ignoring case and the spaces around them. Only rules for the same kinds of item stand in the way: what is said about
+    sounds does not say anything about pictures (kinds None is pictures and animations, as a rule with no "kinds" is).
     """
     problems = formats.scope_problems(scope)
     if problems:
@@ -459,8 +475,9 @@ def may_propose(rules: "list[dict]", defect: str, scope: dict, evidence: "Iterab
     if any(_key(entry) is None for entry in entries):
         raise RulesError('every piece of "evidence" must be {"round": ..., "item": ...}, both texts.')
     wanted, brought = _normal(defect), {_key(entry) for entry in entries}
+    same_kinds = frozenset(kinds or PICTURES)
     for rule in rules:
-        if _normal(rule["defect"]) != wanted:
+        if _normal(rule["defect"]) != wanted or frozenset(rule.get("kinds") or PICTURES) != same_kinds:
             continue
         if rule["state"] == "active" and _covers(rule["scope"], scope):
             return False
@@ -481,8 +498,15 @@ def applying(
     family: "str | None" = None,
     subject: "str | None" = None,
     drawn_by_code: bool = False,
+    kind: "str | None" = None,
+    genre: "str | None" = None,
+    any_genre: bool = False,
 ) -> "list[dict]":
-    """The active rules that hold for a style, a family and a subject, widest first.
+    """The active rules that hold for a style, a family and a subject, and for a kind of item (and a genre of sound), widest first.
+
+    kind is "image", "animation" or "audio", as an item of a round says; None is a picture of any kind, which is what every caller that
+    draws pictures asks for, so that a rule about sounds never reaches them. genre is the genre of the sound, None if it is not known;
+    any_genre asks for the rules of every genre of sound (to show what holds for sounds in general). See holds_for().
 
     The rules of the whole project always hold. A rule of a style, a family or a subject holds when the
     name matches; a rule of a subject that names its family holds unless family says another. Within a level
@@ -491,7 +515,7 @@ def applying(
     """
     holding = []
     for rule in rules:
-        if rule["state"] != "active" or (drawn_by_code and rule["acts"]["as"] == "prompt"):
+        if rule["state"] != "active" or (drawn_by_code and rule["acts"]["as"] == "prompt") or not holds_for(rule, kind, genre, any_genre):
             continue
         scope = rule["scope"]
         level, name = scope["level"], scope.get("name")
@@ -502,14 +526,38 @@ def applying(
     return sorted(holding, key=lambda rule: _ORDER[rule["scope"]["level"]])  # sorted() is stable
 
 
-def prompt_parts(rules: "list[dict]") -> "tuple[list[str], list[str]]":
+def holds_for(rule: dict, kind: "str | None" = None, genre: "str | None" = None, any_genre: bool = False) -> bool:
+    """Whether a rule holds for this kind of item and, if it is a sound, this genre. Only the kind and the genre are looked at.
+
+    A rule with no "kinds" holds for images and animations. kind None is a picture of any kind: the rule holds if it holds for one of them.
+    A rule that lists genres holds for a sound of one of them, and for no sound of an unknown genre (genre None), unless any_genre.
+    """
+    kinds = rule.get("kinds") or PICTURES
+    if kind is None:
+        return any(each in PICTURES for each in kinds)
+    if kind not in kinds:
+        return False
+    genres = rule.get("genres")
+    return not (kind == "audio" and genres and not any_genre and genre not in genres)
+
+
+def item_genre(item: dict) -> "str | None":
+    """The genre of the sound of an item of a round (item["sound"]["genre"]), or None if it does not say or says a genre that is not known."""
+    sound = item.get("sound") if isinstance(item, dict) else None
+    genre = sound.get("genre") if isinstance(sound, dict) else None
+    return genre if isinstance(genre, str) and genre in formats.RULE_GENRES else None
+
+
+def prompt_parts(rules: "list[dict]", kind: "str | None" = None, genre: "str | None" = None) -> "tuple[list[str], list[str]]":
     """What the rules that act on the prompt add to it and to the negative prompt, without repeats, in order.
 
-    Meant for the answer of applying(); the state of a rule is not looked at here.
+    Meant for the answer of applying(); the state of a rule is not looked at here, but the kind (and genre) is, as in applying(): without
+    one, only what the rules of pictures say is taken, so that what is said about sounds is never added to the prompt of a picture, and
+    asking for "audio" takes only what is said about sounds.
     """
     added: "tuple[list[str], list[str]]" = ([], [])
     for rule in rules:
-        if rule["acts"]["as"] != "prompt":
+        if rule["acts"]["as"] != "prompt" or not holds_for(rule, kind, genre):
             continue
         for words, name in zip(added, ("prompt", "negative")):
             piece = rule["acts"].get(name, "").strip()
@@ -554,7 +602,7 @@ def readable(rules: "list[dict]", language: str) -> str:
             if level != "project":
                 name, family = place if level == "subject" else (place, "")
                 blocks.append(f"### {_escaped(name)}" + (f" ({_escaped(family)})" if family else ""))
-            blocks.append("\n".join(f"- **{_escaped(rule['text'])}** ({_how(rule, words)}; {_where(rule, words)})" for rule in groups[level][place]))
+            blocks.append("\n".join(f"- **{_escaped(rule['text'])}** ({_how(rule, words)}; {_where(rule, words)}{_for(rule, words)})" for rule in groups[level][place]))
     counts = [
         f"{number} {words[state][0 if number == 1 else 1]}"
         for state in ("proposed", "rejected", "retired")
@@ -573,6 +621,14 @@ def _how(rule: dict, words: dict) -> str:
         return words["guidance"]
     both = formats._has_text(acts.get("prompt")) and formats._has_text(acts.get("negative"))
     return words["both"] if both else words["prompt" if formats._has_text(acts.get("prompt")) else "negative"]
+
+
+def _for(rule: dict, words: dict) -> str:
+    """"; for sounds, genres effect, voice": what the rule holds for, when it is not the pictures and animations that a rule holds for by default."""
+    if not rule.get("kinds"):
+        return ""
+    said = f"; {words['for'].format(', '.join(words[kind] for kind in rule['kinds']))}"
+    return said + (f", {words['genres'].format(', '.join(rule['genres']))}" if rule.get("genres") else "")
 
 
 def _where(rule: dict, words: dict) -> str:
@@ -598,7 +654,7 @@ def starter(language: str) -> "list[dict]":
     """The starter rules in a language ("en" or "it"): general rules for people who draw sprites and icons.
 
     Each is ready to go into add(), apart from its id, state and dates: text, scope, acts, defect, evidence,
-    origin "starter", "starter", the key that names it in the starter file, and "default": whether it is on by default. The words that go into
+    origin "starter", "starter", the key that names it in the starter file, "default": whether it is on by default, and "kinds" and "genres" if the entry says them. The words that go into
     prompts are English in both languages, as the generators read them.
     """
     language = _checked_language(language)
@@ -612,6 +668,7 @@ def starter(language: str) -> "list[dict]":
             "origin": "starter",
             "starter": entry["key"],
             "default": entry.get("default", False),
+            **{name: list(entry[name]) for name in ("kinds", "genres") if name in entry},
         }
         for entry in _starter_file()["rules"]
     ]
@@ -640,6 +697,7 @@ def defaults(project: "str | Path", rules: "list[dict] | None" = None) -> "list[
             "origin": "starter",
             "starter": entry["starter"],
             "default": True,
+            **{name: entry[name] for name in ("kinds", "genres") if name in entry},
         }
         for entry in starter(_language(_config(project)))
         if entry["default"] and entry["starter"] not in taken
@@ -675,7 +733,7 @@ def accept_starter(project: "str | Path", keys: "Iterable[str]") -> "list[dict]"
             if key in taken:
                 continue
             template = known[key]
-            fields = {name: template[name] for name in ("text", "scope", "acts", "defect", "evidence", "origin")}
+            fields = {name: template[name] for name in ("text", "scope", "acts", "defect", "evidence", "origin", "kinds", "genres") if name in template}
             added.append(_make(rules + added, state="active", why="a starter rule, accepted", extra={"starter": key}, **fields))
         if added:
             _save(project, rules + added)

@@ -2,11 +2,14 @@
 
     python -m audiolab measure JOB.json   measures of a list of files
     python -m audiolab listen JOB.json    copies of a list of files at one loudness, into a folder
+    python -m audiolab check JOB.json     the checks of KeepCool on the sounds of a round (see soundchecks.py)
     python -m audiolab defaults           every setting, its default, its range and its meaning
     python -m audiolab versions           the versions of Python, NumPy, SciPy, soundfile, libsndfile and pyloudnorm that run this
 
 What is printed is one JSON object on the last line of the output. A job that cannot be done at all prints {"error": "..."} and ends with 1;
 a file that cannot be used is told inside the answer, as its own problem, and does not end the job.
+
+A check job is the one that soundchecks.py describes; its answer is {"results": [...]}, one for each request.
 
 A job is {"files": [{"name": ..., "file": path}], "settings": {...}} (see settings.py), with "pitch": true for measure (the fundamental
 frequency is looked for only if asked, because it costs more), and "out": folder for listen. The answer of measure is {"results": [...]},
@@ -47,8 +50,8 @@ def _files(job: dict) -> "list[dict]":
 
 
 def main(arguments: "list[str]") -> int:
-    if not arguments or arguments[0] not in ("measure", "listen", "defaults", "versions"):
-        _say({"error": "usage: python -m audiolab measure JOB.json | listen JOB.json | defaults | versions"})
+    if not arguments or arguments[0] not in ("measure", "listen", "check", "defaults", "versions"):
+        _say({"error": "usage: python -m audiolab measure JOB.json | listen JOB.json | check JOB.json | defaults | versions"})
         return 2
     try:
         if arguments[0] == "versions":
@@ -82,6 +85,11 @@ def main(arguments: "list[str]") -> int:
                 job = json.load(opened)
             if not isinstance(job, dict):
                 raise ValueError("the job must be an object")
+            if arguments[0] == "check":
+                from . import soundchecks
+
+                _say(soundchecks.run(job))
+                return 0
             from . import listening, measures, settings
 
             chosen = settings.resolve(job.get("settings"))

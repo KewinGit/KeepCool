@@ -18,6 +18,8 @@ Commands (JSON out), python kc.py audio ...:
         libsndfile can write it, else WAV. The originals are never written to.
     "defaults" lists every threshold with its default and its meaning; --settings is a JSON object with the ones to change.
 
+The checks of KeepCool on the sounds of a round (soundchecks.py in audiolab) are run from checks.py, with check(): one call for all the sounds and all the rules.
+
 Reading is WAV, FLAC, OGG (Vorbis or Opus) and MP3, mono or stereo, any sample rate. The same files and settings give the same answer.
 
 Standard library only here; audiolab is the part that is not.
@@ -312,6 +314,15 @@ def _listed(files: "list[str | dict]") -> "list[dict]":
 def measure(files: "list[str | dict]", settings: "dict | None" = None, pitch: bool = False, home: "str | Path | None" = None) -> dict:
     """The measures of each file ({"results": [...]}, in order; see audiolab/measures.py). pitch: look for the fundamental frequency too (slower)."""
     return _call("measure", {"files": _listed(files), "settings": settings or {}, "pitch": bool(pitch)}, home)
+
+
+def check(job: dict, home: "str | Path | None" = None) -> dict:
+    """KeepCool's own checks on sounds (audiolab/soundchecks.py), all of a round in one run of the environment.
+
+    job is {"sounds": {...}, "requests": [...]}, as soundchecks.py says; the answer is its {"results": [...]}. AudioError, in words, if there is no
+    environment, or it cannot run, or it says it cannot do the job.
+    """
+    return _call("check", job, home)
 
 
 def listening_copies(files: "list[str | dict]", out: "str | Path", settings: "dict | None" = None, home: "str | Path | None" = None) -> dict:

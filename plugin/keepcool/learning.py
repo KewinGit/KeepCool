@@ -81,7 +81,7 @@ LONGEST_DEFECT = 100
 LONGEST_TEXT = 4000
 
 #: What a proposal may be made of, and what a document that proposes one may say.
-_PROPOSAL_FIELDS = ("text", "defect", "origin", "guess", "scopes", "acts", "evidence", "contradicts", "taste", "note")
+_PROPOSAL_FIELDS = ("text", "defect", "origin", "guess", "scopes", "acts", "evidence", "contradicts", "taste", "note", "kinds", "genres")
 _RULE_FIELDS = ("text", "defect", "origin", "scopes", "acts")
 _TASTE_FIELDS = ("id", "file", "field", "before", "after")
 _ORIGINS = ("rejects", "note", "history")
@@ -310,7 +310,7 @@ def show(project: "str | Path", round_name: str) -> dict:
                 told["approved"].append({"id": one.id, "subject": one.subject})
     told["hypotheses"] = voted.document.get("hypotheses", [])
     told["sorted"] = voted.document.get("sorted", {})
-    told["rules"] = _rules_for(_rule_list(project), voted.family, sorted({one.style for one in judged if one.style}))
+    told["rules"] = _rules_for(_rule_list(project), voted.family, sorted({one.style for one in judged if one.style}), sorted({one.raw["type"] for one in judged if one.raw.get("type") in formats.RULE_KINDS}))
     return told
 
 
@@ -326,14 +326,19 @@ def _marked_path(project: Path, name: Any) -> "Path | None":
         return None
 
 
-def _rules_for(listed: "list[dict]", family: "str | None", styles: "list[str]") -> "list[dict]":
-    """The active rules that hold for a family or for one of these styles, widest first."""
+def _rules_for(listed: "list[dict]", family: "str | None", styles: "list[str]", kinds: "list[str]" = []) -> "list[dict]":  # noqa: B006 (never changed)
+    """The active rules that hold for a family or for one of these styles, widest first, for the kinds of item the round has (pictures if it says none).
+
+    A rule that is limited to some kind of item or some genres of sound says so ("kinds", "genres"), so that Claude does not take a rule about sounds
+    for one about pictures.
+    """
     holding: "set[str]" = set()
     for style in (None, *styles):
-        holding.update(rule["id"] for rule in rules.applying(listed, style=style, family=family))
+        for kind in kinds or [None]:
+            holding.update(rule["id"] for rule in rules.applying(listed, style=style, family=family, kind=kind, any_genre=True))
     chosen = [rule for rule in listed if rule["id"] in holding]
     chosen.sort(key=lambda rule: formats.RULE_LEVELS.index(rule["scope"]["level"]))  # a stable sort: the order of the file within a level
-    return [{"id": rule["id"], "text": rule["text"], "defect": rule["defect"], "scope": rule["scope"], "acts": rule["acts"]} for rule in chosen]
+    return [{"id": rule["id"], "text": rule["text"], "defect": rule["defect"], "scope": rule["scope"], "acts": rule["acts"], **{name: rule[name] for name in ("kinds", "genres") if name in rule}} for rule in chosen]
 
 
 # What Claude writes down
@@ -466,13 +471,15 @@ def _new_sorting(given: Any, items: "dict[str, dict]", before: dict) -> dict:
 # What is counted
 
 
-def _tallies(project: Path, voted: "list[_Round]") -> "dict[str, dict]":
-    """For each defect (by its normal name), where it was found: by scope, the images, the rounds, the small pictures."""
-    found: "dict[str, dict]" = {}
+def _tallies(project: Path, voted: "list[_Round]") -> "dict[tuple[str, bool], dict]":
+    """For each defect (by its normal name) and each sort of item (sounds apart from pictures and animations, which a rule does not say the same thing about),
+    where it was found: by scope, the images, the rounds, the small pictures. The key is (the normal name, whether it is of sounds)."""
+    found: "dict[tuple[str, bool], dict]" = {}
     for one_round in voted:
         for item in _items(project, one_round):
-            for key, name in item.defects.items():
-                entry = found.setdefault(key, {"defect": name, "scopes": {}})
+            for name_key, name in item.defects.items():
+                key = (name_key, item.raw.get("type") == "audio")
+                entry = found.setdefault(key, {"defect": name, "sounds": key[1], "scopes": {}})
                 for scope in item.scopes():
                     slot = entry["scopes"].setdefault((scope["level"], scope["name"]), {"scope": scope, "items": [], "rounds": [], "thumbnails": []})
                     slot["items"].append(item.ref())
@@ -503,7 +510,7 @@ def defects(project: "str | Path", *, family: "str | None" = None, style: "str |
     voted, problems = _read_all(project)
     found = []
     for key, entry in _tallies(project, voted).items():
-        if defect is not None and key != _normal(defect):
+        if defect is not None and key[0] != _normal(defect):
             continue
         slots = [
             slot
@@ -513,7 +520,7 @@ def defects(project: "str | Path", *, family: "str | None" = None, style: "str |
             or (style is not None and slot["scope"] == {"level": "style", "name": style})
         ]
         if slots:
-            found.append({"defect": entry["defect"], "scopes": slots})
+            found.append({"defect": entry["defect"], "scopes": slots, **({"kinds": ["audio"]} if entry["sounds"] else {})})
     found.sort(key=lambda one: (-max(slot["number"] for slot in one["scopes"]), _normal(one["defect"])))
     return {"defects": found, "problems": problems}
 
@@ -537,11 +544,11 @@ def due(project: "str | Path") -> dict:
     for entry in _tallies(project, voted).values():
         groups: "dict[frozenset, list[dict]]" = {}
         for slot in _slots(entry):
-            if slot["number"] >= limit and rules.may_propose(listed, entry["defect"], slot["scope"], slot["items"]):
+            if slot["number"] >= limit and rules.may_propose(listed, entry["defect"], slot["scope"], slot["items"], ["audio"] if entry["sounds"] else None):
                 groups.setdefault(frozenset((one["round"], one["item"]) for one in slot["items"]), []).append(slot)
         for slots in groups.values():
             first = slots[0]
-            entries.append({"defect": entry["defect"], "origin": "rejects", "number": first["number"], "scopes": [slot["scope"] for slot in slots], "evidence": first["items"], "rounds": first["rounds"], "thumbnails": first["thumbnails"]})
+            entries.append({"defect": entry["defect"], "origin": "rejects", "number": first["number"], "scopes": [slot["scope"] for slot in slots], "evidence": first["items"], "rounds": first["rounds"], "thumbnails": first["thumbnails"], **({"kinds": ["audio"]} if entry["sounds"] else {})})
     entries.sort(key=lambda one: (-one["number"], _normal(one["defect"]), json.dumps(one["scopes"])))
     notes = []
     for one_round in voted:
@@ -639,11 +646,11 @@ def _checked_choices(listed: Any, name: str, problems: "Callable[[Any], list[str
     return unique
 
 
-def _blocker(listed: "list[dict]", defect: str, scope: dict, evidence: "list[dict]") -> "dict | None":
-    """The rule that stops a new one about this defect, here, with this evidence, if there is one."""
-    if rules.may_propose(listed, defect, scope, evidence):
+def _blocker(listed: "list[dict]", defect: str, scope: dict, evidence: "list[dict]", kinds: "list[str] | None" = None) -> "dict | None":
+    """The rule that stops a new one about this defect, here, for these kinds of item, with this evidence, if there is one."""
+    if rules.may_propose(listed, defect, scope, evidence, kinds):
         return None
-    return next((rule for rule in listed if not rules.may_propose([rule], defect, scope, evidence)), None)
+    return next((rule for rule in listed if not rules.may_propose([rule], defect, scope, evidence, kinds)), None)
 
 
 def _left_half_way(project: Path, rule: dict, text: str, scope: dict, acts: dict, evidence: "list[dict]") -> bool:
@@ -663,7 +670,12 @@ def propose(project: "str | Path", document: dict) -> dict:
     document is {"text", "defect", "origin" ("rejects", "note" or "history"), "guess": why Claude thinks so,
     "scopes": [the scopes offered, the rule's own first], "acts": [the ways to act offered, the rule's own first],
     "evidence": [{"round", "item"}], "contradicts": [{"rule": id, "text": why}], "taste": [{"id", "file", "field",
-    "before", "after"}], "note": {"round", "index"}}. A proposal of taste alone has only "guess" and "taste".
+    "before", "after"}], "note": {"round", "index"}, "kinds": [...], "genres": [...]}. A proposal of taste alone has only "guess" and "taste".
+
+    "kinds" and "genres" say which items the rule is for (see rules.py): ["audio"] and, if wanted, some of the genres of sounds. If they are
+    not said, a rule whose evidence is all sounds, or that comes from the note of a round of sounds only, is for sounds; any other rule is
+    for pictures and animations, as every rule was before sounds. Every way of acting that is offered must fit them (a check of KeepCool on
+    frames is not offered for sounds).
 
     All is checked before anything is written: the evidence must be rejected items of real votes, of the place
     the rule is to hold, and at least as many as the threshold unless the rule comes from a note; so a
@@ -713,6 +725,7 @@ def _propose_rule(project: Path, document: dict, listed: "list[dict]", taste: "l
     marked = _note_line(project, document.get("note"), origin)
     voted: "dict[str, _Round | None]" = {}
     evidence = _checked_evidence(project, document.get("evidence", []), voted)
+    held = _checked_kinds(project, document, acts, evidence, marked)
     for scope in scopes:
         for _, item in evidence:
             if not _belongs(scope, item):
@@ -725,19 +738,43 @@ def _propose_rule(project: Path, document: dict, listed: "list[dict]", taste: "l
         raise LearningError(f"a rule needs at least {limit} rejected images as evidence, found {len(evidence)}.")
     refs = [ref for ref, _ in evidence]
     contradicts = _checked_contradicts(document.get("contradicts", []), listed)
-    blocker = _blocker(listed, defect, scopes[0], refs)
+    blocker = _blocker(listed, defect, scopes[0], refs, held.get("kinds"))
     if blocker and _left_half_way(project, blocker, text, scopes[0], acts[0], refs):
         made = blocker
     elif blocker and not (origin == "note" and blocker["state"] == "active"):
         said = {"active": "is active and says it already", "proposed": "is waiting for a decision about it", "rejected": "was rejected, and this is all the evidence it has seen"}
         raise LearningError(f"rule {blocker['id']} {said.get(blocker['state'], 'stands in the way')}: a new rule about {defect!r} in {_scope_text(scopes[0])} would say nothing new.")
     else:
-        made = rules.add(project, text=text, scope=scopes[0], acts=acts[0], defect=_tidy(defect), origin=origin, evidence=refs, state="proposed")
+        made = rules.add(project, text=text, scope=scopes[0], acts=acts[0], defect=_tidy(defect), origin=origin, evidence=refs, state="proposed", **held)
     told = _write_proposal(project, made["id"], document["guess"], scopes, acts, refs, contradicts, taste, made)
     if marked is not None:
         round_name, index = marked
         _update_votes(project, round_name, lambda stored: stored["sorted"]["rules"][index].__setitem__("proposed", made["id"]) is None)
     return told
+
+
+def _checked_kinds(project: Path, document: dict, acts: "list[dict]", evidence: "list[tuple[dict, _Judged]]", marked: "tuple[str, int] | None") -> dict:
+    """The "kinds" and "genres" a rule is made with: what the document says or, if it says neither, what the evidence and the note it comes from are.
+
+    {} for a rule of pictures and animations. LearningError if what is said does not fit, or does not fit one of the ways of acting that are offered.
+    """
+    given: dict = {name: document[name] for name in ("kinds", "genres") if name in document}
+    mixed = {one.raw.get("type") == "audio" for _, one in evidence}
+    if len(mixed) == 2 and not given:
+        raise LearningError("the evidence is of sounds and of pictures together: a rule says one thing about sounds and another about pictures, so propose them apart (or say \"kinds\" for a rule that is for both).")
+    if "genres" in given and "kinds" not in given:
+        given["kinds"] = ["audio"]
+    if not given:
+        seen = {one.raw.get("type") for _, one in evidence}
+        if not seen and marked is not None:
+            seen = {item.get("type") for item in _one_round(project, marked[0]).document.get("items", []) if isinstance(item, dict)}
+        if seen == {"audio"}:
+            given["kinds"] = ["audio"]
+    for way in acts:
+        problems = formats.kinds_problems({**given, "acts": way})
+        if problems:
+            raise LearningError("; ".join(problems) + ".")
+    return given
 
 
 def _note_line(project: Path, note: Any, origin: str) -> "tuple[str, int] | None":

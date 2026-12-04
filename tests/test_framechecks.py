@@ -434,9 +434,10 @@ class Job(Case):
         self.assertIn("stray pixels", result["items"]["big"][0]["text"])
 
     def test_the_names_of_the_checks_and_their_parameters_are_the_ones_the_rules_may_use(self) -> None:
-        self.assertEqual(set(framechecks.CHECKS), set(ownchecks.REGISTRY))
-        self.assertEqual(set(framechecks.DEFAULTS), set(ownchecks.REGISTRY))
-        for name, entry in ownchecks.REGISTRY.items():
+        on_frames = {name: entry for name, entry in ownchecks.REGISTRY.items() if entry.looks_at != ownchecks.SOUNDS}  # the checks on sounds are run by audiolab: see test_soundchecks.py
+        self.assertEqual(set(framechecks.CHECKS), set(on_frames))
+        self.assertEqual(set(framechecks.DEFAULTS), set(on_frames))
+        for name, entry in on_frames.items():
             self.assertEqual(set(entry.params), set(framechecks.DEFAULTS[name]), name)
             self.assertTrue(set(entry.required) <= set(entry.params))
 

@@ -7,6 +7,9 @@ is only what has to be known without it, so that a rule is checked when it is wr
 in step. More checks are more entries in REGISTRY, with their run in the environment (or, for a check that needs no
 pictures, here).
 
+The checks on sounds (looks_at SOUNDS, run by audiolab/soundchecks.py in the audio environment) are named with "sound-" in front, and a rule
+that names one holds for sounds only ("kinds": ["audio"], see formats.kinds_problems()). Of them, only the starter rules switch some on by default.
+
 The checks on named parts and points (looks_at PARTS, run by pixelart/partchecks.py) are never on by default, and a rule names the parts or points
 in "with" (the names of a parts file, see parts.py).
 
@@ -28,6 +31,8 @@ FRAMES = "frames"
 #: "parts": the frames and also the parts and named points that the project gives for the animation (see parts.py). These checks are
 #: never on by default: a rule names the parts or points and the threshold.
 PARTS = "parts"
+#: "sound": the sound file of an item of kind "audio" (and what the item says of itself: genre, duration, loudness, loop).
+SOUNDS = "sound"
 
 
 @dataclass(frozen=True)
@@ -42,7 +47,8 @@ class Own:
     either: "tuple[str, ...]" = ()  # exactly one of these must be given
 
 
-#: Each parameter is ("integer", least, most), ("number", least, most), ("pairs",), ("name",) (the name of a part or point) or ("names", 2) (two different ones).
+#: Each parameter is ("integer", least, most), ("number", least, most), ("boolean",), ("range", least, most) (two numbers, the first under the second),
+#: ("pairs",), ("name",) (the name of a part or point) or ("names", 2) (two different ones).
 REGISTRY: "dict[str, Own]" = {
     entry.name: entry
     for entry in (
@@ -63,6 +69,19 @@ REGISTRY: "dict[str, Own]" = {
         Own("part-colour", PARTS, "colours of the own pixels of a part that only one frame has, beyond most_new pixels", {"part": ("name",), "most_new": ("integer", 0, 16_000_000)}, required=("part",)),
         Own("part-flip", PARTS, "the main axis of a part turns by more than most_degrees between neighbouring frames", {"part": ("name",), "most_degrees": ("number", 0, 90)}, required=("part",)),
         Own("point-distance", PARTS, "the distance between two points differs from its median by more than most_change_px", {"points": ("names", 2), "most_change_px": ("number", 0, 100000)}, required=("points",)),
+        # The checks on sounds. They need the audio environment, and hold for sounds only.
+        Own("sound-duration", SOUNDS, "the sound is shorter than min_s or longer than max_s; without them, further than a tolerance from the duration the item says", {"min_s": ("number", 0, 3600), "max_s": ("number", 0, 3600), "tolerance": ("number", 0, 1)}),
+        Own("sound-true-peak", SOUNDS, "the true peak is above ceiling_dbtp", {"ceiling_dbtp": ("number", -60, 6)}),
+        Own("sound-clipping", SOUNDS, "a run of more than most_run samples (or most_run_ms milliseconds) of one sign at or beyond threshold (a fraction of full scale)", {"threshold": ("number", 0.1, 1), "most_run": ("integer", 1, 10_000_000), "most_run_ms": ("number", 0, 60000)}),
+        Own("sound-near-silence", SOUNDS, "the whole sound is under peak_db", {"peak_db": ("number", -140, 0)}),
+        Own("sound-silences", SOUNDS, "a silence at the head longer than head_s, at the tail longer than tail_s, or inside longer than inner_s", {"head_s": ("number", 0, 3600), "tail_s": ("number", 0, 3600), "inner_s": ("number", 0, 3600), "threshold_db": ("number", -140, 0)}),
+        Own("sound-edges", SOUNDS, "the first or the last ms milliseconds have a peak above level_db (a click at the start or at the end)", {"ms": ("number", 0.1, 1000), "level_db": ("number", -140, 0)}),
+        Own("sound-attack", SOUNDS, "the sound takes longer than most_ms to reach half of its peak", {"most_ms": ("number", 0, 60000)}),
+        Own("sound-dc-offset", SOUNDS, "the mean of the samples is further than most from zero", {"most": ("number", 0, 1)}),
+        Own("sound-loudness", SOUNDS, "the loudness (LUFS, or the active RMS of a sound too short for LUFS) is further than tolerance dB from the target", {"target": ("number", -70, 0), "target_rms_db": ("number", -70, 0), "tolerance": ("number", 0, 30)}),
+        Own("sound-variants", SOUNDS, "variants of one subject that are too alike: correlation, third-octave spectrum and time of the peak all close", {"most_correlation": ("number", 0, 1), "least_spectral_db": ("number", 0, 60), "least_peak_ms": ("number", 0, 10000), "band_range_db": ("number", 1, 120)}),
+        Own("sound-pitch", SOUNDS, "the median pitch is outside a band, or its spread is over most_spread semitones", {"around_hz": ("number", 20, 5000), "semitones": ("number", 0, 48), "between_hz": ("range", 20, 5000), "most_spread": ("number", 0, 48)}, either=("around_hz", "between_hz")),
+        Own("sound-loop-seam", SOUNDS, "the jump between the last and the first sample of a loop is over most_steps typical steps of the signal", {"most_steps": ("number", 0, 1000), "every": ("boolean",)}),
     )
 }
 
@@ -100,10 +119,18 @@ def problems(name: Any, given: Any) -> "list[str]":
             found.append(f'field "acts": "{key}" of {name} must be the name of a part or point of the parts file (1 to 40 letters, digits, "-" or "_"), found {_shown(value)}')
         elif kind[0] == "names" and not (isinstance(value, list) and len(value) == 2 and all(_is_name(each) for each in value) and value[0] != value[1]):
             found.append(f'field "acts": "{key}" of {name} must be a list of two different names from the parts file, found {_shown(value)}')
+        elif kind[0] == "boolean" and type(value) is not bool:
+            found.append(f'field "acts": "{key}" of {name} must be true or false, found {_shown(value)}')
+        elif kind[0] == "range" and not (
+            isinstance(value, list) and len(value) == 2 and all(type(each) in (int, float) and math.isfinite(each) and kind[1] <= each <= kind[2] for each in value) and value[0] < value[1]
+        ):
+            found.append(f'field "acts": "{key}" of {name} must be two numbers from {kind[1]} to {kind[2]}, the first under the second, found {_shown(value)}')
         elif kind[0] == "integer" and not (type(value) is int and kind[1] <= value <= kind[2]):
             found.append(f'field "acts": "{key}" of {name} must be a whole number from {kind[1]} to {kind[2]}, found {_shown(value)}')
         elif kind[0] == "number" and not (type(value) in (int, float) and math.isfinite(value) and kind[1] <= value <= kind[2]):
             found.append(f'field "acts": "{key}" of {name} must be a number from {kind[1]} to {kind[2]}, found {_shown(value)}')
+    if not found and name == "sound-duration" and "min_s" in given and "max_s" in given and given["min_s"] > given["max_s"]:
+        found.append('field "acts": "min_s" of sound-duration cannot be over "max_s"')
     found += [f'field "acts": {name} needs "{key}" in "with"' for key in entry.required if key not in given]
     if entry.either and sum(key in given for key in entry.either) != 1:
         found.append(f'field "acts": {name} needs exactly one of {" and ".join(chr(34) + key + chr(34) for key in entry.either)} in "with"')

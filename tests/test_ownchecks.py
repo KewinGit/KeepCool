@@ -15,6 +15,7 @@ from keepcool import checks, formats, ownchecks, pixel, rounds, rules, setup
 from .pictures_for_tests import BLUE, GREEN, RED, png
 
 DEFAULT_KEYS = ["frames-silhouette-jump", "frames-colours", "frames-stray-pixels"]
+SOUND_KEYS = ["sounds-clipping", "sounds-near-silence", "sounds-dc-offset", "sounds-long-silence"]  # on by default too, for sounds only (see test_soundchecks.py)
 
 
 def own(name: str, **parameters: object) -> dict:
@@ -118,10 +119,10 @@ class Naming(unittest.TestCase):
         path = Path(folder.name) / "rules.json"
         rule = {"id": "r-001", "text": "t", "state": "active", "scope": {"level": "project"}, "acts": own("ground", row=3), "defect": "d", "evidence": [], "origin": "note", "created": "2026-01-31T09:00:00Z", "history": [{"at": "2026-01-31T09:00:00Z", "state": "active"}]}
         formats.write(path, "rules", {"rules": [rule]})
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["version"], 2)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["version"], 2)  # written as the oldest version that says it: a file with no kinds is not version 3
         old = {"format": "keepcool/rules", "version": 1, "rules": [{**rule, "acts": {"as": "check", "command": "look"}}]}
         path.write_text(json.dumps(old), encoding="utf-8")
-        self.assertEqual(formats.read(path, "rules")["version"], 2)
+        self.assertEqual(formats.read(path, "rules")["version"], 3)  # read as the current one
         self.assertEqual(formats.read(path, "rules")["rules"][0]["acts"], {"as": "check", "command": "look"})
 
     def test_a_checks_file_of_version_1_is_still_read(self) -> None:
@@ -137,14 +138,15 @@ class Naming(unittest.TestCase):
 class Defaults(Case):
     def test_a_project_with_no_rules_has_the_three_checks_on_by_default(self) -> None:
         found = rules.defaults(self.project)
-        self.assertEqual([rule["starter"] for rule in found], DEFAULT_KEYS)
-        self.assertEqual({rule["acts"]["keepcool"] for rule in found}, {"silhouette-jump", "colours", "stray-pixels"})
+        self.assertEqual([rule["starter"] for rule in found], DEFAULT_KEYS + SOUND_KEYS)
+        self.assertEqual({rule["acts"]["keepcool"] for rule in found if "kinds" not in rule}, {"silhouette-jump", "colours", "stray-pixels"})
+        self.assertEqual({tuple(rule["kinds"]) for rule in found if "kinds" in rule}, {("audio",)})
         for rule in found:
             self.assertEqual((rule["state"], rule["scope"], rule["id"]), ("active", {"level": "project"}, f"starter-{rule['starter']}"))
         self.assertEqual(rules.load(self.project), [])  # nothing is written
 
     def test_the_other_checks_and_the_prompt_rules_are_not_on_by_default(self) -> None:
-        self.assertEqual({entry["starter"] for entry in rules.starter("en") if entry["default"]}, set(DEFAULT_KEYS))
+        self.assertEqual({entry["starter"] for entry in rules.starter("en") if entry["default"]}, set(DEFAULT_KEYS + SOUND_KEYS))
 
     def test_a_rule_with_the_key_in_any_state_is_the_decision_of_the_project(self) -> None:
         for state, after in (("active", None), ("proposed", None), ("rejected", None), ("active", "retired")):
@@ -159,14 +161,14 @@ class Defaults(Case):
                 path.write_text(json.dumps(document), encoding="utf-8")
                 if after:
                     rules.decide(project, made["id"], after)
-                self.assertEqual([rule["starter"] for rule in rules.defaults(project)], ["frames-silhouette-jump", "frames-stray-pixels"])
+                self.assertEqual([rule["starter"] for rule in rules.defaults(project)], ["frames-silhouette-jump", "frames-stray-pixels", *SOUND_KEYS])
 
     def test_accepting_one_gives_the_project_a_rule_of_its_own_that_is_then_changed_or_retired(self) -> None:
         added = rules.accept_starter(self.project, ["frames-colours"])
         self.assertEqual((len(added), added[0]["acts"], added[0]["state"]), (1, {"as": "check", "keepcool": "colours"}, "active"))
-        self.assertEqual([rule["starter"] for rule in rules.defaults(self.project)], ["frames-silhouette-jump", "frames-stray-pixels"])
+        self.assertEqual([rule["starter"] for rule in rules.defaults(self.project)], ["frames-silhouette-jump", "frames-stray-pixels", *SOUND_KEYS])
         rules.decide(self.project, added[0]["id"], "retired")
-        self.assertEqual(len(rules.defaults(self.project)), 2)
+        self.assertEqual(len(rules.defaults(self.project)), 2 + len(SOUND_KEYS))
         self.assertEqual(rules.accept_starter(self.project, ["frames-colours"]), [])  # taken once: it is not brought back
 
     def test_the_text_is_in_the_language_of_the_project(self) -> None:
@@ -176,7 +178,7 @@ class Defaults(Case):
 
     def test_setup_lists_them_as_taken_and_says_whether_the_project_has_a_rule_for_them(self) -> None:
         listed = {entry["key"]: entry for entry in setup.starter(self.project)}
-        for key in DEFAULT_KEYS:
+        for key in DEFAULT_KEYS + SOUND_KEYS:
             self.assertEqual((listed[key]["accepted"], listed[key]["default"], listed[key]["in_rules"]), (True, True, False))
         self.assertEqual((listed["one-subject"]["accepted"], listed["one-subject"]["default"]), (False, False))
         formats.write(self.project / "keepcool" / "keepcool.json", "config", {})
@@ -186,7 +188,7 @@ class Defaults(Case):
 
     def test_setup_says_whether_each_is_on_a_retired_one_is_off(self) -> None:
         on = lambda: {entry["key"]: entry["on"] for entry in setup.starter(self.project)}  # noqa: E731
-        self.assertEqual([key for key, value in on().items() if value], DEFAULT_KEYS)
+        self.assertEqual([key for key, value in on().items() if value], DEFAULT_KEYS + SOUND_KEYS)
         formats.write(self.project / "keepcool" / "keepcool.json", "config", {})
         added = setup.accept(self.project, ["frames-colours", "one-subject"])
         self.assertTrue(on()["frames-colours"] and on()["one-subject"])

@@ -289,6 +289,66 @@ marks. A part or point that the file does not have is told the same way.
 {"as": "check", "keepcool": "part-disappears", "with": {"part": "head", "min_pixels": 4}}
 ```
 
+### Rules for sounds: kinds and genres
+
+A rule says which kinds of item it holds for: `"kinds"` is a list of `"image"`,
+`"animation"` and `"audio"` (the types of the items of a round). A rule with no
+`"kinds"` holds for pictures and animations, as every rule did before sounds, and
+never for a sound; a rule about sounds never reaches a picture either. For sounds
+a rule may also list `"genres"`, some of `"music"`, `"effect"`, `"voice"` and
+`"ambience"`: it then holds for a sound whose genre is known and listed
+(`sound.genre` of the item in `round.json`), and not for one whose genre is
+missing. A rule proposed from the notes or the rejections of sounds is made for
+sounds by itself (`learn propose` takes `"kinds"` and `"genres"` when the
+proposal needs to say them). `rules.json` is version 3 when a rule says its kinds
+or genres; older files read as they are, and a file with no such rule is still
+written in the older version. What the rules add to a prompt can be asked of a kind
+(and genre) too, so that the words for a picture and the words for a sound stay
+apart; the sound generators will use that later.
+
+### KeepCool's checks on sounds
+
+Like the checks on frames, these only mark, and run in one call of the audio
+environment for all the sounds of a round (without it they are reported as not run,
+with the command to set it up: `audio setup`). A rule names one with `"kinds":
+["audio"]`, which a rule that names a check on sounds must say. Each mark carries
+`"measures"` in `checks.json`: the numbers that led to it, which the reviewer
+agent, who cannot listen, reads. A sound that cannot be read is a problem of that
+item and the others are still checked.
+
+| Check | Marks | Parameters (default) |
+|---|---|---|
+| `sound-duration` | shorter or longer than allowed | `min_s`, `max_s`; with neither, the item's `sound.duration` with a `tolerance` of a fraction of it (0.1, never under 20 ms) |
+| `sound-true-peak` | true peak over a ceiling | `ceiling_dbtp` (-1) |
+| `sound-clipping` | a run of consecutive samples of the same sign at or beyond a threshold, longer than N samples or than a time | `threshold` (0.999 of full scale), `most_run` (3 samples), `most_run_ms` (a time; replaces `most_run`) |
+| `sound-near-silence` | the whole sound under a level | `peak_db` (-60, as a sample peak) |
+| `sound-silences` | silence at the head, at the tail or inside, longer than a length | `head_s`, `tail_s`, `inner_s` (only the ones given are looked at; with none 0.05, 0.25, 0.5), `threshold_db` (-60) |
+| `sound-edges` | the first or last milliseconds above a level (a click) | `ms` (1), `level_db` (-30) |
+| `sound-attack` | time to reach half of the peak over a value | `most_ms` (50) |
+| `sound-dc-offset` | mean of the samples away from zero | `most` (0.02 of full scale) |
+| `sound-loudness` | loudness away from a target, in LUFS, or in active RMS for a sound under 0.4 s | `target` (else the item's `sound.loudness`), `target_rms_db`, `tolerance` (3 dB) |
+| `sound-variants` | a variant of a subject too like an earlier one, by correlation, third-octave spectrum and time of the peak all together; each sound is first cut to where it sounds (more than 40 dB under its loudest 2 ms is dropped at the head and the tail), so a copy that starts later or has silence or a noise floor after it is still a copy | `most_correlation` (0.9, within 10 ms of shift), `least_spectral_db` (2, over the bands within `band_range_db` of the strongest), `band_range_db` (40), `least_peak_ms` (10) |
+| `sound-pitch` | median pitch (YIN) out of a band, or spread over a number of semitones | exactly one of `around_hz` (with `semitones`, 1) and `between_hz` (`[low, high]`); `most_spread` (2 semitones) |
+| `sound-loop-seam` | the jump between the end and the start of a loop over a number of the usual steps of the signal (and over -60 dBFS) | `most_steps` (5), `every` (false: only sounds with `sound.loop`) |
+
+Four are on by default, as starter rules for sounds with wide thresholds, so that
+sounds that were approved are not marked: `sounds-clipping` (a flat run of more
+than 8 ms at or beyond 0.999 of full scale, with the same sign: a square wave at
+full scale of 62 Hz or more, which is a normal chiptune sound, is not marked), `sounds-near-silence` (the loudest sample under -60
+dBFS), `sounds-dc-offset` (a mean over 0.05) and `sounds-long-silence` (a silence
+inside, under -60 dBFS, of more than 5 s). A project changes or switches one off by
+taking it (`setup accept --rule sounds-clipping`) and changing or retiring the rule. The
+others run only where a rule asks for them, for example sound effects that must
+be short and must not click:
+
+```json
+{"id": "r-012", "text": "Sound effects are short.", "state": "active",
+ "scope": {"level": "family", "name": "effects"}, "kinds": ["audio"], "genres": ["effect"],
+ "acts": {"as": "check", "keepcool": "sound-duration", "with": {"max_s": 1.5}},
+ "defect": "too long", "evidence": [], "origin": "note", "created": "2026-01-31T09:00:00Z",
+ "history": [{"at": "2026-01-31T09:00:00Z", "state": "active"}]}
+```
+
 A project can name commands: to draw its pictures, check them, or carry an
 approved one into the product. A command runs only after you approved its
 exact line on a local page, and is asked again when the line changes.
@@ -328,7 +388,7 @@ defaults` lists them with their meaning):
 | integrated loudness | defined from 0.4 s; a shorter sound has the active RMS only |
 | active RMS | 10 ms frames within 30 dB of the loudest frame |
 | silence | samples under -60 dBFS (the loudest channel), runs of at least 100 ms |
-| clipping | samples at or above 0.999 of full scale, longest run of consecutive ones |
+| clipping | samples at or beyond 0.999 of full scale, longest run of consecutive ones of the same sign |
 | pitch | YIN, 50 to 1000 Hz, voiced when the normalised difference is under 0.15 |
 | longest file read | 600 s (a small compressed file can hold hours) |
 
@@ -456,7 +516,7 @@ checked and go into the round as they are.
 |---|---|
 | `.claude-plugin/marketplace.json` | the marketplace that lists the plugin, so the repository installs as is |
 | `plugin/` | the plugin: manifest, skills (`kc-*`), agents, scripts and pages |
-| `plugin/audiolab/` | the audio program (sound measures, listening copies); runs in its own environment |
+| `plugin/audiolab/` | the audio program (sound measures, listening copies, the checks on sounds); runs in its own environment |
 | `tests/` | automated tests |
 
 ## Requirements
@@ -476,6 +536,10 @@ The same tests, several files at the same time (three or four minutes instead of
 ```
 python -m tests.parallel
 ```
+
+The tests that run the audio program itself (`tests/test_audiolab.py`, `tests/test_soundchecks.py`) need NumPy, SciPy,
+soundfile and pyloudnorm and are skipped without them; run them with the Python of the audio environment, for example
+`python -m unittest tests.test_audiolab tests.test_soundchecks` with the interpreter that `audio status` names.
 
 ## License
 
