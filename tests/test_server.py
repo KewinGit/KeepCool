@@ -439,6 +439,7 @@ class DesktopStructure(Case):
 
 class Start(Case):
     def test_nothing_answers_and_nothing_is_started_where_there_is_no_command_and_no_app(self) -> None:
+        server.configure(self.home, address=f"http://127.0.0.1:{free_port()}")  # not the usual port: a ComfyUI may answer there
         with self.assertRaises(ServerError) as caught:
             server.start(self.home, wait_s=1)
         self.assertIn("--start-command", str(caught.exception))
@@ -465,7 +466,7 @@ class Start(Case):
         self.assertEqual(self.started_count(), 0)
 
     def test_a_command_that_names_no_program_starts_nothing(self) -> None:
-        server.configure(self.home, start_command=["no-such-program-anywhere", "--port", "1"])
+        server.configure(self.home, address=f"http://127.0.0.1:{free_port()}", start_command=["no-such-program-anywhere", "--port", "1"])
         with self.assertRaisesRegex(ServerError, "no-such-program-anywhere"):
             server.start(self.home, wait_s=1)
         self.assertFalse((self.home / "server.json").exists())

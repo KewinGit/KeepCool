@@ -198,7 +198,7 @@ const ITALIAN = {
   tasteCount: (n, all) => `Gusto: ${n} su ${all} ${n === 1 ? 'deciso' : 'decisi'}`,
   changedElsewhere: 'Le risposte sono cambiate in un\'altra finestra, quindi non è stato inviato niente. Riguardale e invia.',
   methodsTitle: 'Quale metodo di riduzione?', methodsLead: 'Le stesse immagini, rese piccole con ogni metodo. Tocca un\'immagine per scegliere il suo metodo.',
-  methodsLeadSize: (size) => 'Le stesse immagini, rese piccole con ogni metodo (misura chiesta: ' + (size.width && size.height ? size.width + ' × ' + size.height + ' pixel' : size.height ? size.height + ' pixel di altezza' : size.width + ' pixel di larghezza') + '). Tocca un\'immagine per scegliere il suo metodo.',
+  methodsLeadSize: (size) => 'Le stesse immagini, rese piccole con ogni metodo (chiesti: ' + (size.width && size.height ? size.width + ' × ' + size.height + ' pixel' : size.height ? size.height + ' pixel di altezza' : size.width + ' pixel di larghezza') + '). Tocca un\'immagine per scegliere il suo metodo.',
   methodsWhat: 'Che cosa fa ogni metodo', methodsNote: 'Nota per Claude (facoltativa)', methodsNoteHint: 'Per esempio: lo scudo è troppo scuro',
   methodNames: { average: 'Media', dominant: 'Colore dominante', grid: 'Griglia trovata' },
   methodWhat: {
