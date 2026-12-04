@@ -18,11 +18,17 @@ A rule is:
 - "scope" says where it holds: the whole project, a style ({"level": "style", "name": "icons-16"}), a family
   of subjects, or one subject (which may say its family). Wider scopes come first wherever rules are listed.
 - "acts" says how it works: "prompt" adds words to the prompt and/or to the negative prompt of the
-  generator; "check" runs a command that the project declares in keepcool.json; "guidance" is advice
-  that only a reader applies.
+  generator; "check" runs a command that the project declares in keepcool.json ({"as": "check", "command": name}) or
+  one of the checks of KeepCool itself ({"as": "check", "keepcool": name, "with": {...}}, see ownchecks.py); "guidance"
+  is advice that only a reader applies.
 - "defect" is the short name of what the rule prevents, such as "two objects". Two rules about the same
   defect in the same place would say the same thing, so may_propose() refuses to start the second.
 - "evidence" lists the rejected items the rule comes from; "origin" says how it was thought of.
+
+Some starter rules are on by default (see defaults()): a project that has no rule with their key is held to them
+without having taken them, and takes them (to change their parameters, or switch them off by retiring them) with
+accept_starter(). They are checks of KeepCool itself, which only mark, so a project that never heard of them
+is not changed by them.
 
 The rules also exist as a Markdown file for people, by default keepcool/rules.md. It is generated: it is
 rewritten from the rules whenever they are saved, and a file in that place that was not generated here is
@@ -75,6 +81,7 @@ _WORDS = {
         "rejects": "from rejections that were not recorded", "note": "from a note", "guide": "from a guide",
         "starter": "from the starter rules", "history": "from the history of the project",
         "unlisted": "Not listed:", "proposed": ("proposed", "proposed"), "rejected": ("rejected", "rejected"), "retired": ("retired", "retired"),
+        "own": 'check "{}" of KeepCool',
     },
     "it": {
         "title": "Regole", "none": "Nessuna regola attiva.", "project": "Progetto", "style": "Stili", "family": "Famiglie", "subject": "Soggetti",
@@ -83,6 +90,7 @@ _WORDS = {
         "rejects": "da scarti non registrati", "note": "da una nota", "guide": "da una guida",
         "starter": "dalle regole iniziali", "history": "dalla cronologia del progetto",
         "unlisted": "Non elencate:", "proposed": ("proposta", "proposte"), "rejected": ("rifiutata", "rifiutate"), "retired": ("ritirata", "ritirate"),
+        "own": 'controllo "{}" di KeepCool',
     },
 }
 
@@ -375,6 +383,11 @@ def decide(project: "str | Path", identifier: str, state: str, why: "str | None"
     with _alone(project):
         rules = load(project)
         position = next((place for place, rule in enumerate(rules) if rule["id"] == identifier), None)
+        if position is None and isinstance(identifier, str) and identifier.startswith("starter-"):
+            raise RulesError(
+                f"{identifier} is a starter rule that is on by default, and is not a rule of the project yet, so there is nothing to decide on. "
+                f"Take it first (setup accept --rule {identifier[len('starter-'):]}), then decide on the rule it becomes: retire it to switch it off."
+            )
         if position is None:
             raise RulesError(f"there is no rule {formats._show(identifier)}. The rules are: {', '.join(rule['id'] for rule in rules) or 'none'}.")
         before = rules[position]
@@ -555,7 +568,7 @@ def readable(rules: "list[dict]", language: str) -> str:
 def _how(rule: dict, words: dict) -> str:
     acts = rule["acts"]
     if acts["as"] == "check":
-        return words["check"].format(_escaped(acts["command"]))
+        return words["own"].format(_escaped(acts["keepcool"])) if "keepcool" in acts else words["check"].format(_escaped(acts["command"]))
     if acts["as"] == "guidance":
         return words["guidance"]
     both = formats._has_text(acts.get("prompt")) and formats._has_text(acts.get("negative"))
@@ -585,7 +598,7 @@ def starter(language: str) -> "list[dict]":
     """The starter rules in a language ("en" or "it"): general rules for people who draw sprites and icons.
 
     Each is ready to go into add(), apart from its id, state and dates: text, scope, acts, defect, evidence,
-    origin "starter", and "starter", the key that names it in the starter file. The words that go into
+    origin "starter", "starter", the key that names it in the starter file, and "default": whether it is on by default. The words that go into
     prompts are English in both languages, as the generators read them.
     """
     language = _checked_language(language)
@@ -598,16 +611,53 @@ def starter(language: str) -> "list[dict]":
             "evidence": [],
             "origin": "starter",
             "starter": entry["key"],
+            "default": entry.get("default", False),
         }
         for entry in _starter_file()["rules"]
     ]
+
+
+def defaults(project: "str | Path", rules: "list[dict] | None" = None) -> "list[dict]":
+    """The starter rules that are on by default for this project: those whose key no rule of the project has.
+
+    A rule that has the key, in any state (retired and rejected too), is the project's decision, and these leave it alone: this is how
+    a project switches one off or changes its parameters. What is returned are active rules of the project's scope,
+    in the language of the project, each with the id "starter-<key>" (no rule of the file has an id like that), "starter" and "default": True.
+    They are not in rules.json and are never written there by this module, except when the project takes one with accept_starter().
+    rules are the rules of the project, if the caller has read them already.
+    """
+    project = _project(project)
+    taken = {rule.get("starter") for rule in (load(project) if rules is None else rules) if isinstance(rule.get("starter"), str)}
+    return [
+        {
+            "id": f"starter-{entry['starter']}",
+            "text": entry["text"],
+            "state": "active",
+            "scope": entry["scope"],
+            "acts": entry["acts"],
+            "defect": entry["defect"],
+            "evidence": [],
+            "origin": "starter",
+            "starter": entry["starter"],
+            "default": True,
+        }
+        for entry in starter(_language(_config(project)))
+        if entry["default"] and entry["starter"] not in taken
+    ]
+
+
+def with_defaults(project: "str | Path") -> "list[dict]":
+    """The rules of the project followed by the starter rules that are on by default for it (defaults()). For reading only: never save this."""
+    found = load(project)
+    return found + defaults(project, found)
 
 
 def accept_starter(project: "str | Path", keys: "Iterable[str]") -> "list[dict]":
     """Adds the starter rules with these keys as active rules, in the language of the project, and returns the new ones.
 
     A rule is added once: a key that is repeated, or that the project has taken before (even if that rule is
-    retired now), is ignored. A key that is not in the starter file refuses the whole call, and nothing is added.
+    retired now), is ignored. A starter rule that is on by default is not taken until it is here, so this is how a project
+    that wants to change its parameters, or to switch it off, gets a rule of its own to change or retire (decide()). A key that is not in the starter file refuses the whole call, and nothing is added.
     """
     known = {rule["starter"]: rule for rule in starter(_language(_config(Path(project))))}
     try:

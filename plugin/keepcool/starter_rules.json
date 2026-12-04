@@ -185,6 +185,54 @@
       "acts": {
         "as": "guidance"
       }
+    },
+    {
+      "key": "frames-silhouette-jump",
+      "default": true,
+      "text": {
+        "en": "The silhouette of an animation does not jump between neighbouring frames.",
+        "it": "La sagoma di un'animazione non salta tra fotogrammi vicini."
+      },
+      "defect": {
+        "en": "silhouette jump",
+        "it": "salto della sagoma"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "silhouette-jump"
+      }
+    },
+    {
+      "key": "frames-colours",
+      "default": true,
+      "text": {
+        "en": "An animation keeps to its colours: none that only one frame has, none outside the palette of the style.",
+        "it": "Un'animazione resta nei suoi colori: nessuno presente in un solo fotogramma, nessuno fuori dalla palette dello stile."
+      },
+      "defect": {
+        "en": "colour that appears in one frame",
+        "it": "colore presente in un solo fotogramma"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "colours"
+      }
+    },
+    {
+      "key": "frames-stray-pixels",
+      "default": true,
+      "text": {
+        "en": "No stray pixels apart from the silhouette of an animation.",
+        "it": "Nessun pixel isolato fuori dalla sagoma di un'animazione."
+      },
+      "defect": {
+        "en": "stray pixels",
+        "it": "pixel isolati"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "stray-pixels"
+      }
     }
   ]
 }

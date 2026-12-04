@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from keepcool import checks, formats, rounds, rules
 from keepcool.checks import ChecksError
 
@@ -25,6 +27,11 @@ class Case(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        # The checks of KeepCool that are on by default would add entries to every outcome here, and need the pixel art environment:
+        # these tests are about the checks of commands. tests.test_ownchecks is about the others.
+        patch = mock.patch.object(rules, "defaults", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
         self.root = Path(folder.name).resolve()
         self.project = self.root / "garden"
         self.home = self.root / "home"
@@ -520,6 +527,8 @@ class Command(Case):
         import subprocess
 
         door = Path(__file__).resolve().parent.parent / "plugin" / "kc.py"
+        for rule in rules.accept_starter(self.project, [entry["starter"] for entry in rules.starter("en") if entry["default"]]):
+            rules.decide(self.project, rule["id"], "retired")  # the process of the door does not see the patch of defaults(): the project switches them off
         done = subprocess.run([sys.executable, str(door), "check", "--project", str(self.project), "--home", str(self.home), "--round", self.round], capture_output=True, text=True, timeout=60, check=False)
         self.assertEqual((done.returncode, json.loads(done.stdout)["checks"]), (0, []))
 

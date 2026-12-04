@@ -369,7 +369,7 @@ class EveryKind(Case):
             with self.subTest(kind=kind):
                 formats.write(self.path, kind, SAMPLES[kind])
                 text = self.path.read_bytes().decode("utf-8")
-                self.assertTrue(text.startswith('{\n  "format": "keepcool/%s",\n  "version": 1,' % kind), text[:80])
+                self.assertTrue(text.startswith('{\n  "format": "keepcool/%s",\n  "version": %d,' % (kind, formats.KINDS[kind].written_version(SAMPLES[kind]))), text[:80])
                 self.assertTrue(text.endswith("}\n"))
                 self.assertNotIn("\r", text)
 

@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 from urllib.parse import urlsplit
 
+from . import ownchecks
+
 PREFIX = "keepcool/"
 
 T = TypeVar("T")
@@ -106,6 +108,13 @@ class Kind:
     object_lists: tuple[str, ...] = ()
     check: Callable[[dict], "str | None"] | None = None
     upgrades: dict[int, Callable[[dict], dict]] = field(default_factory=dict)
+    needs_current: "Callable[[dict], bool] | None" = None  # whether a document to write uses what only the current version has; if not, the one before is written
+
+    def written_version(self, document: dict) -> int:
+        """The version a file of this kind is written in: the oldest that can say what the document says, so that a machine with an older KeepCool still reads it."""
+        if self.needs_current is None or self.needs_current(document):
+            return self.version
+        return self.version - 1
 
     @property
     def format(self) -> str:
@@ -113,6 +122,16 @@ class Kind:
 
 
 ROUND_KINDS = ("explore", "choose", "verdict")
+
+
+def _rules_need_two(document: dict) -> bool:
+    """Version 2 of the rules is only needed by a rule that acts as a check of KeepCool itself."""
+    return any(isinstance(rule, dict) and isinstance(rule.get("acts"), dict) and "keepcool" in rule["acts"] for rule in document.get("rules", []) if isinstance(document.get("rules"), list))
+
+
+def _checks_need_two(document: dict) -> bool:
+    """Version 2 of the checks is only needed by a check that was not run."""
+    return any(isinstance(entry, dict) and entry.get("state") == "not run" for entry in document.get("checks", []) if isinstance(document.get("checks"), list))
 
 #: image: a still picture with a point and a scale. row: between pictures that exist already. command: drawn by
 #: a command of the project.
@@ -125,8 +144,9 @@ PAGE_STATES = ("open", "sent", "collected", "expired", "cancelled")
 
 #: How a check of a rule went. done: the command ran and said what it found. not approved: the command has not been
 #: approved on this machine, so it did not run. failed: it ran and failed, or what it wrote is not usable. missing: it
-#: ended without writing checks.json.
-CHECK_STATES = ("done", "not approved", "failed", "missing")
+#: ended without writing checks.json. not run: a check of KeepCool itself could not be run here (the pixel art environment
+#: is not set up), and the problem says why and what to do.
+CHECK_STATES = ("done", "not approved", "failed", "missing", "not run")
 
 
 def _local_address(document: dict) -> "str | None":
@@ -190,7 +210,7 @@ def scope_problems(scope: Any) -> list[str]:
 
 
 def acts_problems(acts: Any) -> list[str]:
-    """What is wrong with the way a rule acts: on the prompt, as a check by a command of the project, or as guidance."""
+    """What is wrong with the way a rule acts: on the prompt, as a check (by a command of the project, or by one of KeepCool's own) or as guidance."""
     if not isinstance(acts, dict):
         return [f'field "acts" must be an object, found {_spell(acts)}']
     way = acts.get("as")
@@ -203,8 +223,14 @@ def acts_problems(acts: Any) -> list[str]:
                 problems.append(f'field "acts": "{name}" must be a text, found {_spell(acts[name])}')
         if not problems and not (_has_text(acts.get("prompt")) or _has_text(acts.get("negative"))):
             problems.append('field "acts" as a prompt needs a prompt or a negative prompt with some text')
-    elif way == "check" and not _has_text(acts.get("command")):
-        problems.append('field "acts" as a check needs a "command": the name of a command in keepcool.json')
+    elif way == "check":
+        if ("command" in acts) == ("keepcool" in acts):
+            problems.append('field "acts" as a check needs exactly one of "command" (the name of a command in keepcool.json) and "keepcool" (the name of a check of KeepCool)')
+        elif "command" in acts:
+            problems += ['field "acts": "with" goes with "keepcool", not with "command"'] if "with" in acts else []
+            problems += [] if _has_text(acts["command"]) else ['field "acts" as a check needs a "command": the name of a command in keepcool.json']
+        else:
+            problems += ownchecks.problems(acts["keepcool"], acts.get("with"))
     return problems
 
 
@@ -595,6 +621,10 @@ def _starter_problem(document: dict) -> "str | None":
                 continue
             found += [f'field "{name}" needs a text in "{language}"' for language in LANGUAGES if not _has_text(value.get(language))]
         found += acts_problems(rule.get("acts"))
+        if "default" in rule and rule["default"] is not True and rule["default"] is not False:
+            found.append(f'field "default" must be true or false, found {_show(rule["default"])}')
+        elif rule.get("default") and not (isinstance(rule.get("acts"), dict) and "keepcool" in rule["acts"]):
+            found.append('a rule that is on by default must act as a check of KeepCool ("keepcool" in "acts"): no other kind of rule is applied to a project that did not take it')
         if "scope" in rule:
             found += scope_problems(rule["scope"])
         if found:
@@ -1510,7 +1540,9 @@ KINDS: dict[str, Kind] = {
             object_lists=("commands",),
         ),
         # keepcool/rules.json in the project: the only source of the rules.
-        Kind("rules", 1, required={"rules": "array"}, object_lists=("rules",), check=rules_problem),
+        # Version 2: a rule may act as a check of KeepCool itself ({"as": "check", "keepcool": name, "with": {...}}), which a reader of version 1 would refuse.
+        # A file with no such rule is still written in version 1.
+        Kind("rules", 2, required={"rules": "array"}, object_lists=("rules",), check=rules_problem, upgrades={1: lambda document: document}, needs_current=_rules_need_two),
         # starter_rules.json in the plugin: rules for people who start a project, each with its texts in every language.
         Kind("starter", 1, required={"rules": "array"}, object_lists=("rules",), check=_starter_problem),
         # keepcool/scenes/<name>.json in the project: where an item is seen next to the graphics that exist already.
@@ -1551,7 +1583,8 @@ KINDS: dict[str, Kind] = {
             check=round_problem,
         ),
         # keepcool/rounds/<round>/checks.json in the project: what the checks of the rules found on the items of a round.
-        Kind("checks", 1, required={"round": "string", "at": "timestamp", "checks": "array"}, object_lists=("checks",), check=checks_problem),
+        # Version 2: the state "not run" (a check of KeepCool itself that could not run here). A file with no such state is still written in version 1.
+        Kind("checks", 2, required={"round": "string", "at": "timestamp", "checks": "array"}, object_lists=("checks",), check=checks_problem, upgrades={1: lambda document: document}, needs_current=_checks_need_two),
         # data.json next to the page of a round: all the page needs to show it.
         Kind(
             "view",
@@ -1772,7 +1805,7 @@ def _content(path: Path, kind: "str | Kind", data: dict) -> bytes:
         raise FormatError(f"{path}: the data cannot be written as JSON (lists or objects nested too deeply).") from None
     if strange_key:
         raise FormatError(f"{path}: {strange_key}.")
-    document = {"format": kind.format, "version": kind.version}
+    document = {"format": kind.format, "version": kind.written_version(data)}
     document.update((name, value) for name, value in data.items() if name not in document)
     _refuse(path, _problems(document, kind))
     try:

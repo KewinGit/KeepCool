@@ -1,7 +1,8 @@
 """The checks of a project: what the commands of its rules find on a round, before a person sees it.
 
-A rule may act as a check (see rules.py): {"as": "check", "command": "<name of a command in keepcool.json>"}.
-The command is run once for every active rule that holds for something in the round, with these in place
+A rule may act as a check (see rules.py) in two ways: {"as": "check", "command": "<name of a command in keepcool.json>"}
+runs a command of the project, and {"as": "check", "keepcool": "<name of a check of KeepCool>", "with": {...}} runs one of
+the checks of KeepCool itself (below). A command is run once for every active rule that holds for something in the round, with these in place
 of the words in braces in its line:
 
     {round}   the folder of the round, where round.json and the pictures are (it must not write there)
@@ -22,9 +23,18 @@ all pass. A command that writes no checks.json at all has not said that: that is
 What came out is written to keepcool/rounds/<round>/checks.json (format "checks"), one entry for each
 rule: {"rule", "command", "state", "items"}, with "problem" when the state is not "done". The states are
 done, not approved (the command has not been approved on this machine, so it did not run), failed (it
-ended badly, or what it wrote cannot be used) and missing (it wrote nothing). A check that does not come
+ended badly, or what it wrote cannot be used), missing (it wrote nothing) and not run (a check of KeepCool itself
+that could not run here, see below). A check that does not come
 out does not stop the others, and run again replaces the file. A check only marks: nothing is hidden, and
 the person judges.
+
+KeepCool's own checks look at the frames of the animations of the round, as they are in it (the reduced ones, if the round was
+reduced), and are listed in ownchecks.py; what each does is in pixelart/framechecks.py. A rule that acts as one holds, for this, for
+the animations it holds for; a round with none runs nothing of them. Some starter rules are on by default (rules.defaults()): they
+count as rules of every project that has not decided otherwise, so they run in a project that never took them. All the checks of
+KeepCool of a round are run in one call into the environment of the pixel art chain (pixel.py), which is where Pillow and numpy are.
+Where that is not set up, each of them is "not run", with the problem saying why and how to set it up; it never raises. The entry has
+"keepcool:<name>" as its command. Marks come back in the same form as those of a command and go through the same checks.
 
     python kc.py check --round <round>            runs the checks, says what came out, exit 1 if one did not
     python kc.py check --round <round> --rules    says the active rules that hold for the round, runs nothing
@@ -44,13 +54,16 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import formats, inside, rounds, rules, trust
+from . import formats, inside, pixel, recipes, rounds, rules, trust
 
 #: The longest text of a mark, in characters.
 MOST_TEXT = 300
 
 #: The largest checks.json that is read, in bytes.
 MOST_BYTES = 5_000_000
+
+#: What the id of a rule that a project has not taken, and that is on by default, starts with (rules.defaults()).
+DEFAULT_PREFIX = "starter-"
 
 #: How many problems of one file are told.
 MOST_PROBLEMS = 5
@@ -75,12 +88,15 @@ def holding(project: "str | Path", round_name: str) -> "list[dict]":
     """
     project = Path(project).resolve()
     _, document = _round(project, round_name)
-    every = rules.load(project)
+    every = rules.with_defaults(project)
     items: "dict[str, list[str]]" = {}
+    animations = {item["id"] for item in document["items"] if item.get("type") == "animation" and item.get("frames")}
     for item in document["items"]:
         style = item.get("style") if isinstance(item.get("style"), str) else None
         subject = item.get("subject") if isinstance(item.get("subject"), str) else None
         for rule in rules.applying(every, style=style, family=document["family"], subject=subject, drawn_by_code=False):
+            if "keepcool" in rule["acts"] and item["id"] not in animations:
+                continue  # the checks of KeepCool look at the frames of an animation
             items.setdefault(rule["id"], []).append(item["id"])
     levels = formats.RULE_LEVELS
     held = sorted((rule for rule in every if rule["id"] in items), key=lambda rule: levels.index(rule["scope"]["level"]))
@@ -88,7 +104,12 @@ def holding(project: "str | Path", round_name: str) -> "list[dict]":
     for rule in held:
         one = {"id": rule["id"], "text": rule["text"], "scope": rule["scope"], "how": rule["acts"]["as"], "acts": rule["acts"], "items": items[rule["id"]]}
         if rule["acts"]["as"] == "check":
-            one["command"] = rule["acts"]["command"]
+            if "keepcool" in rule["acts"]:
+                one["keepcool"] = rule["acts"]["keepcool"]
+            else:
+                one["command"] = rule["acts"]["command"]
+        if rule.get("default"):
+            one["default"] = True
         found.append(one)
     return found
 
@@ -96,18 +117,20 @@ def holding(project: "str | Path", round_name: str) -> "list[dict]":
 # Running
 
 
-def run(project: "str | Path", round_name: str, allowed: "Callable[[dict], bool]") -> dict:
+def run(project: "str | Path", round_name: str, allowed: "Callable[[dict], bool]", home: "str | Path | None" = None) -> dict:
     """Runs the check of every active rule that holds for the round, and writes and returns what came out.
 
-    allowed says whether a command of the project may run, as for rounds.create(). The result is
-    {"round", "at", "checks": [...]}, the content of checks.json.
+    allowed says whether a command of the project may run, as for rounds.create(). home is the .keepcool folder of the user, where the
+    environment of the pixel art chain is, for the checks of KeepCool. The result is {"round", "at", "checks": [...]}, the content of checks.json.
     """
     project = Path(project).resolve()
     folder, document = _round(project, round_name)
     path = project / "keepcool" / "keepcool.json"
     declared = formats.read(path, "config").get("commands", {}) if path.is_file() else {}
     known = {item["id"]: item for item in document["items"]}
-    done = [_one(project, folder, rule, declared, known, allowed) for rule in holding(project, round_name) if rule["how"] == "check"]
+    held = [rule for rule in holding(project, round_name) if rule["how"] == "check"]
+    own = _own(project, folder, document, [rule for rule in held if "keepcool" in rule], known, home)
+    done = [own[rule["id"]] if "keepcool" in rule else _one(project, folder, rule, declared, known, allowed) for rule in held]
     outcome = {"round": round_name, "at": formats.timestamp(), "checks": done}
     formats.write(inside.place(project, folder / "checks.json"), "checks", outcome)
     return outcome
@@ -138,6 +161,94 @@ def _one(project: Path, folder: Path, rule: dict, declared: dict, known: "dict[s
     return entry
 
 
+# KeepCool's own checks
+
+
+def _animations(project: Path, folder: Path, document: dict) -> "tuple[dict[str, dict], dict[str, str]]":
+    """What the checks of KeepCool are given of each animation of the round: its subject, the files of its frames, the palette of its style if it has one.
+
+    And, for each animation that cannot be given (a frame that is not a file of the round any more), why: it is a problem of that item.
+    """
+    root = folder.resolve()
+    found: "dict[str, dict]" = {}
+    missing: "dict[str, str]" = {}
+    for item in document["items"]:
+        if item.get("type") != "animation" or not item.get("frames"):
+            continue
+        files = []
+        for frame in item["frames"]:
+            path = (root / frame["file"]).resolve()
+            if root not in path.parents or not path.is_file():
+                files = []
+                missing[item["id"]] = f"the frame {frame['file']} is not a file of the round, so the animation was not checked"
+                break
+            files.append(str(path))
+        if not files:
+            continue
+        palette = None
+        if isinstance(item.get("style"), str):
+            try:
+                palette = [list(_rgb(text)) for text in recipes.load_style(project, item["style"]).get("palette", [])] or None
+            except (recipes.RecipeError, ValueError):
+                palette = None  # a style that cannot be read has no palette to check against
+        found[item["id"]] = {"subject": item.get("subject"), "frames": files, "palette": palette}
+    return found, missing
+
+
+def _rgb(text: str) -> "tuple[int, int, int]":
+    """#rrggbb or #rgb as three bytes. ValueError if it is neither."""
+    digits = text[1:] if isinstance(text, str) and text.startswith("#") else ""
+    if len(digits) == 3:
+        digits = "".join(each * 2 for each in digits)
+    if len(digits) != 6 or any(each not in "0123456789abcdefABCDEF" for each in digits):
+        raise ValueError(f"{text!r} is not a colour")
+    return int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16)
+
+
+def _own(project: Path, folder: Path, document: dict, held: "list[dict]", known: "dict[str, dict]", home: "str | Path | None") -> "dict[str, dict]":
+    """The checks of KeepCool of the rules in held, all run in one call into the environment of the pixel art chain: {rule id: entry}.
+
+    Whatever goes wrong is the state of the checks, never an exception: not run if the environment is not there, failed if the run or
+    what it said is not usable.
+    """
+    entries = {rule["id"]: {"rule": rule["id"], "command": f"keepcool:{rule['keepcool']}", "state": "failed", "items": {}} for rule in held}
+    if not held:
+        return entries
+    animations, missing = _animations(project, folder, document)
+    job = {"animations": animations, "requests": [{"rule": rule["id"], "check": rule["keepcool"], "with": rule["acts"].get("with", {}), "items": [name for name in rule["items"] if name in animations]} for rule in held]}
+    try:
+        answer = pixel.run_own_checks(job, home)
+    except pixel.PixelError as error:
+        state = "not run" if not pixel.status(home)["ready"] else "failed"
+        for entry in entries.values():
+            entry["state"] = state
+            entry["problem"] = (
+                f"the checks of KeepCool on frames need the pixel art environment, which is not ready here ({error}). Set it up with: python kc.py pixel setup (it says what it would install; add --yes to do it), or python kc.py pixel use --python PATH"
+                if state == "not run"
+                else str(error)
+            )
+        return entries
+    said = {result.get("rule"): result for result in answer.get("results", []) if isinstance(result, dict)}
+    for rule in held:
+        result = said.get(rule["id"])
+        entry = entries[rule["id"]]
+        if result is None:
+            entry["problem"] = "the pixel art environment did not answer for this rule"
+        elif result.get("problem"):
+            entry["problem"] = str(result["problem"])
+        else:
+            marks, problem = _judge({"items": result.get("items", {})}, rule["items"], known)
+            if problem is None:
+                entry["state"], entry["items"] = "done", marks
+                # The animations that could not be looked at are told, and the marks of the others stay: done, with a problem that names them.
+                unseen = {**{name: why for name, why in missing.items() if name in rule["items"]}, **{name: str(why) for name, why in (result.get("problems") or {}).items()}}
+                if unseen:
+                    entry["problem"] = "; ".join(why if why.startswith(f"{name}:") else f"{name}: {why}" for name, why in unseen.items())
+            else:
+                entry["problem"] = problem
+    return entries
+
+
 def _read(path: Path, may: "list[str]", known: "dict[str, dict]") -> "tuple[dict | None, str | None]":
     """(marks, None) for a checks.json that is sound; (None, problem) if there is none, ({}, problem) if it is not usable."""
     if not path.exists() and not path.is_symlink():
@@ -152,6 +263,11 @@ def _read(path: Path, may: "list[str]", known: "dict[str, dict]") -> "tuple[dict
         return {}, "checks.json is not text in UTF-8"
     except (ValueError, RecursionError) as error:
         return {}, f"checks.json is not valid JSON ({error})"
+    return _judge(said, may, known)
+
+
+def _judge(said: Any, may: "list[str]", known: "dict[str, dict]") -> "tuple[dict, str | None]":
+    """(marks, None) for what a check said if it is sound, ({}, problem) if it is not. said is what checks.json holds."""
     if not isinstance(said, dict) or not isinstance(said.get("items"), dict):
         return {}, 'checks.json must be an object with "items": an object that has, for each item that does not pass, what is wrong'
     marks: "dict[str, list[dict]]" = {}
@@ -218,7 +334,7 @@ def for_page(project: "str | Path", round_name: str) -> "dict[str, list[dict]]":
     stored = formats.read(path, "checks")
     if stored["round"] != round_name:
         raise ChecksError(f"{path.parent.name}/checks.json holds the checks of the round {stored['round']!r}, not of {round_name!r}: run the checks of this round again.")
-    active = {rule["id"]: rule for rule in rules.load(project) if rule["state"] == "active"}
+    active = {rule["id"]: rule for rule in rules.with_defaults(project) if rule["state"] == "active"}
     told: "dict[str, list[dict]]" = {}
     for entry in stored["checks"]:
         rule = active.get(entry["rule"])
@@ -245,14 +361,23 @@ def main(arguments: "list[str] | None" = None) -> int:
         if options.rules:
             print(json.dumps(holding(options.project, options.round)))
             return 0
-        outcome = run(options.project, options.round, trust.allowed(options.project, Path(options.home) if options.home else None))
+        home = Path(options.home) if options.home else None
+        outcome = run(options.project, options.round, trust.allowed(options.project, home), home)
     except (OSError, ValueError) as error:  # FormatError, RulesError, RoundError and ChecksError are ValueErrors
         print(f"keepcool: {error}", file=sys.stderr)
         return 1
     print(json.dumps(outcome))
-    bad = [entry for entry in outcome["checks"] if entry["state"] != "done"]
+    # A check on by default that could not run (the pixel art environment is not set up) is not a failure of the round: the project did not
+    # ask for it. One line says so. One that the project took (it is in rules.json) is a failure like any other.
+    unasked = [entry for entry in outcome["checks"] if entry["state"] == "not run" and entry["rule"].startswith(DEFAULT_PREFIX)]
+    bad = [entry for entry in outcome["checks"] if entry["state"] != "done" and entry not in unasked]
     for entry in bad:
         print(f"keepcool: the check of {entry['rule']} ({entry['command']}) is {entry['state']}: {' '.join(entry.get('problem', '').split())}", file=sys.stderr)
+    for entry in outcome["checks"]:
+        if entry["state"] == "done" and entry.get("problem"):
+            print(f"keepcool: the check of {entry['rule']} ({entry['command']}) could not look at everything: {' '.join(entry['problem'].split())}", file=sys.stderr)
+    if unasked:
+        print(f"keepcool: {len(unasked)} checks of KeepCool that are on by default did not run: the pixel-art environment is not set up (python kc.py pixel setup)", file=sys.stderr)
     return 1 if bad else 0
 
 

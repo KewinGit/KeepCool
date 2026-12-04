@@ -915,10 +915,10 @@ class Starter(Case):
         listed = setup.starter(self.project)
         self.assertEqual([entry["key"] for entry in listed], [entry["starter"] for entry in rules.starter("it")])
         self.assertEqual(listed[0]["text"], rules.starter("it")[0]["text"])
-        self.assertTrue(all(entry["accepted"] is False for entry in listed))
+        self.assertTrue(all(entry["accepted"] is entry["default"] for entry in listed))  # only what is on by default is held without being taken
         setup.accept(self.project, [listed[1]["key"]])
         again = setup.starter(self.project)
-        self.assertEqual([entry["accepted"] for entry in again], [index == 1 for index in range(len(again))])
+        self.assertEqual([entry["accepted"] for entry in again], [index == 1 or entry["default"] for index, entry in enumerate(again)])
 
     def test_without_a_setup_the_rules_come_in_english(self) -> None:
         self.assertEqual(setup.starter(self.project)[0]["text"], rules.starter("en")[0]["text"])

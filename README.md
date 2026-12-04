@@ -95,6 +95,16 @@ size of each frame too) and copied into the round.
 
 ## What you approve, and what that covers
 
+KeepCool has checks of its own on animations, from the frames alone: a silhouette
+that jumps between neighbouring frames, a colour that only one frame has (or
+colours outside the palette of the style), stray pixels, and, when a rule says
+where, pixels below the ground or a frame that is not the mirror of another
+animation. The first three are on by default, with thresholds that mark only
+evident defects, and a project switches one off or changes its numbers with a
+rule (`{"as": "check", "keepcool": "ground", "with": {"row": 15}}`). They only
+mark, they run in the pixel art environment (without it they are reported as not
+run), and they need no approval.
+
 A project can name commands: to draw its pictures, check them, or carry an
 approved one into the product. A command runs only after you approved its
 exact line on a local page, and is asked again when the line changes.

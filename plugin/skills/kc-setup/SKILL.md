@@ -31,7 +31,7 @@ Show the rules (`text`) in the person's language, as a short list, leaving out t
 python "${CLAUDE_PLUGIN_ROOT}/kc.py" setup accept --project . --rule KEY --rule OTHER-KEY
 ```
 
-Accept only what the person chose. Nothing chosen is fine.
+Accept only what the person chose. Nothing chosen is fine. Three of the starter rules, the ones about animations (`frames-silhouette-jump`, `frames-colours`, `frames-stray-pixels`), have `"default": true`: they are checks of KeepCool itself that hold in every project that has no rule with their key, so they show as `accepted` without being taken, and `in_rules` says whether the project has a rule of its own for them. Do not offer them as new. Accepting one writes it into `rules.json`, which is how a project changes its thresholds (the rule's `with`) or switches it off (retire the rule). They look at the frames of animations and need the pixel art environment (the section on pixel art below); without it they are "not run" and the rest goes on.
 
 ## 3. Style guide
 

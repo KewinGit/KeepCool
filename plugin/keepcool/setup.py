@@ -524,12 +524,30 @@ def _remove_link(path: Path) -> None:
 
 
 def starter(project: "str | Path") -> "list[dict]":
-    """The starter rules in the language of the project, each with "accepted": the project has taken it already."""
+    """The starter rules in the language of the project, each with "accepted": the project holds it already.
+
+    A rule that is on by default ("default": true) counts as accepted unless the project decided otherwise (it has a rule with that key,
+    in any state), and "in_rules" says whether such a rule is in rules.json. "on" says whether it holds now: an active rule, or a default the
+    project has not taken; a rule that was retired is off, though it is still accepted. Accepting one that is not there writes it, so that its
+    parameters can be changed or it can be retired.
+    """
     root = _project(project)
     language = pages.preferences(root).get("language")
-    taken = {rule.get("starter") for rule in rules.load(root)}
+    held = rules.load(root)
+    taken = {rule.get("starter") for rule in held}
+    active = {rule.get("starter") for rule in held if rule["state"] == "active"}
     return [
-        {"key": entry["starter"], "text": entry["text"], "defect": entry["defect"], "scope": entry["scope"], "acts": entry["acts"], "accepted": entry["starter"] in taken}
+        {
+            "key": entry["starter"],
+            "text": entry["text"],
+            "defect": entry["defect"],
+            "scope": entry["scope"],
+            "acts": entry["acts"],
+            "default": entry["default"],
+            "in_rules": entry["starter"] in taken,
+            "accepted": entry["starter"] in taken or entry["default"],
+            "on": entry["starter"] in active or (entry["default"] and entry["starter"] not in taken),
+        }
         for entry in rules.starter(language if language in formats.LANGUAGES else "en")
     ]
 

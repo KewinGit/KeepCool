@@ -731,6 +731,31 @@ def _call_chain(python: str, job: dict, work: Path) -> dict:
     return answer
 
 
+def run_own_checks(job: dict, home: "str | Path | None" = None) -> dict:
+    """The checks of KeepCool on the frames of animations (pixelart/framechecks.py), all of a round in one run of the environment.
+
+    job is {"animations": {...}, "requests": [...]}, as framechecks.py says; the answer is its {"results": [...]}. PixelError, in words, if there is
+    no environment (see setup()), or it cannot run, or it says it cannot do the job.
+    """
+    chosen = in_use(home)
+    if chosen is None:
+        raise PixelError("there is no environment for the pixel art chain")
+    work = Path(tempfile.mkdtemp(prefix="keepcool-own-checks-")).resolve()
+    try:
+        path = work / "job.json"
+        path.write_text(json.dumps(job), encoding="utf-8")
+        code, text = _run([chosen[0], "-m", "pixelart", "check", str(path)], CHAIN_TIMEOUT_S, cwd=PLUGIN)
+        try:
+            answer = _last_json(text)
+        except PixelError:
+            raise PixelError(f"the pixel art program ended with {code} and did not say why. It said:\n{text.strip()[-1500:] or 'nothing'}") from None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if "error" in answer:
+        raise PixelError(answer["error"])
+    return answer
+
+
 def _picture_in(folder: Path, given: Path) -> Path:
     """The picture that a command wrote into folder: the one named like the one it was given, or the only one."""
     found = sorted(path for path in folder.iterdir() if path.is_file() and not path.is_symlink() and path.suffix.lower() in PICTURE_SUFFIXES) if folder.is_dir() else []
