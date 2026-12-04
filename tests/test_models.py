@@ -922,7 +922,7 @@ class Downloading(Case):
         part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY[:4000])
-        with mock.patch.object(models.shutil, "disk_usage", return_value=mock.Mock(free=1000)):
+        with mock.patch.object(models.shutil, "disk_usage", return_value=mock.Mock(free=2000)):  # the 1000 bytes still to fetch, and the room of their copy onto the partial file
             self.assertEqual(self.download(["a.safetensors"])[0]["state"], "downloaded")
 
     def test_two_downloads_of_the_same_file_do_not_run_together(self) -> None:

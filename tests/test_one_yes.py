@@ -561,6 +561,8 @@ class Chaos:
             return 200, b""
         if where == "/free":
             return 200, b""
+        if where == "/history":
+            return (500, b"") if self.luck(0.08) else said({job: entry for job, entry in self.history.items()})
         if where.startswith("/history/"):
             job = where.removeprefix("/history/")
             return (500, b"") if self.luck(0.08) else said({job: self.history[job]} if job in self.history else {})

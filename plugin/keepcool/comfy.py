@@ -93,6 +93,22 @@ class Refused(ComfyError):
         self.problems = problems or []
 
 
+class Rejected(ComfyError):
+    """The server answered the sending with a status of 4xx (other than the 400 that is a refusal of the workflow): it did not accept the job, and nothing was queued. The status is in the message."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class ServerFault(ComfyError):
+    """The server answered the sending with a status that is neither 200 nor a 4xx (a 5xx, say, or an error of a proxy in front of ComfyUI): the job may have been queued all the same, so it is looked for with has() before anything is decided. The status is in the message."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class Failed(ComfyError):
     """The job started and then failed. Says where, what went wrong, and whether the video memory ran out."""
 
@@ -494,6 +510,26 @@ class Comfy:
                     return False
                 time.sleep(self.poll_s)
 
+    def finished(self, round: str, item: str) -> "list[str]":
+        """The ids of the jobs in the whole history of the server that were sent by this client for this round and item: for a server that does not honour the id that was sent, which has its own for a job that already ended. ComfyError if the history cannot be read."""
+        found = []
+        for job, entry in self._get("/history").items():
+            prompt = entry.get("prompt") if isinstance(entry, dict) else None
+            extra = prompt[3] if isinstance(prompt, list) and len(prompt) > 3 and isinstance(prompt[3], dict) else {}
+            mine = extra.get("keepcool") if isinstance(extra.get("keepcool"), dict) else {}
+            client = extra.get("client_id")
+            if isinstance(job, str) and mine.get("round") == round and mine.get("item") == item and isinstance(client, str) and client.startswith(f"keepcool-{self.client}-"):
+                found.append(job)
+        return found
+
+    def has(self, job: str) -> "bool | None":
+        """Whether the server has a job, in its queue or its history, after the wait that lets a request it is still working on be queued (settle_s): looked for once. None if the queue or the history cannot be read, which is not an answer."""
+        time.sleep(self.settle_s)
+        try:
+            return self._where(job)[0] is not None
+        except ComfyError:
+            return None
+
     @staticmethod
     def _check_workflow(workflow: Any) -> None:
         if not isinstance(workflow, dict) or not workflow:
@@ -505,8 +541,10 @@ class Comfy:
     def _accepted(self, job: str, status: int, data: bytes, workflow: dict, own_id: bool = False) -> str:
         if status == 400:
             raise self._refusal(self._parse("/prompt", data), workflow)
+        if 400 < status < 500:
+            raise Rejected(f"The server at {self.address} answered the workflow with status {status}, so it did not accept the job and nothing was queued. Look at the ComfyUI window for the reason.", status)
         if status != 200:
-            raise ComfyError(f"The server at {self.address} answered the workflow with status {status}, not 200 or 400. Look at the ComfyUI window for the reason.")
+            raise ServerFault(f"The server at {self.address} answered the workflow with status {status}, not 200 or 400. Look at the ComfyUI window for the reason.", status)
         answer = self._parse("/prompt", data)
         if own_id:
             try:

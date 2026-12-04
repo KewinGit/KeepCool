@@ -1267,6 +1267,11 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
                 raise
             except comfy.Unreachable:
                 say(f"the answer of ComfyUI to seed {seed} was lost: the job is looked for, not sent again")
+            except comfy.ServerFault as fault:  # an error of the server (or of a proxy) may come after the job was queued: it is looked for once
+                there = client.has(queued)
+                if not there:
+                    raise comfy.ComfyError(f"{fault} " + ("The job is in neither the queue nor the history of the server, so it was not accepted." if there is not None else "The queue and the history could not be read afterwards, so the job may be drawn all the same.")) from None
+                say(f"ComfyUI answered the sending of seed {seed} with status {fault.status}, but it has the job: it is followed, not sent again")
             client.wait(queued)
             saved = client.pictures(queued)
             if not saved:

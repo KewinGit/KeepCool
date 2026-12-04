@@ -59,7 +59,7 @@ If a person marked a picture as almost right in a round that was drawn here, cor
 
 ## If it stops
 
-`generate run` and `generate redo` can be stopped (Ctrl-C, the session ending, a power cut) and run again with the same arguments: what was made is kept, and what was waiting is made. Say so, and run it again when the person wants it. If the card is busy it waits, and it says why when it gives up.
+`generate run` and `generate redo` can be stopped (Ctrl-C, the session ending, a power cut) and run again with the same arguments: what was made is kept, and what was waiting is made. The picture that was being drawn when the power went is not made again by this: its job was sent, so it is looked for, and if ComfyUI forgot it (a server that starts again knows no job) only a new plan, with a new yes, draws it. Say so, and run it again when the person wants it. If the card is busy it waits, and it says why when it gives up.
 
 A picture whose job was sent is never drawn again for the same yes. If it could not be fetched, the result names it in "not_had" and says in "to_go_on" what helps: first the same command again, which only looks for it (when it is found the round is made again with it), and then a new plan, which needs a new yes.
 

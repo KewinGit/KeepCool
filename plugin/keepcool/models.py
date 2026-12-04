@@ -86,6 +86,10 @@ class ModelsError(ValueError):
     """Something cannot be done as asked. The message says what, and what to do."""
 
 
+class _CanGoOn(ModelsError):
+    """A download that stopped part of the way (cut, or too slow): what there is is kept, and the same command goes on from it."""
+
+
 def _say(text: str) -> None:
     print(f"keepcool: {text}", file=sys.stderr, flush=True)
 
@@ -539,9 +543,11 @@ def _download_one(model: _Model, models_folder: Path, home: Path) -> dict:
 
 
 def _room_for(place: Path, count: int, label: str) -> None:
+    """ModelsError if the folder of a partial file (place) has less than count bytes free; the message names the partial file, if there is one, as what to delete to start over."""
     free = shutil.disk_usage(place.parent).free
     if free < count:
-        raise ModelsError(f"{label}: not enough room: {_size(count)} more are needed in {place.parent} and {_size(free)} are free.")
+        start_over = f" The partial file {place} is there: delete it to start over, which needs the room of the model once, or free some room and run the same command again." if place.is_file() else ""
+        raise ModelsError(f"{label}: not enough room: {_size(count)} more are needed in {place.parent} and {_size(free)} are free.{start_over}")
 
 
 def _from_the_start(model: _Model, part: Path, have: int, label: str) -> str:
@@ -577,14 +583,14 @@ def _go_on(model: _Model, place: Path, part: Path, have: int, label: str) -> "tu
             if got > wanted - have:
                 _discard(rest)
                 got = 0
-            _room_for(part, wanted - have - got, label)
+            _room_for(part, (wanted - have - got) + (wanted - have), label)  # the bytes still to fetch, and then the copy of all the bytes after the old file onto it, while they are still in their own file
             written = rest
             if have + got < wanted:
                 written = _fetch(model.entry["url"], rest, have + got, wanted, label) or rest
             if written == rest:
                 sha = _fingerprint(part, label, rest)
                 if sha == declared:
-                    _room_for(part, _bytes_of(rest), label)
+                    _room_for(part, _bytes_of(rest), label)  # the room was asked for before the fetch; what is asked here is the same, and is only a check that nothing else took it meanwhile
                     with open(part, "ab") as out, open(rest, "rb") as more:  # what is joined is the declared model
                         shutil.copyfileobj(more, out, HASH_CHUNK)
                     _discard(rest)
@@ -595,6 +601,8 @@ def _go_on(model: _Model, place: Path, part: Path, have: int, label: str) -> "tu
             _room_for(part, wanted - _bytes_of(whole), label)
             _fetch(model.entry["url"], whole, _bytes_of(whole), wanted, label)
         sha = _fingerprint(whole, label)
+    except _CanGoOn as error:  # the same command goes on from what there is, and not from the old partial file: nothing is asked of the person about it now, and it is told again when the download is over
+        raise _CanGoOn(f"{error} The partial file {part}, which was there before, is not used any more: the download goes on from the new file, and what to do with the old one is told when it is over." if left and _bytes_of(whole) else str(error)) from None
     except ModelsError as error:
         raise ModelsError(f"{error} {left if _bytes_of(whole) else ''}".rstrip()) from None  # where the model is being started over the old file is of no use any more; until then it is what the download goes on from
     if sha == declared:
@@ -736,7 +744,7 @@ def _fetch(url: str, part: Path, have: int, total: int, label: str) -> Path:
                     break
                 if time.monotonic() - window_at >= SLOW_WINDOW_S:
                     if written - window_bytes < SLOWEST_BYTES_PER_S * SLOW_WINDOW_S:
-                        raise ModelsError(f"{label}: the server sends too slowly (under {SLOWEST_BYTES_PER_S} bytes a second over {SLOW_WINDOW_S:g} seconds), and the download was stopped after {_size(written)} of {_size(total)}. Run the same command again to go on from there.")
+                        raise _CanGoOn(f"{label}: the server sends too slowly (under {SLOWEST_BYTES_PER_S} bytes a second over {SLOW_WINDOW_S:g} seconds), and the download was stopped after {_size(written)} of {_size(total)}. Run the same command again to go on from there.")
                     window_at, window_bytes = time.monotonic(), written
                 if written + len(block) > total:
                     out.close()
@@ -750,7 +758,7 @@ def _fetch(url: str, part: Path, have: int, total: int, label: str) -> Path:
                 if bounded and written == total:
                     break  # all that the server said it would send: read1 of Python 3.10 and 3.11 would wait for the end of the connection, up to the time limit
         if written < total:
-            raise ModelsError(f"{label}: the download stopped after {_size(written)} of {_size(total)}. Run the same command again to go on from there.")
+            raise _CanGoOn(f"{label}: the download stopped after {_size(written)} of {_size(total)}. Run the same command again to go on from there.")
         return target
     finally:
         response.close()
