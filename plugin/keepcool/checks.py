@@ -44,6 +44,8 @@ of the items of kind "audio", and hold for sounds only: a rule with no "kinds" n
 the items of those kinds (and, for sounds, of the genres it lists, if it lists any: the genre is item["sound"]["genre"] in round.json, which an
 item may lack). Their starter rules are on by default too. All the checks on sounds of a round are run in one call into the audio environment
 (audio.py), which is where NumPy and SciPy are; where that is not set up they are "not run" and the problem says how to set it up (audio setup).
+The check "sound-provenance" is the one that needs no environment: it reads what the item says of where the sound came from and is run here, with the standard
+library, so it works where the audio environment is not set up. Its starter rule is on by default like the others.
 A mark of a check on a sound carries "measures": the numbers that led to it (a true peak, a duration, a correlation), for the page and for the
 reviewer, who cannot listen. A sound that cannot be read is a problem of that item, in the "problem" of the entry, and the other sounds are checked.
 
@@ -78,6 +80,12 @@ DEFAULT_PREFIX = "starter-"
 
 #: What the command of an entry that is a check of KeepCool on sounds starts with ("keepcool:" and the name of the check).
 KEEPCOOL_SOUNDS = "keepcool:sound-"
+
+#: The one check of KeepCool on sounds that looks at what the item says and not at the sound file, and so runs here (see _own_provenance()).
+PROVENANCE_CHECK = "sound-provenance"
+
+#: How many gaps of a provenance one mark names; the measures say them all.
+MOST_GAPS_TOLD = 6
 
 #: How many problems of one file are told.
 MOST_PROBLEMS = 5
@@ -152,8 +160,10 @@ def run(project: "str | Path", round_name: str, allowed: "Callable[[dict], bool]
     held = [rule for rule in holding(project, round_name) if rule["how"] == "check"]
     own_rules = [rule for rule in held if "keepcool" in rule]
     on_sounds = [rule for rule in own_rules if ownchecks.REGISTRY[rule["keepcool"]].looks_at == ownchecks.SOUNDS]
+    reads_only_the_item = [rule for rule in on_sounds if rule["keepcool"] == PROVENANCE_CHECK]  # no samples are looked at, so no environment is needed
     own = _own(project, folder, document, [rule for rule in own_rules if rule not in on_sounds], known, home)
-    own.update(_own_sounds(folder, document, on_sounds, known, home))
+    own.update(_own_sounds(folder, document, [rule for rule in on_sounds if rule not in reads_only_the_item], known, home))
+    own.update(_own_provenance(document, reads_only_the_item, known))
     done = [own[rule["id"]] if "keepcool" in rule else _one(project, folder, rule, declared, known, allowed) for rule in held]
     outcome = {"round": round_name, "at": formats.timestamp(), "checks": done}
     formats.write(inside.place(project, folder / "checks.json"), "checks", outcome)
@@ -360,6 +370,39 @@ def _own_sounds(folder: Path, document: dict, held: "list[dict]", known: "dict[s
         )
         return entries
     _marked(held, entries, answer, missing, known, "the audio environment")
+    return entries
+
+
+def _provenance_marks(item: dict) -> "list[dict]":
+    """The mark of a sound that says where it came from too little (formats.provenance_gaps), or none if it says enough.
+
+    The mark has the shape of those of the other checks on sounds: a text, and "measures" with the numbers and names that led to it, so that the page and the
+    reviewer, who cannot listen, read it the same way. A sound with no provenance at all is marked too: that is the plainest gap.
+    """
+    provenance = item.get("provenance")
+    if provenance is None:
+        return [{"text": "no provenance: nothing says where this sound came from or how it was made", "measures": {"generator": None, "gaps": 1, "missing": "provenance"}}]
+    gaps = formats.provenance_gaps(provenance)
+    if not gaps:
+        return []
+    generator = provenance.get("generator") if isinstance(provenance, dict) and isinstance(provenance.get("generator"), str) else None
+    told = ", ".join(gaps[:MOST_GAPS_TOLD]) + (f" and {len(gaps) - MOST_GAPS_TOLD} more" if len(gaps) > MOST_GAPS_TOLD else "")
+    text = f"provenance incomplete, missing: {told}"
+    return [{"text": text[: MOST_TEXT - 3] + "..." if len(text) > MOST_TEXT else text, "measures": {"generator": generator, "gaps": len(gaps), "missing": "; ".join(gaps)[:1000]}}]
+
+
+def _own_provenance(document: dict, held: "list[dict]", known: "dict[str, dict]") -> "dict[str, dict]":
+    """The check "sound-provenance" of the rules in held, run here because it needs only what the items of the round say: {rule id: entry}.
+
+    It goes through the same _marked() as the answer of an environment, so what it writes is read by the page and the reviewer like any other mark.
+    It only marks: a sound without provenance, or with an incomplete one, stays in the round, and an approval is never refused for a mark.
+    """
+    entries = {rule["id"]: {"rule": rule["id"], "command": f"keepcool:{rule['keepcool']}", "state": "failed", "items": {}} for rule in held}
+    if not held:
+        return entries
+    by_id = {item["id"]: item for item in document["items"]}
+    answer = {"results": [{"rule": rule["id"], "items": {name: marks for name in rule["items"] if name in by_id and (marks := _provenance_marks(by_id[name]))}} for rule in held]}
+    _marked(held, entries, answer, {}, known, "KeepCool")
     return entries
 
 

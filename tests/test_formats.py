@@ -331,6 +331,29 @@ SAMPLES = {
     "pixelenv": {"python": "3.12.4", "pillow": "12.3.0", "numpy": "2.2.6", "made": "2026-01-31T09:30:00Z", "requirements": "0" * 64},
     "audioenv": {"python": "3.12.4", "numpy": "2.2.6", "scipy": "1.15.3", "soundfile": "0.13.1", "pyloudnorm": "0.2.0", "libsndfile": "1.2.2", "made": "2026-01-31T09:30:00Z", "requirements": "0" * 64},
     "pixelmade": {"files": {"red-potion-1.png": "a" * 64, "walk/001.png": "b" * 64}},
+    "provenance": {
+        "generator": "make-sfx",
+        "generator_version": "1.2.0",
+        "parameters": {"material": "wood"},
+        "seed": 7,
+        "layers": [{"source": "a sound library", "file": "door.wav", "license": "CC0", "address": "https://example.org/sounds/1"}],
+        "workflow": {"name": "music"},
+        "models": [{"file": "m.safetensors"}],
+        "prompt": "a wooden door",
+        "negative": "reverb",
+        "comfyui": "0.4.2",
+    },
+    "soundjob": {
+        "item": "door-1",
+        "recipe": {"name": "sfx", "family": "sfx", "sound": {"genre": "effect", "duration": 1.5}, "parameters": {"material": "wood"}},
+        "subject": "door",
+        "variant": 1,
+        "seed": 11,
+        "prompt": "a wooden door closing, dry",
+        "negative": "reverb",
+        "rules": [{"id": "r-001", "scope": {"level": "project"}, "prompt": "dry", "negative": "reverb"}],
+        "out": "/work/out",
+    },
     "parts": {
         "parts": ["head", "sword"],
         "frames": [{"size": [4, 3], "masks": {"head": [1, 2, 9]}, "points": {"origin": [0, 0]}}],
@@ -349,6 +372,9 @@ SAMPLES = {
 
 
 #: For each type a field may declare, a value that is not of that type.
+#: A field that cannot be there with another of the same kind, so that no sample has both (a recipe is made by a workflow or by a command).
+EXCLUDES = {"recipe": {"generator"}}
+
 WRONG = {"array or object": 7, "string": 7, "integer": "7", "number": "7", "boolean": "yes", "object": [], "array": {}, "timestamp": "2026-01-31 09:30"}
 
 
@@ -436,7 +462,7 @@ class EveryKind(Case):
     def test_every_declared_field_is_in_its_sample(self) -> None:
         for name, kind in formats.KINDS.items():
             with self.subTest(kind=name):
-                self.assertEqual(set(SAMPLES[name]), set(kind.required) | set(kind.optional))
+                self.assertEqual(set(SAMPLES[name]), set(kind.required) | set(kind.optional) - EXCLUDES.get(name, set()))
 
     def test_every_declared_field_refuses_a_value_of_another_type(self) -> None:
         for name, kind in formats.KINDS.items():

@@ -59,11 +59,20 @@ parameters read; on a recipe of pictures the same names are the project's own. T
   the node with an input unet_name, and the turbo one comes with the steps, the guidance and the top_p that it needs unless the recipe says its own.
 - negative: only if the workflow has such a node (the music workflow has none: its negative is the encoder zeroed out). With no node, an empty negative is fine.
 - latent: seconds, from the duration; and timing, if the workflow has such a node (Stable Audio), takes the duration as seconds_total.
-- The words of a sound come from the recipe and its subject (and the style, if the recipe names one) and from nothing else: the rules that add words to
-  prompts are written for pictures ("plain background"), and are not looked at for a sound, so none of them can end up in the tags of a piece of music.
+- The words of a sound come from the style, the subject and the rules, in that order, as for a picture, but the rules are those that hold for sounds: the
+  active rules that act on the prompt and name the kind "audio" (and, if they list genres, the genre of the recipe; see rules.applying()). A rule that says
+  nothing of kinds is written for pictures ("plain background") and never reaches a sound, so it cannot end up in the tags of a piece of music. Their words
+  go where the words of the recipe go (the tags of the music workflow, the prompt of the effect one) and their negative words to the negative prompt where the
+  workflow has one; a workflow with none (music) has them left out, and the plan says so.
 
 A job of a sound carries "sound" (what the recipe says), and provenance_of() says where the sound came from, in the shape that formats.provenance_problems
 checks; both go into the item of the round (generate.py).
+
+A recipe of sounds may be made by a command of the project in place of a workflow: {"family": "sfx", "generator": {"command": "make-sfx"}, "subjects": [...],
+"seeds": [...]}, with no "workflow". The name is that of a command declared in keepcool.json, the same kind of command that a source of rounds uses and that a
+person approves once (trust.py). The job then has "generator" ({"command", "run", "cwd"}: the line as it is now), "variant" (the place of its seed among those
+of the subject, from 1) and no workflow or models; its parameters are the command's own, so any name is fine. What the command is given and must give back is
+in soundcommand.py.
 
 Standard library only.
 """
@@ -245,6 +254,26 @@ def workflow_path(project: "str | Path", name: str) -> "tuple[Path, str]":
     raise RecipeError(f'there is no workflow called "{name}". There are: {_shown_names(sorted({*_names(_folder(root, "workflow")), *_names(WORKFLOWS)}))}.')
 
 
+def load_generator(project: "str | Path", name: str) -> dict:
+    """The command that makes the sounds of a recipe, as keepcool.json declares it now: {"command": name, "run": [...], "cwd": "."}.
+
+    RecipeError if keepcool.json does not declare it or declares it wrongly. Whether a person approved it is another question (trust.py), asked when it is run.
+    """
+    path = _project(project) / "keepcool" / "keepcool.json"
+    try:
+        declared = formats.read(path, "config").get("commands", {}) if path.is_file() else {}
+    except (formats.FormatError, OSError) as error:
+        raise RecipeError(str(error)) from None
+    command = declared.get(name)
+    if command is None:
+        raise RecipeError(f'the recipe makes its sounds with the command "{name}", which keepcool.json does not declare. It declares: {_shown_names(sorted(declared))}.')
+    try:
+        rounds.check_command(command)
+    except rounds.RoundError as error:
+        raise RecipeError(f'the command "{name}" of keepcool.json: {error}.') from None
+    return {"command": name, "run": list(command["run"]), "cwd": command.get("cwd") or "."}
+
+
 def _refuse_constant(name: str) -> Any:
     raise ValueError(f"{name} is not a JSON value")
 
@@ -417,7 +446,7 @@ def _settings(job: dict, titles: "dict[str, list[str]]", filled: "dict | None" =
     parameters = job["parameters"]
     sound = job.get("sound") if isinstance(job.get("sound"), dict) else None  # {} is a sound with nothing said of it
     found = [_Setting("prompt", job["prompt"], "prompt", ("text", "text_g"))]
-    if sound is None or "negative" in titles or job["negative"].strip():  # a workflow of sounds may have no negative text at all: it zeroes the conditioning out
+    if sound is None or "negative" in titles or job["negative"].strip():  # a workflow of sounds may have no negative text at all: it zeroes the conditioning out (the words of rules are not built then, see _jobs_of)
         found.append(_Setting("negative", job["negative"], "negative", ("text", "text_g")))
     found.append(_Setting("seed", job["seed"], "sampler", ("seed", "noise_seed")))
     for name, value in parameters.items():
@@ -590,8 +619,13 @@ class _Work:
         self.notes: "list[str]" = []
         self.workflow: "dict | None" = None
         self.workflow_info: "dict | None" = None
+        self.generator: "dict | None" = None
+        self.by_command = "generator" in self.document
         try:
-            self.workflow, self.workflow_info = load_workflow(self.project, self.document["workflow"])
+            if self.by_command:
+                self.generator = load_generator(self.project, self.document["generator"]["command"])
+            else:
+                self.workflow, self.workflow_info = load_workflow(self.project, self.document["workflow"])
         except RecipeError as error:
             self.problems.append((None, str(error)))
         self._styles: "dict[str, dict | None]" = {}
@@ -696,7 +730,8 @@ def _differences(job: dict, origin: Any) -> "list[str]":
         ("style", job["style"], origin.get("style")),
         ("prompt", job["prompt"], origin.get("prompt")),
         ("negative", job["negative"], origin.get("negative")),
-        ("workflow", job["workflow"]["sha256"], before.get("sha256") if isinstance(before, dict) else None),
+        *((("workflow", job["workflow"]["sha256"], before.get("sha256") if isinstance(before, dict) else None),) if job["workflow"] else ()),
+        *((("generator", job["generator"], origin.get("generator")),) if job.get("generator") else ()),
         ("models", sorted(job["models"]), sorted(origin["models"]) if isinstance(origin.get("models"), list) else None),
         ("parameters", job["parameters"], origin.get("parameters")),
         ("sound", job.get("sound"), origin.get("sound")),
@@ -718,17 +753,26 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     for layer in layers:
         if layer is None:
             continue
-        found = formats.parameters_problems(layer[1], f'the {layer[0]}{f" {style_name}" if layer[0] == "style" else ""}: "parameters"', nodes)
+        found = formats.parameters_problems(layer[1], f'the {layer[0]}{f" {style_name}" if layer[0] == "style" else ""}: "parameters"', None if work.by_command else nodes)  # a command has parameters of its own
         if found:
             raise RecipeError("; ".join(found) + ".")
         parameters.update(layer[1])
-    sound = _sound_of(work, subject, parameters, seeds) if work.workflow is not None and saves_sounds(work.workflow) else None  # decided by the workflow
-    if sound is not None and parameters.get("variant") == "turbo" and "variant" not in nodes:
+    sound = _sound_of(work, subject, parameters, seeds) if work.by_command or (work.workflow is not None and saves_sounds(work.workflow)) else None  # decided by the workflow, or by the command
+    if sound is not None and not work.by_command and parameters.get("variant") == "turbo" and "variant" not in nodes:
         for name, value in TURBO_PARAMETERS.items():
             parameters.setdefault(name, value)
-    # A picture recipe draws still pictures: what a rule says of animations or sounds is not for it. The words of the rules do not
-    # reach a sound recipe at all yet (see the top of this file).
-    holding = [] if sound is not None else rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"], kind="image")
+    # What a rule says of pictures is not for a sound, and what it says of sounds is not for a picture: each recipe asks for its own kind (and a sound for its genre).
+    if sound is None:
+        holding = rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"], kind="image")
+    else:
+        holding = rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"], kind="audio", genre=sound.get("genre"))
+    unheard = [rule for rule in holding if rule["acts"]["as"] == "prompt" and rule["acts"].get("negative")] if sound is not None and not work.by_command and "negative" not in _titles(work.workflow or {}) else []
+    if unheard:  # a workflow with no negative prompt (music) cannot take the negative words of a rule: they are left out, and the plan says so
+        holding = [{**rule, "acts": {name: value for name, value in rule["acts"].items() if name != "negative"}} if rule in unheard else rule for rule in holding]
+        for rule in unheard:
+            note = f'the rule {rule["id"]} has negative words, and the workflow "{work.workflow_info["name"] if work.workflow_info else document.get("workflow")}" has no negative prompt: they were left out'
+            if note not in work.notes:
+                work.notes.append(note)
     prompt, given = build_words(style["prompt"] if style else None, subject["prompt"], holding, "prompt")
     negative, given_negative = build_words(style.get("negative") if style else None, subject.get("negative", ""), holding, "negative")
     by_rule: "dict[str, dict]" = {}
@@ -739,7 +783,7 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     order = {rule["id"]: place for place, rule in enumerate(holding)}  # in the order the rules hold, widest first
     by_rule = dict(sorted(by_rule.items(), key=lambda each: order[each[0]]))
     jobs = []
-    for seed in seeds:
+    for variant, seed in enumerate(seeds, 1):
         jobs.append(
             {
                 "item": _item_id(subject["name"], seed, subject["name"] in _whole_names(document)),
@@ -756,6 +800,7 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
                 "recipe": {"name": work.name, "sha256": work.sha},
                 "nodes": copy.deepcopy(nodes),
                 **({"sound": copy.deepcopy(sound)} if sound is not None else {}),
+                **({"generator": copy.deepcopy(work.generator), "variant": variant} if work.by_command else {}),
             }
         )
     if work.workflow is not None:
@@ -776,11 +821,11 @@ def _sound_of(work: "_Work", subject: dict, parameters: dict, seeds: "list[int]"
     document = work.document
     sound = {name: value for source in (document, subject) for name, value in formats._sound_fields(source).items()}
     nodes = document.get("nodes", {})
-    problems = formats.sound_problems(sound, "the sound") + formats.sound_parameter_problems(parameters, nodes, "parameters")
+    problems = formats.sound_problems(sound, "the sound") + ([] if work.by_command else formats.sound_parameter_problems(parameters, nodes, "parameters"))  # the names of the music encoder are the command's own in a recipe of a command
     if not problems:
         if "series" in sound and len(seeds) < sound["series"]:
             problems.append(f'"series" is {sound["series"]} and the subject has {len(seeds)} variant{"" if len(seeds) == 1 else "s"} (seeds): a series needs at least as many variants as it says, so give the subject more seeds')
-        short = "duration" in sound and sound["duration"] < LEAST_LATENT_SECONDS
+        short = "duration" in sound and sound["duration"] < LEAST_LATENT_SECONDS and not work.by_command  # the least is a limit of ComfyUI, not of a command
         if short and not any(node.get("_meta", {}).get("title") == "timing" for node in work.workflow.values() if isinstance(node, dict) and isinstance(node.get("_meta"), dict)):
             problems.append(f'"duration" is {sound["duration"]} s, and this workflow cannot make a sound shorter than {LEAST_LATENT_SECONDS:g} s (the workflow sound-effect shapes a short one, with its timing node)')
         elif short:
@@ -928,7 +973,11 @@ def origin_of(job: dict) -> dict:
     origin: dict = {"family": job["family"], "subject": job["subject"], "seed": job["seed"]}
     if job["style"]:
         origin["style"] = job["style"]
-    origin.update(prompt=job["prompt"], negative=job["negative"], rules=job["rules"], parameters=job["parameters"], models=job["models"], workflow=job["workflow"], recipe=job["recipe"])
+    origin.update(prompt=job["prompt"], negative=job["negative"], rules=job["rules"], parameters=job["parameters"], models=job["models"], recipe=job["recipe"])
+    if job["workflow"] is not None:
+        origin["workflow"] = job["workflow"]
+    if isinstance(job.get("generator"), dict):
+        origin.update(generator=copy.deepcopy(job["generator"]), variant=job["variant"])  # the line of the command as it was: a sound made again is made by that line
     if isinstance(job.get("sound"), dict):
         origin["sound"] = copy.deepcopy(job["sound"])  # a sound drawn again is the same kind of sound
     if job.get("fingerprints"):
@@ -944,7 +993,7 @@ def provenance_of(job: dict, version: "str | None" = None) -> dict:
     if isinstance(job.get("sound"), dict) and "duration" in job["sound"]:
         parameters["duration"] = job["sound"]["duration"]
     provenance: dict = {
-        "version": formats.PROVENANCE_VERSION,
+        "version": 1,  # it says nothing that the first version of the shape cannot say, so a KeepCool that reads only that one reads it too
         "generator": "comfyui",
         "workflow": dict(job["workflow"]),
         "models": [{"file": name, **({"sha256": prints[name]} if isinstance(prints.get(name), str) else {})} for name in job["models"]],
@@ -963,6 +1012,8 @@ def sound_fields(job: dict, version: "str | None" = None) -> dict:
     """What the item of a round says of a sound that a job made, besides its origin: {"sound", "provenance"}; nothing for a job of pictures."""
     if not isinstance(job.get("sound"), dict):
         return {}
+    if isinstance(job.get("generator"), dict):  # a command says where its sound came from itself (soundcommand.py): nothing is made up for it here
+        return {"sound": copy.deepcopy(job["sound"])}
     return {"sound": copy.deepcopy(job["sound"]), "provenance": provenance_of(job, version)}
 
 
@@ -986,6 +1037,9 @@ def again_jobs(project: "str | Path", recipe: str, origins: "list[dict]") -> "li
     for origin in origins:
         subject, seed = origin.get("subject"), origin.get("seed")
         jobs = made.get(subject) if isinstance(subject, str) else None
+        if work.by_command:
+            answers.append((None, f'the recipe "{recipe}" makes its sounds with a command, which is not run to be shown next to an approved sound'))
+            continue
         if jobs is None or work.workflow is None:
             answers.append((None, f'the recipe "{recipe}" has no subject {formats._show(subject)} that can be drawn now'))
             continue
@@ -1126,7 +1180,7 @@ def listing(project: "str | Path") -> dict:
     for name in _names(_folder(root, "recipe")):
         try:
             document, _ = load_recipe(root, name)
-            recipes.append({"name": name, "family": document["family"], "style": document.get("style"), "workflow": document["workflow"], "subjects": len(document["subjects"])})
+            recipes.append({"name": name, "family": document["family"], "style": document.get("style"), **({"generator": document["generator"]["command"]} if "generator" in document else {"workflow": document["workflow"]}), "subjects": len(document["subjects"])})
         except RecipeError as error:
             recipes.append({"name": name, "problem": str(error)})
     for name in _names(_folder(root, "style")):

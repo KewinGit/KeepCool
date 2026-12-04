@@ -305,6 +305,23 @@
         "keepcool": "sound-silences",
         "with": {"inner_s": 5, "threshold_db": -60}
       }
+    },
+    {
+      "key": "sounds-provenance",
+      "default": true,
+      "kinds": ["audio"],
+      "text": {
+        "en": "A sound says where it came from: who made it and, for a sound put together from others, each source with its file, licence and address.",
+        "it": "Un suono dice da dove viene: chi lo ha fatto e, se è composto da altri suoni, ogni fonte con file, licenza e indirizzo."
+      },
+      "defect": {
+        "en": "sound without its provenance",
+        "it": "suono senza provenienza"
+      },
+      "acts": {
+        "as": "check",
+        "keepcool": "sound-provenance"
+      }
     }
   ]
 }

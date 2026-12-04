@@ -1335,12 +1335,37 @@ def sound_problems(sound: Any, where: str) -> list[str]:
     return problems
 
 
-#: How a sound that was generated says where it came from, under "provenance" in the item of a round. The shape is open on purpose: what is
-#: common to every way of making a sound is "version" (of this shape) and "generator" (who made it); the rest depends on the generator, and a
-#: generator that is not known here is only checked for those two. For "comfyui": the workflow (its name, and its SHA-256 if known), the model
-#: files it loaded (each with its SHA-256 if it was known), the parameters it was given, the seed, and the words it was asked with.
-PROVENANCE_VERSION = 1
+#: How a sound says where it came from, under "provenance" in the item of a round (and, for a sound that a command of the project made or that
+#: sits in a folder, in a file of the kind "provenance": see read_provenance()). The shape is open on purpose: what is common to every way of making
+#: a sound is "version" (of this shape) and "generator" (who made it, a name); the rest depends on the generator, and a generator that is not known
+#: here is only checked for those two and for the fields that every shape shares. For "comfyui": the workflow (its name, and its SHA-256 if known),
+#: the model files it loaded (each with its SHA-256 if it was known), the parameters it was given, the seed, and the words it was asked with. For a
+#: command of the project, a folder or any other maker: "generator_version", the "parameters" and "seed" it used, and the "layers" it put the sound
+#: together from, each {"source", "file", "license", "address"}, which say whose sound it is and where it was had.
+#:
+#: Version 1 had the generator and the shape of "comfyui". Version 2 adds "generator_version" and "layers"; what was valid in version 1 is valid
+#: in version 2, and a provenance that does not use the new fields is still written as version 1, so that an older KeepCool reads it.
+PROVENANCE_VERSION = 2
+LAYER_FIELDS = ("source", "file", "license", "address")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def provenance_version(provenance: dict) -> int:
+    """The oldest version of the provenance that can say what this one says: 2 if it has layers or the version of its generator, else 1."""
+    return 2 if "layers" in provenance or "generator_version" in provenance else 1
+
+
+def _layers_problems(layers: Any, where: str) -> list[str]:
+    """The layers of a sound: a list of objects, each field that is there a text. That every layer says all four is not a problem of the shape but a gap that
+    a check marks (provenance_gaps), so that a sound with a layer that says too little is still taken into a round."""
+    if not isinstance(layers, list) or not all(isinstance(layer, dict) for layer in layers):
+        return [f'{where}: "layers" must be a list of objects {{"source", "file", "license", "address"}}, found {_show(layers)}']
+    return [
+        f'{where}: "{name}" of layer {position} must be a text, found {_show(layer[name])}'
+        for position, layer in enumerate(layers, 1)
+        for name in LAYER_FIELDS
+        if name in layer and not isinstance(layer[name], str)
+    ]
 
 
 def provenance_problems(provenance: Any, where: str = 'field "provenance"') -> list[str]:
@@ -1366,10 +1391,64 @@ def provenance_problems(provenance: Any, where: str = 'field "provenance"') -> l
             problems.append(f'{where}: "parameters" must be an object, found {_show(provenance.get("parameters"))}')
         if type(provenance.get("seed")) is not int or not 0 <= provenance["seed"] <= LARGEST_SEED:
             problems.append(f'{where}: "seed" must be a whole number from 0 to {LARGEST_SEED}, found {_show(provenance.get("seed"))}')
-        for name in ("prompt", "negative", "comfyui"):
-            if name in provenance and not isinstance(provenance[name], str):
-                problems.append(f'{where}: "{name}" must be a text, found {_show(provenance[name])}')
+    else:  # the other makers say these only if they have them; a seed that is there must be one
+        if "parameters" in provenance and not isinstance(provenance["parameters"], dict):
+            problems.append(f'{where}: "parameters" must be an object, found {_show(provenance["parameters"])}')
+        if "seed" in provenance and (type(provenance["seed"]) is not int or not 0 <= provenance["seed"] <= LARGEST_SEED):
+            problems.append(f'{where}: "seed" must be a whole number from 0 to {LARGEST_SEED}, found {_show(provenance["seed"])}')
+    for name in ("prompt", "negative", "comfyui", "generator_version"):
+        if name in provenance and not isinstance(provenance[name], str):
+            problems.append(f'{where}: "{name}" must be a text, found {_show(provenance[name])}')
+    if "layers" in provenance:
+        problems += _layers_problems(provenance["layers"], where)
     return problems
+
+
+def provenance_gaps(provenance: Any) -> list[str]:
+    """What a provenance lacks to say where a sound came from, in words, one entry for each thing missing; empty if it is complete.
+
+    Every provenance has a generator. Of "comfyui" the workflow (its name), the model files (at least one) and the seed are needed. Of any other maker
+    (a command of the project, a folder) at least one layer, and every layer says its source, its file, its licence and its address. This is what the check
+    "sound-provenance" marks; it is not what makes a provenance valid (provenance_problems), so a sound with gaps is still taken and judged.
+    """
+    if not isinstance(provenance, dict):
+        return ["provenance"]
+    gaps = []
+    generator = provenance.get("generator")
+    if not _has_text(generator):
+        gaps.append("generator")
+    if generator == "comfyui":
+        workflow = provenance.get("workflow")
+        if not (isinstance(workflow, dict) and _has_text(workflow.get("name"))):
+            gaps.append("workflow")
+        if not (isinstance(provenance.get("models"), list) and provenance["models"]):
+            gaps.append("models")
+        if type(provenance.get("seed")) is not int:
+            gaps.append("seed")
+        return gaps
+    layers = provenance.get("layers")
+    if not (isinstance(layers, list) and layers):
+        return [*gaps, "layers"]
+    for position, layer in enumerate(layers, 1):
+        if not isinstance(layer, dict):
+            gaps.append(f"layer {position}")
+            continue
+        named = layer["source"] if _has_text(layer.get("source")) else (layer["file"] if _has_text(layer.get("file")) else None)
+        gaps += [f"layer {position}{f' ({named})' if named else ''}: {name}" for name in LAYER_FIELDS if not _has_text(layer.get(name))]
+    return gaps
+
+
+def provenance_file_problem(document: dict) -> "str | None":
+    """A file of the kind "provenance": the provenance of a sound, with the envelope of a data file around it. Its "version" is the version of the shape."""
+    found = provenance_problems({name: value for name, value in document.items() if name != "format"}, "the provenance")
+    return "; ".join(found) or None
+
+
+def read_provenance(path: "str | os.PathLike[str]") -> dict:
+    """The provenance in a file of the kind "provenance", as an item of a round carries it (without the envelope's "format"). FormatError if it is not sound."""
+    found = {name: value for name, value in read(path, "provenance").items() if name != "format"}
+    found["version"] = provenance_version(found)  # read() brings it up to the current version; what it says is what the oldest version can say, as when it is written
+    return found
 
 
 def _sound_fields(document: dict) -> dict:
@@ -1380,7 +1459,19 @@ def _sound_fields(document: dict) -> dict:
 def _recipe_needs_two(document: dict) -> bool:
     """Version 2 of the recipe is only needed by a recipe of sounds. Whether a recipe makes sounds is decided by its workflow (see recipes.py), which a
     project may have written itself; the ones that come with KeepCool are known here, and a recipe on any other is written in version 1, which reads as well."""
-    return document.get("workflow") in SOUND_WORKFLOWS
+    return document.get("workflow") in SOUND_WORKFLOWS or "generator" in document
+
+
+#: A recipe of sounds may be made by a command of the project instead of a workflow of ComfyUI: {"generator": {"command": "<name of a command of keepcool.json>"}}.
+#: The command is the one that rounds and checks already have (a line, and the folder it runs in), approved once on a machine like any other (trust.py).
+def generator_problems(generator: Any) -> list[str]:
+    """What is wrong with the "generator" of a recipe: an object that names one command of keepcool.json, and nothing else."""
+    if not isinstance(generator, dict):
+        return [f'field "generator" must be an object like {{"command": "make-sfx"}}, found {_spell(generator)}']
+    problems = [f'field "generator" has "{name}", which is not "command"' for name in generator if name != "command"]
+    if not _has_text(generator.get("command")) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", generator["command"]):
+        problems.append(f'field "generator" needs a "command": the name of a command declared in keepcool.json (letters, digits, dots, dashes and underscores), found {_show(generator.get("command"))}')
+    return problems
 
 
 def style_problem(document: dict) -> "str | None":
@@ -1393,7 +1484,7 @@ def style_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
-def _subject_problems(position: int, subject: dict, nodes: dict) -> list[str]:
+def _subject_problems(position: int, subject: dict, nodes: "dict | None") -> list[str]:
     where = f'"subjects"[{position}]'
     problems = [f'{where}: field "{name}" is missing or is not a text with something in it' for name in ("name", "prompt") if not _has_text(subject.get(name))]
     if "negative" in subject and not isinstance(subject["negative"], str):
@@ -1411,15 +1502,22 @@ def _subject_problems(position: int, subject: dict, nodes: dict) -> list[str]:
 
 def recipe_problem(document: dict) -> "str | None":
     """A recipe says its family and workflow, and has subjects that are whole, no name twice, and seeds for each of them."""
-    problems = [f'field "{name}" must be a text with something in it' for name in ("family", "workflow") if not _has_text(document[name])]
+    problems = [f'field "{name}" must be a text with something in it' for name in ("family", "workflow") if name in document and not _has_text(document[name])]
+    if "generator" in document:
+        problems += generator_problems(document["generator"])
+    if "generator" in document and "workflow" in document:
+        problems.append('a recipe is made by a workflow of ComfyUI ("workflow") or by a command of the project ("generator"), not both')
+    elif "generator" not in document and "workflow" not in document:
+        problems.append('a recipe needs a "workflow" of ComfyUI, or a "generator" (a command of the project that makes the sounds)')
     if "style" in document and not _has_text(document["style"]):
         problems.append(f'field "style" must be the name of a style, found {_show(document["style"])}')
     nodes = document.get("nodes", {})
     if "nodes" in document:
         problems += _linked_problems(nodes)
         nodes = nodes if isinstance(nodes, dict) else {}
+    named = None if "generator" in document else nodes  # the parameters of a command are its own: any name is fine, where a workflow has places for the names it knows
     if "parameters" in document:
-        problems += parameters_problems(document["parameters"], 'field "parameters"', nodes)
+        problems += parameters_problems(document["parameters"], 'field "parameters"', named)
     if "seeds" in document:
         problems += seeds_problems(document["seeds"], 'field "seeds"')
     if "pixel" in document:
@@ -1430,7 +1528,7 @@ def recipe_problem(document: dict) -> "str | None":
         problems.append('field "subjects" needs at least one subject')
     names: "dict[Any, list[int]]" = {}
     for position, subject in enumerate(document["subjects"]):
-        problems += _subject_problems(position, subject, nodes)
+        problems += _subject_problems(position, subject, named)
         if _has_text(subject.get("name")):
             names.setdefault(subject["name"].strip().casefold(), []).append(position)
         if "seeds" not in subject and "seeds" not in document:
@@ -2008,14 +2106,15 @@ KINDS: dict[str, Kind] = {
         Kind("style", 1, required={"prompt": "string"}, optional={"negative": "string", "parameters": "object", "palette": "array", "pixel": "object"}, check=style_problem),
         # keepcool/recipes/<name>.json in the project: what to draw. The family, the style and the workflow it uses, the subjects
         # (each may differ from the recipe), the seeds, the parameters, the nodes of the workflow it links by title, the models.
+        # Version 2 also has the "generator": a command of the project that makes the sounds in place of a workflow ("workflow" is then not there).
         # Version 2: a recipe of sounds (its workflow saves sounds), which may say what kind of sound it makes ("genre", "duration", "loop", "loudness", "series";
         # see sound_problems, which recipes.py applies). Those fields are not checked here, because on a recipe of pictures they are the project's own.
         # A recipe on another workflow is still written in version 1, so that a machine with an older KeepCool reads the recipes of pictures.
         Kind(
             "recipe",
             2,
-            required={"family": "string", "workflow": "string", "subjects": "array"},
-            optional={"style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array", "pixel": "object"},
+            required={"family": "string", "subjects": "array"},
+            optional={"workflow": "string", "generator": "object", "style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array", "pixel": "object"},
             object_lists=("subjects",),
             check=recipe_problem,
             upgrades={1: lambda document: document},
@@ -2072,6 +2171,26 @@ KINDS: dict[str, Kind] = {
         Kind("models", 1, required={"models": "array"}, object_lists=("models",), check=_known_models_problem),
         # The list a project command may write next to its images: subject, family, frames with their durations, scene.
         Kind("sources", 1, required={"items": "array"}, object_lists=("items",)),
+        # <sound>.provenance.json next to a sound of a folder, and provenance.json in the folder that a command writes a sound into: where the sound came from.
+        # The version is the version of the shape (see provenance_problems): 2 adds the generator's version and the layers, and a file of version 1 still reads.
+        Kind(
+            "provenance",
+            2,
+            required={"generator": "string"},
+            optional={"generator_version": "string", "parameters": "object", "seed": "integer", "layers": "array", "workflow": "object", "models": "array", "prompt": "string", "negative": "string", "comfyui": "string"},
+            object_lists=("layers",),
+            check=provenance_file_problem,
+            upgrades={1: lambda document: document},
+            version_for=lambda document: provenance_version(document),
+        ),
+        # The one file that a command of the project is given for each sound it makes: the contract between KeepCool and the command (see soundcommand.py).
+        # The version is the version of the contract.
+        Kind(
+            "soundjob",
+            1,
+            required={"item": "string", "subject": "string", "variant": "integer", "seed": "integer", "recipe": "object", "prompt": "string", "negative": "string", "rules": "array", "out": "string"},
+            object_lists=("rules",),
+        ),
         # parts.json next to the frames of an animation in a project, and copied into its round: the full mask of every named part and the
         # named points of each frame, which the project provides (KeepCool never works them out). Read by parts.py.
         Kind("parts", 1, required={"parts": "array", "frames": "array"}, object_lists=("frames",), check=parts_problem),

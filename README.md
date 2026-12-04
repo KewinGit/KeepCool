@@ -302,9 +302,18 @@ missing. A rule proposed from the notes or the rejections of sounds is made for
 sounds by itself (`learn propose` takes `"kinds"` and `"genres"` when the
 proposal needs to say them). `rules.json` is version 3 when a rule says its kinds
 or genres; older files read as they are, and a file with no such rule is still
-written in the older version. What the rules add to a prompt can be asked of a kind
+written in the older version. What the rules add to a prompt is asked of a kind
 (and genre) too, so that the words for a picture and the words for a sound stay
-apart; the sound generators will use that later.
+apart: a recipe of sounds takes the active rules that act on the prompt and name
+`"audio"` (and its genre, if they list genres), and never the rules of pictures, such as
+"plain background". A rule of sounds that says "no reverb" for effects looks like this:
+
+```json
+{"id": "r-020", "text": "Effects are dry.", "state": "active", "kinds": ["audio"], "genres": ["effect"],
+ "scope": {"level": "project"}, "acts": {"as": "prompt", "prompt": "dry, close", "negative": "reverb, echo"},
+ "defect": "reverb", "evidence": [], "origin": "note", "created": "2026-01-31T09:00:00Z",
+ "history": [{"at": "2026-01-31T09:00:00Z", "state": "active"}]}
+```
 
 ### KeepCool's checks on sounds
 
@@ -330,13 +339,15 @@ item and the others are still checked.
 | `sound-variants` | a variant of a subject too like an earlier one, by correlation, third-octave spectrum and time of the peak all together; each sound is first cut to where it sounds (more than 40 dB under its loudest 2 ms is dropped at the head and the tail), so a copy that starts later or has silence or a noise floor after it is still a copy | `most_correlation` (0.9, within 10 ms of shift), `least_spectral_db` (2, over the bands within `band_range_db` of the strongest), `band_range_db` (40), `least_peak_ms` (10) |
 | `sound-pitch` | median pitch (YIN) out of a band, or spread over a number of semitones | exactly one of `around_hz` (with `semitones`, 1) and `between_hz` (`[low, high]`); `most_spread` (2 semitones) |
 | `sound-loop-seam` | the jump between the end and the start of a loop over a number of the usual steps of the signal (and over -60 dBFS) | `most_steps` (5), `every` (false: only sounds with `sound.loop`) |
+| `sound-provenance` | the sound does not say where it came from, or says it incompletely (see "Where a sound came from") | none. It looks at what the item says, not at the samples, so it runs without the audio environment |
 
-Four are on by default, as starter rules for sounds with wide thresholds, so that
+Five are on by default, as starter rules for sounds. Four have wide thresholds, so that
 sounds that were approved are not marked: `sounds-clipping` (a flat run of more
 than 8 ms at or beyond 0.999 of full scale, with the same sign: a square wave at
 full scale of 62 Hz or more, which is a normal chiptune sound, is not marked), `sounds-near-silence` (the loudest sample under -60
 dBFS), `sounds-dc-offset` (a mean over 0.05) and `sounds-long-silence` (a silence
-inside, under -60 dBFS, of more than 5 s). A project changes or switches one off by
+inside, under -60 dBFS, of more than 5 s). The fifth is `sounds-provenance`: every sound
+says where it came from. A project changes or switches one off by
 taking it (`setup accept --rule sounds-clipping`) and changing or retiring the rule. The
 others run only where a rule asks for them, for example sound effects that must
 be short and must not click:
@@ -427,9 +438,12 @@ format. A recipe of pictures stays in version 1, and a recipe written before
 reads as ever. `series` needs the subject to have at least that many seeds, and
 a `duration` under one second is refused for music (ComfyUI makes at least one
 second; the effect workflow shapes a shorter sound with its timing node, and the
-file is then longer than asked, which the plan says). The words of a sound come from the recipe alone (its subject, and its
-style if it names one): the rules that add words to the prompts of pictures
-(such as "plain background") are not looked at for sounds.
+file is then longer than asked, which the plan says). The words of a sound come from its style (if the recipe
+names one), its subject and the rules that hold for sounds (kind `audio`, and the genre of the recipe, see "Rules for sounds"), in that order and no phrase
+twice; the rules that add words to the prompts of pictures (such as "plain
+background") never reach a sound. The words of the rules go where the words of the recipe go: the `tags` of the music
+workflow and the prompt of the effect one; their negative words go to the negative prompt of the effect workflow. The music workflow has none
+(its negative is the encoder zeroed out), so the negative words of a rule are left out there, and the plan says so.
 
 The workflows come with the plugin and are linked by the titles of their nodes,
 like the picture ones (see `plugin/keepcool/recipes.py`):
@@ -500,6 +514,119 @@ sound is made again the same way: `generate redo` takes the words and the seed
 from the origin. A project that writes its own sounds into a folder can say the
 same `sound` (and a `provenance`) on the items of its `sources.json`; they are
 checked and go into the round as they are.
+
+## Where a sound came from
+
+Every sound can say where it came from, under `"provenance"` in its item of `round.json`. It is an object of the kind `provenance` (version 2; `"version"` is that of the
+shape), which every maker fills in as it knows. What is common: `generator` (who made it, a name). A sound that ComfyUI made says `workflow`, `models`,
+`parameters`, `seed` and the words (version 1 of the shape, as above). A sound that a command made, or that comes from a folder, says
+`generator_version`, the `parameters` and `seed` it used and its `layers`: the sounds it was put together from, each `{"source": whose sound it is,
+"file": which file, "license": under which licence, "address": the URL where it was had}`. What was valid in version 1 is valid in version 2, and
+a provenance that uses nothing of version 2 is still written as version 1.
+
+A sound from a folder says it in one of two ways. In its item of `sources.json` (`"provenance": {...}`, as above), or in a file next to it with the same name and
+`.provenance.json` in place of its extension (`hit.wav` has `hit.provenance.json`), which works with or without a `sources.json`. The file is a data file like the
+others:
+
+```json
+{"format": "keepcool/provenance", "version": 2, "generator": "recorded by hand", "layers": [
+  {"source": "the field recording of a door", "file": "door-take-3.wav", "license": "CC0-1.0", "address": "https://example.org/recordings/door"}]}
+```
+
+An item that has its own `provenance` in `sources.json` does not read the file; a file that cannot be read, or is not in the shape, stops the round and says which sound it is for.
+
+The starter check `sound-provenance` (rule `sounds-provenance`) is on for every sound. It marks a sound that has no provenance, or that has
+a provenance with something missing: no `generator`; for ComfyUI no workflow, no model file or no seed; for a command or a folder no layer, or a layer that lacks its
+`source`, `file`, `license` or `address`. A mark says what is missing, in its text and in its `measures` (`generator`, `gaps`: how many, `missing`: all of them),
+as the marks of the other checks on sounds do. **It only marks.** The sound stays in the round, nothing is hidden or discarded, and an approval is never refused
+because of a mark: the person judges, with the mark in front of them. It needs no audio library and runs where the audio environment is not set up.
+
+## Sounds made by a command of the project
+
+A recipe of sounds can have its sounds made by a command of the project in place of a workflow of ComfyUI: a synthesiser, a mixer of sampled layers, a script of
+procedural effects. It says `"generator"` where it would say `"workflow"` (a recipe has one of the two), and names a command declared in `keepcool.json`, the same kind
+of command that a source of rounds uses:
+
+```json
+{"format": "keepcool/config", "version": 1,
+ "commands": {"make-sfx": {"run": ["python", "tools/make_sfx.py", "{job}"]}}}
+```
+
+```json
+{"format": "keepcool/recipe", "version": 2,
+ "family": "beeps", "generator": {"command": "make-sfx"}, "genre": "effect", "duration": 0.5, "loudness": -18,
+ "parameters": {"mood": "bright"},
+ "subjects": [{"name": "pickup", "prompt": "a short bright beep"}],
+ "seeds": [1, 2, 3]}
+```
+
+`recipe check`, `generate plan`, a yes for the number of sounds, `generate run` and `generate redo` work as for ComfyUI, with no server and no model files: each
+sound is one run of the command. The `parameters` of such a recipe are the command's own: any name is allowed, with a text, a number or true or false.
+The plan says which command it runs and whether it is approved. **The command runs only after a person approved its exact line on this machine** (`kc.py trust`,
+as for any command of the project): a line that is not approved is never run, and the run says so before it makes anything; a line that changed is asked again.
+It runs without a shell, in the folder that `keepcool.json` gives it, the program is found in the `PATH` as for the commands of rounds, and git is only read.
+
+### The contract (version 1)
+
+For each sound the command is given **one JSON file, by its path**: the `{job}` of its line (and the variable `KEEPCOOL_JOB`). A path in the line, and not the
+standard input, because the line of a command has its places for paths already (`{out}` is the folder, as for the sources of rounds), a tool that reads a
+file needs no special case, and the file can be kept and looked at when a sound is wrong. The file is a data file of the kind `soundjob`; its version, 1, is the version
+of this contract:
+
+| Field | What it says |
+|---|---|
+| `format`, `version` | `"keepcool/soundjob"` and the version of the contract (1). A later version adds fields and changes none |
+| `item` | the id of the sound in the round, such as `pickup-2` |
+| `recipe` | `{"name", "family", "sound", "parameters"}`: the name of the recipe, its family, what it says of the sound (`genre`, `duration`, `loop`, `loudness`, `series`; only those it says) and its `parameters` (the style, the recipe and the subject added up, the narrowest winning). The parameters are the command's own and are only here: a parameter called `variant` is `recipe.parameters.variant`, never the top-level `variant` below |
+| `subject` | the name of the subject |
+| `variant` | the place of the seed among the seeds of the subject, from 1 |
+| `seed` | a whole number: the same sound is made again with the same seed, and a new seed asks for another |
+| `prompt`, `negative` | the words of the style, the subject and the rules that hold for sounds (kind `audio`, this genre), as for ComfyUI; a redo adds its words here |
+| `rules` | which rule gave which words: `[{"id", "scope", "prompt"?, "negative"?}]`, so that the command can tell its own words from those of a rule |
+| `out` | the folder to write into: empty, and its own. It is also `{out}` in the line and `KEEPCOOL_OUT` |
+
+The command writes into `out`:
+
+- **Limits**: a sound up to 256 MB and a `provenance.json` up to 1 MB; a text with half of a character in it (a lone surrogate, which JSON can spell and a file cannot hold) in the
+  provenance is refused. The folder `out` must still be the folder it was given when the command ends (not replaced by a link). Each of these is the failure of that sound only.
+- **One sound**: a `.wav`, `.flac`, `.ogg`, `.opus` or `.mp3` whose content is what its name says. Two sounds are an error, and so is any
+  other file, a folder, or a link, except the two below. A command that writes elsewhere has written nothing: KeepCool takes only what is in `out`.
+- **`provenance.json`**, if it can: a file of the kind `provenance` (above), with the `generator` and its `generator_version`, the `parameters` and `seed`
+  it used and the `layers` it used. It goes into the item as it is. Without it, or with a layer that lacks something, the sound is still taken, and the check
+  `sound-provenance` marks what is missing. A `provenance.json` that is not in the shape of the kind is an error, because it cannot be kept.
+- **`error.json`**, `{"error": "what went wrong, for a person"}`, only when it fails.
+
+**It says an error by its exit code**: anything but 0, with the message in `error.json` (or, failing that, what it printed, the last lines of it). An
+`error.json` always means a failure, whatever the code: a command that ends with 0 and wrote one has failed, and a sound beside another code is not used. A job with an error is told with its message, as the failure
+of that sound, and the other sounds go on; the round has those that were made. A command that runs longer than 15 minutes is stopped. A sound that
+was made is never made again by the same run.
+
+An example, `tools/make_sfx.py` (standard library only):
+
+```python
+import json, math, struct, sys, wave
+from pathlib import Path
+
+job = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+out, rate = Path(job["out"]), 22050
+pitch = 220 + job["seed"] % 12 * 40  # the seed decides: the same job gives the same sound
+seconds = job["recipe"]["sound"].get("duration", 0.5)
+with wave.open(str(out / "beep.wav"), "wb") as made:
+    made.setnchannels(1)
+    made.setsampwidth(2)
+    made.setframerate(rate)
+    made.writeframes(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * pitch * n / rate))) for n in range(int(rate * seconds))))
+(out / "provenance.json").write_text(json.dumps({
+    "format": "keepcool/provenance", "version": 2, "generator": "beeper", "generator_version": "1.0",
+    "parameters": {"pitch_hz": pitch, "mood": job["recipe"]["parameters"].get("mood")}, "seed": job["seed"],
+    "layers": [{"source": "a sine wave computed by this script", "file": "tools/make_sfx.py", "license": "MIT",
+                "address": "https://example.org/my-game/tools/make_sfx.py"}],
+}), encoding="utf-8")
+```
+
+The origin of each sound says the command (its name and its line as it was), the variant and the seed, so that `generate redo` makes a sound again the same way
+(a new seed, or words added to the prompt). A redo is refused if the line of the command, or the recipe, changed since the sound was made: make a new plan.
+A sound made by a command is not drawn again beside an approved one when something changes (there are no model files to compare).
 
 ## What is where
 

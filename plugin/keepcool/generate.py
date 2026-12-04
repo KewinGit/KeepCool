@@ -76,6 +76,12 @@ and the pixel art chain and the rules that add words to prompts left out. The it
 "provenance" (recipes.provenance_of), next to its origin, which says the seed and the words, so a sound is drawn again as a picture is: redo, with the same
 workflow and recipe, or a new seed.
 
+Sounds by a command: a recipe with a "generator" (recipes.py) is planned and run the same way, but no server is asked or started and nothing is compared with an approved sound (there
+are no model files). The plan says which command is run, and that it is not approved yet if it is not; the run refuses to start while a line is not approved (trust.py),
+before any sound is made. Each sound is one run of the command (soundcommand.py) with its seed, counted against the yes like a job sent to ComfyUI; a command that fails
+fails that sound only, and what it said of where the sound came from goes into the item of the round as its "provenance". A round of such sounds is redone with a new seed or
+other words as any other, with the command line as it was when the sound was made (the redo is refused if the line, or the recipe, changed since).
+
 Standard library only.
 """
 
@@ -99,7 +105,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import beforeafter, comfy, formats, inside, locks, models, pixel, recipes, remote, rounds, rules, server, trust, votes
+from . import beforeafter, comfy, formats, inside, locks, models, pixel, recipes, remote, rounds, rules, server, soundcommand, trust, votes
 
 #: The folder of the plans, in the keepcool folder of the project. It is kept out of git (see setup.py).
 FOLDER = "generated"
@@ -215,7 +221,7 @@ def _parts(root: Path, jobs: "list[dict]") -> "dict[str, str]":
     return {
         "recipe": _digest(sorted({job["recipe"]["sha256"] for job in jobs})),
         "style": _digest(styles),
-        "workflow": _digest(sorted({job["workflow"]["sha256"] for job in jobs})),
+        "workflow": _digest(sorted({job["workflow"]["sha256"] if job["workflow"] else _digest(job["generator"]) for job in jobs})),  # what draws: the workflow, or the line of the command
         "rules": _digest([[job["item"], job["rules"]] for job in jobs]),
         "models": _digest(sorted({name for job in jobs for name in job["models"]})),
         "jobs": _digest([_essence(job) for job in jobs]),
@@ -226,7 +232,7 @@ def _parts(root: Path, jobs: "list[dict]") -> "dict[str, str]":
 _PARTS_SAY = {
     "recipe": "the recipe",
     "style": "a style",
-    "workflow": "the workflow",
+    "workflow": "the workflow or the command",
     "rules": "the rules that add words",
     "models": "the models it needs",
     "jobs": "the pictures themselves (words, parameters, seeds)",
@@ -289,7 +295,7 @@ def _kind_of_job(job: dict) -> tuple:
     size = [parameters.get(name) if type(parameters.get(name)) in (int, float) else None for name in ("width", "height")]  # an old round may say anything
     if isinstance(job.get("sound"), dict):  # a sound takes its time from how long it is
         size = [job["sound"].get("duration"), None]
-    return (job["workflow"].get("sha256"), *size)
+    return (job["workflow"].get("sha256") if job["workflow"] else _digest(job["generator"]), *size)
 
 
 def _models_info(root: Path, jobs: "list[dict]", home: "str | Path | None", models_folder: "str | Path | None") -> dict:
@@ -365,7 +371,8 @@ def plan(
     normal = found["jobs"]
     now, fingerprint_notes = _fingerprinter(root, home, models_folder)
     running = _once(lambda: (version, None) if version is not None else _asked_version(home))  # the version of the server is asked at most once for the whole plan
-    proposal, compare_notes = _compare(root, recipe, found["family"], normal, now, running) if compare else (None, [])
+    by_command = any(job.get("generator") for job in normal)  # a sound made by a command has no model files or workflow to compare, and no server
+    proposal, compare_notes = _compare(root, recipe, found["family"], normal, now, running) if compare and not by_command else (None, [])
     again = proposal["jobs"] if proposal else []
     jobs = [*again, *normal]
     if not jobs:
@@ -396,7 +403,7 @@ def plan(
         "rules": _rules_adding_words(jobs),
         "changes": found["changes"],
         "missing": found["missing"],
-        "notes": [*found["notes"], *compare_notes, *_rejected_notes(root, found["family"], jobs, now, running), *fingerprint_notes, *_pixel_notes(root, jobs, home)],
+        "notes": [*found["notes"], *compare_notes, *([] if by_command else _rejected_notes(root, found["family"], jobs, now, running)), *fingerprint_notes, *_pixel_notes(root, jobs, home), *_command_notes(root, jobs, home)],
     }
     if again:
         document["compare"] = {"family": found["family"], "changed": proposal["changed"], "pictures": proposal["pictures"], "most": beforeafter.MOST_PER_RUN}
@@ -495,6 +502,17 @@ def _pixel_notes(root: Path, jobs: "list[dict]", home: "str | Path | None") -> "
 
 #: The words for a recipe that has the pixel art chain on, on a machine that has no environment for it.
 _NO_PIXEL_ENVIRONMENT = "pixel art is on for this recipe and its environment is not set up: run python kc.py pixel setup (it says what it would install and how much, and installs nothing without a yes)."
+
+
+def _command_notes(root: Path, jobs: "list[dict]", home: "str | Path | None") -> "list[str]":
+    """What a person should know before saying yes to sounds that a command makes: which line it runs, and that it is not approved on this machine yet, if it is not."""
+    notes = []
+    for generator in {_digest(job["generator"]): job["generator"] for job in jobs if job.get("generator")}.values():
+        line = " ".join(generator["run"])
+        notes.append(f'The sounds are made by the command "{generator["command"]}" ({line}), run once for each sound.')
+        if not trust.is_approved(root, {"run": generator["run"], "cwd": generator["cwd"]}, Path(home) if home is not None else None):
+            notes.append(f'The command "{generator["command"]}" is not approved on this machine, so the run would not start it: approve it with python -m keepcool.trust ask --project <project> --name {generator["command"]} (it shows the whole line, and nothing runs before a person says yes).')
+    return notes
 
 
 def _make_folder(root: Path, document: dict) -> Path:
@@ -1231,6 +1249,85 @@ class _Painter:
         return taken, left
 
 
+class _CommandPainter(_Painter):
+    """A pass whose sounds are made by a command of the project (soundcommand.py): one run of the command for each sound, one at a time, with no server.
+
+    What a yes covers is counted as for ComfyUI (reserve(): a job is written in the state before it goes, and never more than the "at_most" of the plan), a sound
+    that was made is never made again, and a command that was cut short by a stop is made again, because what it had written was in a folder that is gone.
+    """
+
+    def draw(self) -> None:
+        """Makes the sounds that are waiting. GenerateError, before any command is run, if one of the lines was not approved on this machine."""
+        self.version = None
+        items = self.one["items"]
+        todo = [each for each in items if each["state"] in ("waiting", "queued") or (each["state"] == "failed" and self.one.get("retry"))]
+        allowed = trust.allowed(self.root, Path(self.home) if self.home is not None else None)
+        for job in {each["item"]: self.jobs[each["item"]] for each in todo}.values():
+            generator = job["generator"]
+            if not allowed({"run": generator["run"], "cwd": generator["cwd"]}):
+                raise GenerateError(
+                    f'the command "{generator["command"]}" ({" ".join(generator["run"])}) is not approved on this machine, so nothing was run. '
+                    f"A person approves it with: python -m keepcool.trust ask --project <project> --name {generator['command']}; then run the same command again."
+                )
+        for place, each in enumerate(todo):
+            if each["state"] == "queued":  # a run that was stopped while the command ran: nothing of it is kept
+                self.out(each, "the run was stopped while the command was running")
+            elif each["state"] == "failed":
+                each.update(state="waiting")
+                for name in ("reason", "freed", "over"):
+                    each.pop(name, None)
+            self.make(each, allowed)
+            if self.pause_s > 0 and place < len(todo) - 1:
+                self.say(f"waiting {self.pause_s:g} seconds before the next sound")
+                time.sleep(self.pause_s)
+
+    def make(self, each: dict, allowed: "Callable[[dict], bool]" = lambda command: False) -> None:  # type: ignore[override]
+        """Runs the command for one item. What goes wrong with this sound is the failure of this item only, and the others go on."""
+        job = self.jobs[each["item"]]
+        if self.reserve(each) is None:
+            return
+        began = time.monotonic()
+        try:
+            made = soundcommand.run(job, self.root, allowed, self.folder)
+        except soundcommand.JobFailed as error:
+            self.out(each, soundcommand._writable(str(error)))
+            self.fail(each, soundcommand._writable(str(error)))
+            return
+        except rounds.NotAllowed as error:
+            self.out(each, str(error))
+            raise GenerateError(str(error)) from None
+        except Exception as error:  # whatever went wrong with the output of this sound is the failure of this sound: the others go on (_Stopped and Ctrl-C are not raised in here)
+            why = soundcommand._writable(f"the command could not be run for this sound: {error}")
+            self.out(each, why)
+            self.fail(each, why)
+            return
+        snapshot = dict(each)
+        for name in ("unsure", "reason", "job", "submitted", "taken_out"):
+            each.pop(name, None)
+        each.update(state="done", file=f"{self.folder.name}/{made.file.name}", seconds=round(time.monotonic() - began, 2))
+        if made.provenance is not None:
+            each["provenance"] = made.provenance
+        try:
+            self.save()
+        except formats.FormatError as error:  # what the command said cannot be written to the state: this sound fails, as it was, and the others go on
+            each.clear()
+            each.update(snapshot)
+            made.file.unlink(missing_ok=True)
+            why = soundcommand._writable(f"what the command made could not be kept in the state of the run: {error}")
+            self.out(each, why)
+            self.fail(each, why)
+            return
+        made_so_far = sum(1 for one in self.one["items"] if one["state"] == "done")
+        self.say(f"{made_so_far} of {len(self.one['items'])} made: {each['item']} ({each['seconds']:g} s)")
+
+    def cancel(self) -> "tuple[int, int]":
+        """A stop while a command runs: the command was stopped with it (rounds.run_command), so the item is simply to be made again. Nothing is taken out of a queue."""
+        for each in self.one["items"]:
+            if each["state"] == "queued":
+                self.out(each, "the run was interrupted while the command was running")
+        return 0, 0
+
+
 #: What a run says when the chain is on and this machine has no environment for it (the plan said so already).
 _NO_PIXEL_ENVIRONMENT_RUN = "pixel art is on for this recipe and its environment is not set up, so the pictures went into the round as they were drawn: run python kc.py pixel setup, then python kc.py pixel again on the round to make them small."
 
@@ -1666,6 +1763,7 @@ def _go(
             return _already_done(state, document, existing, how_to_go_on, unasked)
         resumed = bool(existing)
         one = existing or _make_pass(state, document, action, jobs, extra)
+        by_command = bool(one["jobs"]) and all(job.get("generator") for job in one["jobs"])  # sounds made by a command of the project: no server is asked or started
         _sent(state)  # an older state is counted before anything changes in it
         one["state"] = "running"
         if resumed and not one.get("reopened"):  # a pass that is open again only for a picture that was fetched draws nothing
@@ -1681,10 +1779,12 @@ def _go(
             if not ended:
                 ended.append(_end_server(home, one, keep_when_auto if keep is None else keep, say, state["runner"]["token"]))
 
-        with server.drawing(home), _terminating():
+        with (contextlib.nullcontext() if by_command else server.drawing(home)), _terminating():
             painter = None
             try:
-                if one.get("reopened"):  # nothing is drawn, so no server is needed: one that runs says its version
+                if by_command:
+                    client, started, pid_there = None, False, None
+                elif one.get("reopened"):  # nothing is drawn, so no server is needed: one that runs says its version
                     client, started, pid_there = _running_server(home), False, None
                 else:
                     client, started, pid_there = _server(home, say, document["recipe"], root)
@@ -1695,7 +1795,7 @@ def _go(
                     one["server"] = {"started": True, "pid": record.get("pid"), "began": record.get("began"), "by": state["runner"]["token"]}  # which server it was: another one that is there days later is not this run's to stop
                 if client is not None:
                     client.client = _client_name(document["id"])
-                painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s, document["at_most"])
+                painter = (_CommandPainter if by_command else _Painter)(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s, document["at_most"])
                 painter.save()
                 painter.draw()
                 painter.reduce(end_server)
@@ -1796,6 +1896,8 @@ def run(
             else:
                 entry["origin"] = _origin(job, each, document["id"], extra["version"])
             entry.update(recipes.sound_fields(job, extra["version"]))
+            if isinstance(each.get("provenance"), dict):  # what a command said of where its sound came from
+                entry["provenance"] = each["provenance"]
             out.append(entry)
         return out
 
@@ -1843,18 +1945,22 @@ def _split(pairs: "list[str] | None", option: str, words: str) -> "dict[str, str
 
 def _again(root: Path, origin: dict, item: str) -> dict:
     """The job that made an item, rebuilt from its origin, with the nodes of the recipe: only if the recipe and the workflow are what they were."""
-    for name in ("recipe", "workflow"):
+    by_command = isinstance(origin.get("generator"), dict)  # made by a command of the project: the line of the command takes the place of the workflow
+    for name in ("recipe",) if by_command else ("recipe", "workflow"):
         if not isinstance(origin.get(name), dict) or not isinstance(origin[name].get("name"), str) or not isinstance(origin[name].get("sha256"), str):
             raise GenerateError(f'"{item}" does not say which {name} drew it, so it cannot be drawn again with the same.')
-    for name in ("subject", "family", "seed", "prompt", "negative", "parameters", "models", "rules"):
+    for name in ("subject", "family", "seed", "prompt", "negative", "parameters", "models", "rules", *(("variant",) if by_command else ())):
         if name not in origin:
             raise GenerateError(f'the origin of "{item}" has no "{name}", so it cannot be drawn again with the same.')
     try:
         now = recipes.describe(root, origin["recipe"]["name"], [origin["subject"]], only_missing=False)["jobs"]
-        found = recipes.load_workflow(root, origin["workflow"]["name"])[1]
+        found = None if by_command else recipes.load_workflow(root, origin["workflow"]["name"])[1]
     except (recipes.RecipeError, formats.FormatError, rules.RulesError, OSError) as error:
         raise GenerateError(f'"{item}" cannot be drawn again: {error}') from None
-    if now[0]["recipe"]["sha256"] != origin["recipe"]["sha256"] or found["sha256"] != origin["workflow"]["sha256"]:
+    if by_command:
+        if now[0]["recipe"]["sha256"] != origin["recipe"]["sha256"] or now[0].get("generator") != origin["generator"]:
+            raise GenerateError(f'"{item}" cannot be made again with the same recipe and command: the recipe "{origin["recipe"]["name"]}" or the line of the command "{origin["generator"].get("command")}" changed since it was made. Make a plan for the recipe as it is now.')
+    elif now[0]["recipe"]["sha256"] != origin["recipe"]["sha256"] or found["sha256"] != origin["workflow"]["sha256"]:
         raise GenerateError(f'"{item}" cannot be drawn again with the same recipe and workflow: the recipe "{origin["recipe"]["name"]}" or the workflow "{origin["workflow"]["name"]}" changed since it was drawn. Make a plan for the recipe as it is now.')
     return {
         "item": item,
@@ -1867,9 +1973,10 @@ def _again(root: Path, origin: dict, item: str) -> dict:
         "rules": origin["rules"],
         "parameters": origin["parameters"],
         "models": origin["models"],
-        "workflow": origin["workflow"],
+        "workflow": None if by_command else origin["workflow"],
         "recipe": origin["recipe"],
         "nodes": now[0]["nodes"],
+        **({"generator": _copy(origin["generator"]), "variant": origin["variant"]} if by_command else {}),
         **({"sound": origin["sound"]} if isinstance(origin.get("sound"), dict) else {}),
         **({"fingerprints": dict(origin["fingerprints"])} if isinstance(origin.get("fingerprints"), dict) else {}),
     }
@@ -2030,7 +2137,7 @@ def redo(
                 job = next(job for job in one["jobs"] if job["item"] == identifier)
                 out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], **_files_of(made[identifier]),
                             "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])}),
-                            **recipes.sound_fields(job, extra["version"])})  # a sound drawn again says its new seed and words, not those of the one it replaces
+                            **recipes.sound_fields(job, extra["version"]), **({"provenance": made[identifier]["provenance"]} if isinstance(made[identifier].get("provenance"), dict) else {})})  # a sound drawn again says its new seed and words, not those of the one it replaces
             else:
                 out.append(_kept(root, base["folder"], old, kept_folder, document["family"]))
         return out

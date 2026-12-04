@@ -15,7 +15,7 @@ from keepcool import checks, formats, ownchecks, pixel, rounds, rules, setup
 from .pictures_for_tests import BLUE, GREEN, RED, png
 
 DEFAULT_KEYS = ["frames-silhouette-jump", "frames-colours", "frames-stray-pixels"]
-SOUND_KEYS = ["sounds-clipping", "sounds-near-silence", "sounds-dc-offset", "sounds-long-silence"]  # on by default too, for sounds only (see test_soundchecks.py)
+SOUND_KEYS = ["sounds-clipping", "sounds-near-silence", "sounds-dc-offset", "sounds-long-silence", "sounds-provenance"]  # on by default too, for sounds only (see test_soundchecks.py)
 
 
 def own(name: str, **parameters: object) -> dict:

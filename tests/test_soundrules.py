@@ -21,7 +21,9 @@ from .pictures_for_tests import RED, png
 from .test_learning import FAMILY, PROMPT, Case as LearningCase, reject
 from .test_recipes import Case as RecipeCase
 
-SOUND_KEYS = ["sounds-clipping", "sounds-near-silence", "sounds-dc-offset", "sounds-long-silence"]
+SOUND_KEYS = ["sounds-clipping", "sounds-near-silence", "sounds-dc-offset", "sounds-long-silence"]  # the starter checks that run in the audio environment
+PROVENANCE_KEY = "sounds-provenance"  # the one that is on by default too and runs without it
+SAID = {"version": 2, "generator": "a tool", "layers": [{"source": "a library", "file": "a.wav", "license": "CC0", "address": "https://example.org/a"}]}  # a provenance that says enough
 
 
 def own(name: str, **parameters: object) -> dict:
@@ -224,7 +226,7 @@ class Holding(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         added = rules.accept_starter(Path(folder.name), ["sounds-clipping"])
         self.assertEqual((added[0]["kinds"], added[0]["acts"]["with"]["most_run_ms"]), (["audio"], 8))
-        self.assertEqual([rule["starter"] for rule in rules.defaults(Path(folder.name))], ["frames-silhouette-jump", "frames-colours", "frames-stray-pixels", "sounds-near-silence", "sounds-dc-offset", "sounds-long-silence"])
+        self.assertEqual([rule["starter"] for rule in rules.defaults(Path(folder.name))], ["frames-silhouette-jump", "frames-colours", "frames-stray-pixels", "sounds-near-silence", "sounds-dc-offset", "sounds-long-silence", "sounds-provenance"])
 
 
 class Learned(LearningCase):
@@ -354,9 +356,9 @@ class Round(unittest.TestCase):
             {
                 "items": [
                     {"id": "rose", "subject": "rose", "file": "rose.png", "family": "things"},
-                    {"id": "hit", "subject": "hit", "file": "hit.wav", "family": "things", "sound": {"genre": "effect", "duration": 0.1}},
-                    {"id": "theme", "subject": "theme", "file": "theme.wav", "family": "things", "sound": {"genre": "music", "loop": True, "loudness": -16}},
-                    {"id": "blip", "subject": "blip", "file": "blip.wav", "family": "things"},
+                    {"id": "hit", "subject": "hit", "file": "hit.wav", "family": "things", "sound": {"genre": "effect", "duration": 0.1}, "provenance": SAID},
+                    {"id": "theme", "subject": "theme", "file": "theme.wav", "family": "things", "sound": {"genre": "music", "loop": True, "loudness": -16}, "provenance": SAID},
+                    {"id": "blip", "subject": "blip", "file": "blip.wav", "family": "things", "provenance": SAID},
                 ]
             },
         )
@@ -384,7 +386,7 @@ class Round(unittest.TestCase):
 
     def test_the_starter_checks_on_sounds_hold_for_sounds_only(self) -> None:
         held = self.held()
-        self.assertEqual(sorted(held), sorted(f"starter-{key}" for key in SOUND_KEYS))
+        self.assertEqual(sorted(held), sorted(f"starter-{key}" for key in [*SOUND_KEYS, PROVENANCE_KEY]))
         for rule in held.values():
             self.assertEqual((rule["items"], rule["kinds"], rule["default"]), (["hit", "theme", "blip"], ["audio"], True))
 
@@ -485,16 +487,18 @@ class Round(unittest.TestCase):
         self.rule(own("sound-attack"), kinds=["audio"])
         with mock.patch.object(audio, "status", return_value={"ready": False}), mock.patch.object(audio, "check", side_effect=audio.AudioError("there is no environment for sounds")):
             outcome = checks.run(self.project, self.round, lambda command: True, self.home)
-        self.assertEqual({entry["state"] for entry in outcome["checks"]}, {"not run"})
-        for entry in outcome["checks"]:
+        needing = [entry for entry in outcome["checks"] if entry["rule"] != f"starter-{PROVENANCE_KEY}"]
+        self.assertEqual({entry["state"] for entry in needing}, {"not run"})
+        for entry in needing:
             self.assertIn("python kc.py audio setup", entry["problem"])
             self.assertEqual(entry["items"], {})
+        self.assertEqual(next(entry for entry in outcome["checks"] if entry["rule"] == f"starter-{PROVENANCE_KEY}")["state"], "done")  # it needs no environment
         self.assertEqual(formats.read(self.folder / "checks.json", "checks")["version"], 2)  # "not run" is what version 2 of the checks added
 
     def test_an_environment_that_is_there_and_fails_is_a_failure_with_its_own_words(self) -> None:
         with mock.patch.object(audio, "status", return_value={"ready": True}), mock.patch.object(audio, "check", side_effect=audio.AudioError("the audio program ended with 1")):
             outcome = checks.run(self.project, self.round, lambda command: True, self.home)
-        self.assertEqual({(entry["state"], entry["problem"]) for entry in outcome["checks"]}, {("failed", "the audio program ended with 1")})
+        self.assertEqual({(entry["state"], entry["problem"]) for entry in outcome["checks"] if entry["rule"] != f"starter-{PROVENANCE_KEY}"}, {("failed", "the audio program ended with 1")})
 
     def test_the_command_does_not_call_a_default_that_could_not_run_a_failure_and_says_which_environment_is_missing(self) -> None:
         def run_main() -> "tuple[int, str]":

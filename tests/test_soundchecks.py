@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     LIBRARIES = False
 
-from keepcool import formats, ownchecks
+from keepcool import checks, formats, ownchecks
 
 needs_libraries = unittest.skipUnless(LIBRARIES, "NumPy, SciPy, soundfile and pyloudnorm are not installed here")
 
@@ -98,7 +98,7 @@ class Case(unittest.TestCase):
 
 class TheTables(Case):
     def test_the_names_and_the_parameters_are_the_ones_the_rules_may_use(self) -> None:
-        on_sounds = {name: entry for name, entry in ownchecks.REGISTRY.items() if entry.looks_at == ownchecks.SOUNDS}
+        on_sounds = {name: entry for name, entry in ownchecks.REGISTRY.items() if entry.looks_at == ownchecks.SOUNDS and name != checks.PROVENANCE_CHECK}  # that one needs no samples, and checks.py runs it
         self.assertEqual(set(soundchecks.CHECKS), set(on_sounds))
         self.assertEqual(set(soundchecks.DEFAULTS), set(on_sounds))
         for name, entry in on_sounds.items():
@@ -119,7 +119,7 @@ class TheTables(Case):
 
     def test_the_starter_rules_that_are_on_by_default_run_with_what_they_say(self) -> None:
         starters = [entry for entry in __import__("keepcool").rules.starter("en") if entry["default"] and "kinds" in entry]
-        self.assertEqual(len(starters), 4)
+        self.assertEqual(len(starters), 5)  # four that look at the samples and the provenance one, which checks.py runs
         for entry in starters:
             self.assertEqual(ownchecks.problems(entry["acts"]["keepcool"], entry["acts"].get("with")), [])
             self.assertEqual(entry["kinds"], ["audio"])

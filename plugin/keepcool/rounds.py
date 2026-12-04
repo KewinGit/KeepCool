@@ -16,7 +16,9 @@ there is. One item:
 with, if wanted, an "id", a "title" to show, "ms" (one number, or one per frame) for a sheet, and any
 field of the project's own, which is kept. A sound may say what it is, `"sound": {"genre": "music", "duration": 30, "loop": true,
 "loudness": -16, "series": 3}` (only the fields that are known; see formats.sound_problems), and where it came from, under "provenance"
-(formats.provenance_problems); both are checked, and both go into round.json as they are. A sound made by a recipe has them from the recipe. Next to the items, "sequences" says which of them are also seen
+(formats.provenance_problems); both are checked, and both go into round.json as they are. A sound made by a recipe has them from the recipe. A sound of a folder
+may also have its provenance in a file next to it, named like the sound with ".provenance.json" in place of its extension (hit.wav, hit.provenance.json), with or
+without a sources.json; an item of the list that says its own "provenance" does not read it. Next to the items, "sequences" says which of them are also seen
 one after the other, named by their id:
 
     "sequences": [{"title": "Combo", "items": ["slash", "backslash", "uppercut"]}]
@@ -232,8 +234,35 @@ def _named(folder: Path, skipped: "Path | None") -> "list[Item]":
             items.append(animation)
             files = [path for path in files if path not in pictures_here]
         for path in files:
-            items.append(Item(subject=subject if place != folder else _TRY.sub("", path.stem) or path.stem, family=None, type=FILES[path.suffix.lower()][1], file=_checked(path)))
+            items.append(_beside(Item(subject=subject if place != folder else _TRY.sub("", path.stem) or path.stem, family=None, type=FILES[path.suffix.lower()][1], file=_checked(path)), folder))
     return items
+
+
+#: What a file with the provenance of a sound is called, next to the sound: "hit.wav" has "hit.provenance.json".
+PROVENANCE_SUFFIX = ".provenance.json"
+
+
+def provenance_file(sound: Path) -> Path:
+    """Where the provenance of a sound that sits in a folder is, if it has one: next to it, with the name of the sound and ".provenance.json" in place of its extension."""
+    return sound.with_name(sound.stem + PROVENANCE_SUFFIX)
+
+
+def _beside(item: Item, folder: Path) -> Item:
+    """The provenance of a sound, read from the file next to it, if the item has none of its own (a list that says it wins) and the file is there.
+
+    The file is of the kind "provenance" and is read as a file of the folder: a link that leads out of it is not followed. A file that is not sound is a
+    problem of the round, told with the sound it is for, because a provenance that is silently left out would look like a sound that has none.
+    """
+    if item.type != "audio" or item.file is None or "provenance" in item.extra:
+        return item
+    beside = provenance_file(item.file)
+    if not _regular(beside, folder):
+        return item
+    try:
+        item.extra["provenance"] = formats.read_provenance(beside)
+    except formats.FormatError as error:
+        raise RoundError(str(error)) from None
+    return item
 
 
 def _resolved(path: Path) -> "Path | None":
@@ -318,6 +347,8 @@ def _entry(folder: Path, entry: dict) -> Item:
         item.sheet = _sheet(folder, entry["sheet"], entry.get("ms", DEFAULT_MS))
         first = item.sheet["file"]
     item.subject = (entry.get("subject") or _TRY.sub("", first.stem) or first.stem).strip()
+    if "provenance" not in entry:
+        item = _beside(item, folder)  # a sound of a list may have its provenance in a file next to it
     for name, problems_of in (("sound", formats.sound_problems), ("provenance", formats.provenance_problems)):
         if name in entry and item.type == "audio":  # what a sound says of itself, and where it came from: the rules read the first, so it is looked at here; on a picture it is the project's own field
             found = problems_of(entry[name], f'"{name}"')

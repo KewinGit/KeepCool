@@ -123,6 +123,11 @@ def _uses(project: Path, config: dict) -> "dict[str, list[str]]":
     for name, source in config.get("sources", {}).items():
         if isinstance(source, dict):
             add(source.get("command"), f"source: {name}")
+    for path in sorted((project / "keepcool" / "recipes").glob("*.json")):
+        with contextlib.suppress(formats.FormatError, OSError):
+            generator = formats.read(path, "recipe").get("generator")
+            if isinstance(generator, dict):
+                add(generator.get("command"), f"recipe: {path.stem}")
     for path in sorted((project / "keepcool" / "scenes").glob("*.json")):
         with contextlib.suppress(formats.FormatError, OSError):  # one that cannot be read says nothing, and stops nothing
             add(formats.read(path, "scene").get("command"), f"scene: {path.stem}")

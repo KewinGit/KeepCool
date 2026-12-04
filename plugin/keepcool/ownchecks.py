@@ -9,6 +9,7 @@ pictures, here).
 
 The checks on sounds (looks_at SOUNDS, run by audiolab/soundchecks.py in the audio environment) are named with "sound-" in front, and a rule
 that names one holds for sounds only ("kinds": ["audio"], see formats.kinds_problems()). Of them, only the starter rules switch some on by default.
+The exception is sound-provenance, which looks at no samples: checks.py runs it itself, with the standard library, and it needs no environment.
 
 The checks on named parts and points (looks_at PARTS, run by pixelart/partchecks.py) are never on by default, and a rule names the parts or points
 in "with" (the names of a parts file, see parts.py).
@@ -82,6 +83,8 @@ REGISTRY: "dict[str, Own]" = {
         Own("sound-variants", SOUNDS, "variants of one subject that are too alike: correlation, third-octave spectrum and time of the peak all close", {"most_correlation": ("number", 0, 1), "least_spectral_db": ("number", 0, 60), "least_peak_ms": ("number", 0, 10000), "band_range_db": ("number", 1, 120)}),
         Own("sound-pitch", SOUNDS, "the median pitch is outside a band, or its spread is over most_spread semitones", {"around_hz": ("number", 20, 5000), "semitones": ("number", 0, 48), "between_hz": ("range", 20, 5000), "most_spread": ("number", 0, 48)}, either=("around_hz", "between_hz")),
         Own("sound-loop-seam", SOUNDS, "the jump between the last and the first sample of a loop is over most_steps typical steps of the signal", {"most_steps": ("number", 0, 1000), "every": ("boolean",)}),
+        # The one check on sounds that needs no audio library: it reads what the item says of where the sound came from, so checks.py runs it itself.
+        Own("sound-provenance", SOUNDS, "the sound does not say where it came from, or says it incompletely: no generator; for ComfyUI no workflow, model file or seed; for a command or a folder no layer, or a layer without its source, file, licence or address"),
     )
 }
 
