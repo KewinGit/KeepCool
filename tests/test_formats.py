@@ -27,6 +27,14 @@ SAMPLES = {
         "rounds_without_approval": 3,
         "rule_after": 3,
         "hook": "carry-to-game",
+        "export": {"to": "game/sheets", "columns": 16, "on_approval": True},
+    },
+    "sheet": {
+        "image": "knight.png",
+        "cell": [24, 32],
+        "columns": 2,
+        "origin": [12, 30],
+        "animations": {"walk": {"start": 0, "frames": [{"cell": 0, "ms": 100}, {"cell": 1, "ms": 100}], "loop": True, "signals": [{"frame": 1, "name": "footstep"}]}},
     },
     "machine": {
         "comfyui": {"url": "http://127.0.0.1:8188", "start_command": None},

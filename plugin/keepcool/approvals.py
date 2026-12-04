@@ -34,6 +34,10 @@ was carried. The entry then has "product": {"at": ..., "paths": [...]}; carried 
 the old one, which goes to "earlier". A hook that fails, or says what cannot be believed, changes nothing of its
 entry, and the other entries go on.
 
+An animation may also keep its parts file (files.parts, copied from the round: the export reads the points named "origin"
+from it) and the "loop" and "signals" its item carried from the project's sources.json; see export.py for what they mean.
+If keepcool.json says "export": {"on_approval": true, ...}, store() exports the families it stored animations of.
+
 Standard library only.
 """
 
@@ -204,10 +208,28 @@ def store(project: "str | Path", round_name: str) -> dict:
                 _forget(leftover)
             raise
     answer["stored"] = [entry["id"] for entry in new]
+    _export_on_approval(project, config, new, answer)
     earlier = {entry["id"]: [old["id"] for old in found["approved"] if (old["family"], old["subject"]) == (entry["family"], entry["subject"])] for entry in new}
     if any(earlier.values()):
         answer["earlier"] = {name: ids for name, ids in earlier.items() if ids}
     return answer
+
+
+def _export_on_approval(project: Path, config: dict, new: "list[dict]", answer: dict) -> None:
+    """If the project asked for it ("export": {"on_approval": true}), exports the families whose animations were just stored.
+
+    What happens is told in the answer, under "export" or "export_problem": the pictures are kept whatever the export says.
+    """
+    wanted = config.get("export", {})
+    families = list(dict.fromkeys(entry["family"] for entry in new if "frames" in entry["files"]))
+    if not wanted.get("on_approval") or not families:
+        return
+    from . import export  # here, not at the top: the export reads this module's registry
+
+    try:
+        answer["export"] = export.run(project, families=families)
+    except (OSError, ValueError) as error:  # ExportError, FormatError, PictureError, ApprovalError
+        answer["export_problem"] = _one_line(str(error))
 
 
 def _plan(project: Path, folder: Path, document: dict, vote: dict) -> dict:
@@ -241,19 +263,34 @@ def _plan(project: Path, folder: Path, document: dict, vote: dict) -> dict:
         source = _in_round(folder, item["large"], image=True)
         copies.append((source, f"large{source.suffix.lower()}"))
         files["large"] = copies[-1][1]
+    if item.get("parts") is not None:
+        if "frames" not in files:
+            raise _Problem('"parts" goes with an animation, and this item is not one')
+        source = _in_round(folder, item["parts"], suffix=".json")
+        copies.append((source, "parts.json"))
+        files["parts"] = "parts.json"
+    problems = formats.animation_fields_problems(item, len(files["frames"]) if "frames" in files else None)
+    if problems:
+        raise _Problem("; ".join(problems))
     origin = vote.get("origin") if isinstance(vote.get("origin"), dict) else item.get("origin")
     return {"id": identifier, "item": item, "copies": copies, "files": files, "origin": origin, "adopt": None}
 
 
-def _in_round(folder: Path, name: Any, image: bool = False) -> Path:
-    """A file that round.json names: it must be in the folder of the round, links followed, and be there."""
+def _in_round(folder: Path, name: Any, image: bool = False, suffix: "str | None" = None) -> Path:
+    """A file that round.json names: it must be in the folder of the round, links followed, and be there.
+
+    suffix, if given, is the one kind of file wanted (the parts file is ".json", which a picture or a sound is not).
+    """
     if not isinstance(name, str) or not name.strip() or "\0" in name or ":" in name or name.startswith(("/", "\\")):
         raise _Problem(f"{name!r}: not a relative path inside the folder of the round")
     path = (folder / name.replace("\\", "/")).resolve()
     if not path.is_relative_to(folder):
         raise _Problem(f"{name}: outside the folder of the round")
     kind = rounds.FILES.get(path.suffix.lower())
-    if kind is None or (image and kind[1] != "image"):
+    if suffix is not None:
+        if path.suffix.lower() != suffix:
+            raise _Problem(f"{name}: not a {suffix} file")
+    elif kind is None or (image and kind[1] != "image"):
         raise _Problem(f"{name}: not a kind of file kept here ({', '.join(sorted(rounds.FILES))})")
     if not path.is_file():
         raise _Problem(f"{name}: this file is gone from the round")
@@ -300,6 +337,9 @@ def _entry(project: Path, target: Path, entry_id: str, document: dict, vote: dic
         files[name] = [{**frame, "file": f"{where}/{frame['file']}"} for frame in value] if name == "frames" else f"{where}/{value}"
     item = plan["item"]
     entry = {"id": entry_id, "family": document["family"] if document["family"].strip() else "family", "subject": item["subject"], "type": item["type"], "round": document["round"], "item": plan["id"], "files": files}
+    for name in ("loop", "signals"):  # what the project says of an animation, for the export (checked in _plan)
+        if name in item:
+            entry[name] = item[name]
     if plan["origin"]:
         entry["origin"] = plan["origin"]
     entry["approved"] = formats.timestamp()
@@ -508,6 +548,8 @@ def main(arguments: "list[str] | None" = None) -> int:
         print(f"keepcool: {_one_line(str(error))}", file=sys.stderr)
         return 1
     print(json.dumps(answer))
+    if answer.get("export_problem"):
+        print(f"keepcool: the approved pictures are kept, but the export did not run: {answer['export_problem']}", file=sys.stderr)
     if answer["problems"]:
         told = "; ".join(f"{problem.get('item') or problem.get('id')}: {problem['problem']}" for problem in answer["problems"])
         print(f"keepcool: {len(answer['problems'])} {word}: {_one_line(told)}", file=sys.stderr)

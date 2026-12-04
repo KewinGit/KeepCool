@@ -561,8 +561,13 @@ def _files_problems(files: Any) -> list[str]:
         isinstance(frames, list) and frames and all(isinstance(frame, dict) and is_project_path(frame.get("file")) for frame in frames)
     ):
         problems.append('field "files": "frames" must be a list of objects, with at least one, each with a "file" that is a path inside the project')
+    elif "frames" in files and not all("ms" not in frame or (_number(frame["ms"]) and frame["ms"] > 0) for frame in frames):
+        # Any positive number: a round takes a decimal, and a registry written before GIF times were cut may hold more than LONGEST_FRAME_MS.
+        problems.append('field "files": the "ms" of a frame must be a number above 0')
     if "large" in files and not is_project_path(files["large"]):
         problems.append(f'field "files": "large" must be a path inside the project, found {_show(files["large"])}')
+    if "parts" in files and not is_project_path(files["parts"]):
+        problems.append(f'field "files": "parts" must be a path inside the project, found {_show(files["parts"])}')
     return problems
 
 
@@ -573,6 +578,8 @@ def _entry_problems(entry: dict) -> list[str]:
         problems.append(f'field "approved" must be {_spell_type("timestamp")}, found {_show(entry.get("approved"))}')
     if "origin" in entry and not isinstance(entry["origin"], dict):
         problems.append(f'field "origin" must be an object, found {_spell(entry["origin"])}')
+    frames = entry["files"].get("frames") if isinstance(entry.get("files"), dict) else None
+    problems += animation_fields_problems(entry, len(frames) if isinstance(frames, list) else None)
     if entry.get("product") is not None:
         problems += _product_problems(entry["product"])
     return problems
@@ -899,10 +906,12 @@ def _known_models_problem(document: dict) -> "str | None":
 
 
 def _config_problem(document: dict) -> "str | None":
-    """The counts of rounds, which are asked for as a whole number of at least one."""
+    """The counts of rounds, which are asked for as a whole number of at least one, and what the project says of its export."""
     problems = [
         f'field "{name}" must be at least 1, found {document[name]}' for name in ("rule_after", "rounds_without_approval") if name in document and document[name] < 1
     ]
+    if "export" in document:
+        problems += _export_config_problems(document["export"])
     return "; ".join(problems) or None
 
 
@@ -1486,6 +1495,115 @@ def pixel_problems(pixel: Any, where: str = 'field "pixel"', nested: bool = True
     return problems
 
 
+# What the export of an animation needs: the fields a project writes on its items, the "export" section of the config, and the sheet.
+
+#: The longest name a signal may have, and the longest time one frame of a sheet may stay (the same as a round allows).
+LONGEST_SIGNAL = 64
+LONGEST_FRAME_MS = 60_000
+
+#: The most columns a sheet may be asked to have.
+MOST_COLUMNS = 1024
+
+
+def _signal_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= LONGEST_SIGNAL and not any(ord(letter) < 32 or ord(letter) == 127 for letter in value)
+
+
+def animation_fields_problems(entry: dict, count: "int | None") -> list[str]:
+    """What is wrong with "loop" and "signals", the fields a project may write on an animation for the export; empty if they are fine or not there.
+
+    "loop" is true or false. "signals" is a list of {"frame", "name"}: a frame of the animation, counted from 0, and a short text
+    for what the product should do there. count is the number of frames; None means the entry is not an animation, which has neither field.
+    """
+    problems: list[str] = []
+    if ("loop" in entry or "signals" in entry) and count is None:
+        return ['"loop" and "signals" go with an animation, and this is not one']
+    if "loop" in entry and type(entry["loop"]) is not bool:
+        problems.append(f'field "loop" must be true or false, found {_show(entry["loop"])}')
+    if "signals" in entry:
+        signals = entry["signals"]
+        if not isinstance(signals, list):
+            problems.append(f'field "signals" must be an array, found {_spell(signals)}')
+        else:
+            for position, signal in enumerate(signals):
+                where = f'field "signals"[{position}]'
+                if not isinstance(signal, dict):
+                    problems.append(f"{where} must be an object like {{\"frame\": 3, \"name\": \"hit\"}}, found {_show(signal)}")
+                    continue
+                if type(signal.get("frame")) is not int or not 0 <= signal["frame"] < (count or 0):
+                    problems.append(f'{where}: "frame" must be a whole number from 0 to {(count or 0) - 1} (the animation has {count} frames), found {_show(signal.get("frame"))}')
+                if not _signal_name(signal.get("name")):
+                    problems.append(f'{where}: "name" must be a text of 1 to {LONGEST_SIGNAL} characters, with no control characters, found {_brief(signal.get("name"))}')
+    return problems
+
+
+def _export_config_problems(export: Any) -> list[str]:
+    """The "export" section of keepcool.json: "to" (a folder inside the project), "columns" and "on_approval"."""
+    if not isinstance(export, dict):
+        return [f'field "export" must be an object, found {_spell(export)}']
+    problems = []
+    if "to" in export:
+        to = export["to"]
+        names = [part for part in to.replace("\\", "/").split("/") if part not in ("", ".")] if is_project_path(to) else []
+        if not names:
+            problems.append(f'"export": "to" must be a folder inside the project, written as a relative path and not the project itself, found {_brief(to)}')
+        elif names[0].rstrip(". ").casefold() == "keepcool":  # the same rule as export.py, which also looks at the folder on the disk
+            problems.append('"export": "to" must not be in keepcool/, which holds what KeepCool keeps: name another folder')
+    if "columns" in export and not (type(export["columns"]) is int and 1 <= export["columns"] <= MOST_COLUMNS):
+        problems.append(f'"export": "columns" must be a whole number from 1 to {MOST_COLUMNS}, found {_brief(export["columns"])}')
+    if "on_approval" in export and type(export["on_approval"]) is not bool:
+        problems.append(f'"export": "on_approval" must be true or false, found {_brief(export["on_approval"])}')
+    if export.get("on_approval") is True and "to" not in export:
+        problems.append('"export": "on_approval" needs a "to", the folder the sheets are written in')
+    return problems
+
+
+def sheet_problem(document: dict) -> "str | None":
+    """A sheet is whole: a cell, a place for its origin inside it, and animations whose frames are cells in rows of their own."""
+    problems = []
+    cell, columns, origin = document["cell"], document["columns"], document["origin"]
+    if not _whole_numbers(cell, 2, 1):
+        problems.append(f'field "cell" must be [width, height], two whole numbers of at least 1, found {_brief(cell)}')
+    if columns < 1:
+        problems.append(f'field "columns" must be at least 1, found {columns}')
+    if not _whole_numbers(origin, 2) or (_whole_numbers(cell, 2, 1) and not (origin[0] < cell[0] and origin[1] < cell[1])):
+        problems.append(f'field "origin" must be [x, y], a point inside the cell, found {_brief(origin)}')
+    if not isinstance(document["image"], str) or not document["image"].strip() or "/" in document["image"] or "\\" in document["image"]:
+        problems.append(f'field "image" must be the name of a file, with no folder, found {_brief(document["image"])}')
+    seen: "dict[int, str]" = {}
+    for name, animation in document["animations"].items():
+        where = f'animation "{name}"'
+        if not isinstance(animation, dict):
+            problems.append(f"{where} must be an object, found {_spell(animation)}")
+            continue
+        frames = animation.get("frames")
+        if not (isinstance(frames, list) and frames and all(isinstance(frame, dict) for frame in frames)):
+            problems.append(f'{where}: "frames" must be a list of objects, with at least one')
+            continue
+        for position, frame in enumerate(frames):
+            cell_index, ms = frame.get("cell"), frame.get("ms")
+            if type(cell_index) is not int or cell_index < 0:
+                problems.append(f'{where}: frame {position} needs a "cell", a whole number from 0, found {_brief(cell_index)}')
+            elif cell_index in seen:
+                problems.append(f'{where}: frame {position} is in cell {cell_index}, which is already the cell of a frame of "{seen[cell_index]}"')
+            else:
+                seen[cell_index] = name
+            if type(ms) is not int or not 1 <= ms <= LONGEST_FRAME_MS:
+                problems.append(f'{where}: frame {position} needs "ms", a whole number from 1 to {LONGEST_FRAME_MS}, found {_brief(ms)}')
+            if type(cell_index) is int and type(animation.get("start")) is int and cell_index != animation["start"] + position:
+                problems.append(f'{where}: frame {position} must be in cell {animation["start"] + position} (its "start" plus {position}), found {cell_index}')
+        start = animation.get("start")
+        if type(start) is not int or start != frames[0].get("cell") or (columns >= 1 and start % columns):
+            problems.append(f'{where}: "start" must be the cell of its first frame, and the first cell of a row, found {_brief(start)}')
+        if type(animation.get("loop")) is not bool:
+            problems.append(f'{where}: "loop" must be true or false, found {_brief(animation.get("loop"))}')
+        if not isinstance(animation.get("signals"), list):
+            problems.append(f'{where}: "signals" must be an array')
+        else:
+            problems += [f"{where}: {problem}" for problem in animation_fields_problems(animation, len(frames))]
+    return "; ".join(problems) or None
+
+
 KINDS: dict[str, Kind] = {
     kind.name: kind
     for kind in (
@@ -1504,6 +1622,7 @@ KINDS: dict[str, Kind] = {
                 "rounds_without_approval": "integer",
                 "rule_after": "integer",
                 "hook": "string",
+                "export": "object",
             },
             check=_config_problem,
         ),
@@ -1626,6 +1745,8 @@ KINDS: dict[str, Kind] = {
         ),
         # keepcool/registry.json in the project: the approved images, where they come from, where they ended up.
         Kind("registry", 1, required={"approved": "array"}, object_lists=("approved",), check=registry_problem),
+        # <family>.json in the folder the project exports to: the sheet picture of a family of approved animations, and where each frame and signal is in it.
+        Kind("sheet", 1, required={"image": "string", "cell": "array", "columns": "integer", "origin": "array", "animations": "object"}, check=sheet_problem),
         # pages/<id>.json in the user's .keepcool folder: one file per open page, rewritten whole at every change of
         # state, so that another tool can list the pages and show them elsewhere.
         Kind(

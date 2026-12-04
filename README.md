@@ -93,6 +93,85 @@ animation item (a path inside that folder, without `..`), or, without
 frames. The file is checked when the round is made (the number of entries and the
 size of each frame too) and copied into the round.
 
+## Exporting approved animations
+
+The approved animations of a family can be exported as one sheet picture and one
+JSON file, for the game or the product to read. For each subject of the family
+the latest approved animation is exported; stills are not.
+
+```
+python kc.py export --project . --family knight --to game/sheets
+python kc.py export --project . --all
+```
+
+`keepcool/keepcool.json` may have an `export` section; without it the command
+needs `--to`:
+
+```json
+{"export": {"to": "game/sheets", "columns": 16, "on_approval": true}}
+```
+
+- `to` is the folder the sheets are written in: a relative path inside the
+  project, with no `..`, not the project itself and not `keepcool/`. `--to`
+  replaces it for one run, and is held to the same rules.
+- `columns` (default 16) is the most cells in a row; a row is never wider than
+  the longest animation. `--columns` replaces it for one run.
+- `on_approval` (default false) exports a family by itself each time an
+  animation of it is approved. The approval is kept whatever the export says.
+
+For a family called `knight` this writes `knight.png` and `knight.json`:
+
+```json
+{
+  "format": "keepcool/sheet",
+  "version": 1,
+  "image": "knight.png",
+  "cell": [24, 32],
+  "columns": 8,
+  "origin": [12, 30],
+  "animations": {
+    "Knight walk": {
+      "start": 0,
+      "frames": [{"cell": 0, "ms": 100}, {"cell": 1, "ms": 120}],
+      "loop": true,
+      "signals": [{"frame": 1, "name": "footstep"}]
+    }
+  }
+}
+```
+
+- The keys of `animations` are the subjects as they were written (spaces and
+  capitals included), not folder names.
+- Every cell has the same size, the smallest that holds every frame of the
+  family with all the frames' origins on one point. Cell `i` is the rectangle
+  whose top left pixel is `x = i % columns * cell[0]`, `y = i // columns * cell[1]`
+  in the picture. `origin` is a pixel of the cell, `[x, y]` counted from the top
+  left of the cell with y going down, and a frame is drawn with its own origin
+  on it. The rest of the cell is transparent.
+- The origin of a frame is the point named `origin` in the parts file of its
+  animation, when the file has it for that frame; otherwise the bottom centre of
+  the frame, `(width // 2, height - 1)`.
+- Every animation starts at the first cell of a row; frame `k` of an animation is
+  in cell `start + k`. Animations are in alphabetical order of their subject.
+- `loop` and `signals` are written by your project on the item in
+  `sources.json`: `"loop": false` for an animation that plays once, and
+  `"signals": [{"frame": 3, "name": "hit"}]` for what the product should do at a
+  frame (counted from 0; the name is a text of 1 to 64 characters). A round
+  refuses a frame that is not in the animation. Without them an animation loops
+  and has no signals. The `ms` of a frame is rounded to a whole number and kept
+  between 1 and 60000 when the sheet is made. A round is not changed after it is made, so changing
+  `loop` or `signals` of an animation that is approved already needs a new
+  round and a new approval; the sheet then takes the latest.
+- The same approved pictures give the same bytes (with the same build of zlib:
+  another one may compress the same pixels to other bytes, which decode to the
+  same picture). A `<family>.png` or `<family>.json` that is in the folder
+  already is replaced only if it is the sheet of an earlier export; otherwise
+  the export stops, and writes nothing. Frames are read when they are
+  PNG or GIF; a frame in another kind of file stops the export and says which.
+
+The hook that carries one approved picture into the product (the `hook` of
+`keepcool.json`) is separate and stays as it is.
+
 ## What you approve, and what that covers
 
 KeepCool has checks of its own on animations, from the frames alone: a silhouette

@@ -46,6 +46,11 @@ Do this for every collected round that has something approved.
 
 1. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" approve store --round <round>` keeps the approved files, with where they come from. It needs no other yes. Say where they are. If "earlier" names pictures of the same subject that were approved before, say that they stay too.
 2. If `keepcool/keepcool.json` has a "hook" (the command that carries pictures into the product), ask once whether to carry them there now. After a yes: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" approve carry --round <round>`. If it says that the command is not approved, do step 3 of "Opening a page" for it. Say what was carried and what was not.
+3. If the answer of `approve store` has "export", the project exports its sheets on approval (`"export": {"on_approval": true}` in `keepcool/keepcool.json`): say which sheets were written. If it has "export_problem", say it as it is: the pictures are kept, and `python "${CLAUDE_PLUGIN_ROOT}/kc.py" export --project . --family <family>` tries again once it is mended.
+
+## Exporting a sheet
+
+When asked for the sheet of an animation family, or for what a game reads: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" export --project . --family <family>` (or `--all`), with `--to <folder inside the project>` unless `keepcool.json` has `"export": {"to": ...}`. It writes `<family>.png` and `<family>.json` ("keepcool/sheet": cell, origin, and for each animation its cells, `loop` and `signals`) from the latest approved animation of each subject; stills are not exported. The origin of a frame is the point "origin" of its parts file, else its bottom centre. To make an animation not loop or give it signals, the project writes `"loop": false` and `"signals": [{"frame": 3, "name": "hit"}]` on its item in `sources.json`, before the round is made: a round that is made cannot take them later. Say where the files are. Never write them by hand.
 
 ## What was learned
 

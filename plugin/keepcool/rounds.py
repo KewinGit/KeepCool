@@ -1086,6 +1086,9 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
             frames = _frames(item)
         except pictures.PictureError as error:
             raise RoundError(f"{own.as_posix()}: {error}") from None
+        fields = formats.animation_fields_problems(item.extra, len(frames) if frames else None)  # "loop" and "signals", which the export reads
+        if fields:
+            trouble.append(f'{own.as_posix()}: ' + "; ".join(fields))
         if item.file is not None:
             entry["file"] = f"images/{identifier}{item.file.suffix.lower()}"
             _put(ready / entry["file"], item.file)
@@ -1197,7 +1200,7 @@ def _frames(item: Item) -> "list[tuple[Path | bytes, str, int]]":
     if item.file is not None and item.file.suffix.lower() == ".gif":
         frames = pictures.read_gif(item.file.read_bytes())
         if len(frames) > 1:
-            return [(pictures.write_png(picture), ".png", ms) for picture, ms in frames]
+            return [(pictures.write_png(picture), ".png", min(ms, LONGEST_MS)) for picture, ms in frames]  # a GIF may say more than a round allows
     return []
 
 
