@@ -15,13 +15,29 @@ How it is started, in this order:
    approved commands of trust.py. For that very reason it must never be read from a file of a project: a project can come
    from anywhere, and a command named in its files would run as soon as the project is opened, with no page and no yes.
    Only the machine config, which no repository holds, is a place for it.
-2. On Windows, the server inside Comfy Desktop, without opening the app. Its folders are read from the configuration of the
-   app (the base folder, in %APPDATA%/ComfyUI/config.json), and it is run with the arguments the app gives it. The base
-   folder must be given as --base-directory: without it the server starts but sees no model at all (empty lists in its node
-   information, and a refusal of every workflow), which looks like a working server. It listens on 127.0.0.1 only. If the
-   structure is not what is expected, which an update of the app can bring about, nothing is started: the message says what is
-   missing, and asks for a start command in the machine config.
-3. Elsewhere, with no command, nothing is started: the address of a running ComfyUI or a command is needed.
+2. Each way below that is installed on this machine, tried in this order; the first that gives a usable command wins. A way
+   that is installed but cannot be used (a file is missing or broken, a dependency of the server is not met) is set aside with
+   its reason, and the next one is tried. The servers are started without opening the app, listen on 127.0.0.1 only, and
+   only an address of this machine is started. Their server is checked once it answers: if it offers no checkpoint, the
+   result says so.
+   a. Comfy Desktop 1, on Windows. Its folders are read from the configuration of the app (the base folder, in
+      %APPDATA%/ComfyUI/config.json), and it is run with the arguments the app gives it. The base folder must be given as
+      --base-directory: without it the server starts but sees no model at all (empty lists in its node information, and a
+      refusal of every workflow), which looks like a working server.
+   b. Comfy Desktop 2, on Windows, macOS and Linux. Its registry (installations.json) lists the installations; the one used
+      most recently that has a server, a Python and an environment that meets the pins of its requirements.txt is run from its
+      own folder with the arguments of its record (the folders it adopted, its instance file of model paths, its input and
+      output folders, its launch arguments).
+   c. A comfy-cli workspace, on the same systems: the default workspace of its config.ini, else the most recent one, else
+      the default folder, run with its own Python and, for the default workspace, its launch extras.
+   If the structure of a way is not what is expected, which an update of the app can bring about, that way is not started: when
+   no way works, the message says what is missing in each way that was found, and asks for an address or a start command.
+   The arguments of the apps (launch arguments, launch extras) are cut down: --port and --listen are KeepCool's, the manager
+   is prepared by the app and not by KeepCool, and an option the server does not declare is left out; the result says which.
+   These files are the person's own application data on this machine, like the start command, and never a file of a project:
+   for that reason a path in them that is not absolute is never used (it would be taken from the folder of a project).
+   The pins (name==version) of the requirements.txt of the server are checked against its environment, in every one of these ways.
+3. With none of these installed and no command, nothing is started: the address of a running ComfyUI or a command is needed.
 
 The process. On Windows it is created with CREATE_NO_WINDOW and nothing else, never with DETACHED_PROCESS: the python.exe of
 a virtual environment is only a launcher, which starts the real interpreter as a child. With DETACHED_PROCESS the launcher has
@@ -45,14 +61,17 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import configparser
 import contextlib
 import csv
 import json
+import locale
 import math
 import os
 import re
 import signal
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -531,26 +550,524 @@ def _desktop_folders() -> "tuple[Path, Path] | None":
     return Path(os.environ["APPDATA"]), Path(os.environ["LOCALAPPDATA"])
 
 
-def _plan(config: Settings) -> "tuple[str, list[str], Path, bool]":
-    """How to start the server: a name for the way, the command, the folder to run it in, and whether it is the one of Comfy Desktop."""
+#: Where Comfy Desktop 2 keeps its registry, by folder name: the order in which they are looked for depends on the system.
+_DESKTOP2_NAMES = ("Comfy Desktop", "comfyui-desktop-2")
+_LOCAL = ("127.0.0.1", "localhost")
+_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9._+]+)")
+_RECORD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+class _Unusable(Exception):
+    """An installation that cannot be used; the message says why."""
+
+
+def _foreign_json(path: Path) -> Any:
+    """What a JSON file of another program holds. ValueError says why it cannot be read (too big, unreadable, not JSON)."""
+    try:
+        if path.stat().st_size > _MAX_FOREIGN_FILE:
+            raise ValueError("it is far too big")
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{path} cannot be read ({str(error)[:100]})") from None
+
+
+def _number(value: Any) -> "float | None":
+    """A real number from a foreign file (a boolean is not one), or None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:  # an integer of hundreds of digits
+            return None
+        return number if math.isfinite(number) else None
+    return None
+
+
+def _normal(name: str) -> str:
+    """The name of a package as PEP 503 writes it, so that comfy_aimdo, Comfy-Aimdo and comfy.aimdo are one."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _release_and_rest(version: str) -> "tuple[tuple[int, ...], tuple[str, int] | None, str] | None":
+    """A version cut into its release numbers, its pre-release tag, and what follows; None if it does not look like one."""
+    found = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:[-_.]?(alpha|beta|preview|pre|rc|a|b|c)[-_.]?(\d*))?(.*)", version)
+    if not found:
+        return None
+    release = [int(one) for one in found.group(1).split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    tag = {"alpha": "a", "beta": "b", "preview": "rc", "pre": "rc", "c": "rc"}.get(found.group(2) or "", found.group(2))
+    pre = (tag, int(found.group(3) or 0)) if tag else None
+    return tuple(release), pre, re.sub(r"[-_.]+", ".", found.group(4)).strip(".")
+
+
+def _same_version(installed: str, wanted: str) -> bool:
+    """Whether two spellings of a version are the same one: 1.0 and 1.0.0, 2.0rc1 and 2.0.0-rc1. A local part (+cu121) of the
+    installed version counts only if the pin has one."""
+    have, want = installed.strip().lower(), wanted.strip().lower()
+    if "+" not in want:
+        have = have.split("+", 1)[0]
+    if have == want:
+        return True
+    left, right = _release_and_rest(have), _release_and_rest(want)
+    return left is not None and left == right
+
+
+def _site_packages(venv_folder: Path, system: str) -> "Path | None":
+    """The site-packages of a virtual environment: on Windows Lib/site-packages; elsewhere the lib/pythonX.Y that pyvenv.cfg
+    names, else the highest one there is (compared as numbers: python3.10 is after python3.9)."""
+    if system == "win32":
+        site = venv_folder / "Lib" / "site-packages"
+        return site if site.is_dir() else None
+    try:
+        for line in (venv_folder / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() in ("version", "version_info"):
+                numbers = re.match(r"\s*(\d+)\.(\d+)", value)
+                if numbers and (venv_folder / "lib" / f"python{numbers.group(1)}.{numbers.group(2)}" / "site-packages").is_dir():
+                    return venv_folder / "lib" / f"python{numbers.group(1)}.{numbers.group(2)}" / "site-packages"
+    except OSError:
+        pass
+
+    def numbers_of(path: Path) -> "tuple[int, ...]":
+        return tuple(int(one) for one in re.findall(r"\d+", path.parent.name))
+
+    found = [one for one in (venv_folder / "lib").glob("python*/site-packages") if one.is_dir()]
+    return max(found, key=numbers_of) if found else None
+
+
+def _pinned_problems(code: Path, python: Path, system: str) -> "list[str]":
+    """The packages that the requirements.txt of the server pins, and that its environment lacks or has in another version.
+
+    Only lines of the exact form name==version count; anything with a marker, an extra, a URL or another comparison is not a pin.
+    An environment that is not found (no pyvenv.cfg next to the folder of the Python, no site-packages) is not checked, and
+    neither is a requirements file that cannot be read: nothing is said then, because nothing is known.
+    """
+    try:
+        if (code / "requirements.txt").stat().st_size > _MAX_FOREIGN_FILE:
+            return []
+        lines = (code / "requirements.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    pins: "list[tuple[str, str]]" = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if any(mark in line for mark in ";[@><~!"):
+            continue
+        found = _PIN.fullmatch(line)
+        if found:
+            pins.append((found.group(1), found.group(2)))
+    venv_folder = python.parent.parent
+    if not pins or not (venv_folder / "pyvenv.cfg").is_file():
+        return []
+    try:
+        site = _site_packages(venv_folder, system)
+        if site is None:
+            return []
+        installed: "dict[str, set[str]]" = {}
+        for entry in site.iterdir():
+            stem = entry.name[: -len(".dist-info")] if entry.name.endswith(".dist-info") else entry.name[: -len(".egg-info")] if entry.name.endswith(".egg-info") else None
+            if stem is None:
+                continue
+            if entry.name.endswith(".egg-info"):
+                stem = re.sub(r"-py\d+(?:\.\d+)*$", "", stem)
+            name, _, version = stem.rpartition("-")
+            if name:
+                installed.setdefault(_normal(name), set()).add(version)
+    except OSError:
+        return []
+    problems = []
+    for name, wanted in pins:
+        have = installed.get(_normal(name))
+        if have is None:
+            problems.append(f"{name} is missing, wanted {wanted}")
+        elif not any(_same_version(one, wanted) for one in have):
+            problems.append(f"{name} {sorted(have)[0]}, wanted {wanted}")
+    return problems
+
+
+def _dependency_reason(code: Path, python: Path, system: str, advice: str) -> "str | None":
+    problems = _pinned_problems(code, python, system)
+    if not problems:
+        return None
+    more = f" and {len(problems) - 3} more" if len(problems) > 3 else ""
+    return f"its environment does not match the requirements of its ComfyUI ({'; '.join(problems[:3])}{more}). {advice}"
+
+
+def _launch_options(text: str, declared: "set[str]") -> "tuple[list[str], list[str], list[str]]":
+    """The arguments that an app keeps for its server, cut down to the ones KeepCool can pass on.
+
+    Returns what is kept, in order; what is left out because the app prepares it before it launches (the manager); and what is
+    left out because the server does not declare it. --port and --listen are dropped without a word: KeepCool sets them.
+    A ValueError says that the text cannot be split (a quote that is never closed).
+    """
+    # The same way on every system: quotes work anywhere in a word (--output-directory="D:\My Images"), and a backslash is only a
+    # backslash, because the apps write Windows paths into these lines.
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""
+    lexer.commenters = ""
+    tokens = list(lexer)
+    groups: "list[list[str]]" = []
+    stray: "list[str]" = []
+    for token in tokens:
+        if token.startswith("-"):
+            groups.append([token])
+        elif groups:
+            groups[-1].append(token)
+        else:
+            stray.append(token)
+    kept: "list[str]" = []
+    manager: "list[str]" = []
+    unknown: "list[str]" = [" ".join(stray)] if stray else []
+    for group in groups:
+        name = group[0].split("=", 1)[0]
+        if name in ("--port", "--listen"):
+            continue
+        if name.startswith("--enable-manager"):
+            manager.append(" ".join(group))
+        elif name not in declared:
+            unknown.append(" ".join(group))
+        else:
+            kept += group
+    return kept, manager, unknown
+
+
+def _launch_warnings(source: str, manager: "list[str]", unknown: "list[str]") -> "list[str]":
+    """What was left out of the arguments of `source`, in words."""
+    said = []
+    if manager:
+        said.append(f"Left out of the arguments of {source}: {', '.join(manager)} (the app prepares the manager before it launches the server, and KeepCool does not).")
+    if unknown:
+        said.append(f"Left out of the arguments of {source}: {', '.join(unknown)} (this server does not have such an option).")
+    return said
+
+
+def _server_options(code: Path) -> "set[str]":
+    """The options the server in code declares; _Unusable if they cannot be read or --listen and --port are gone."""
+    path = code / "comfy" / "cli_args.py"
+    options = _options_of(path)
+    if options is None:
+        raise _Unusable(f"the list of the options of the server, {path}, cannot be read")
+    for needed in ("--listen", "--port"):
+        if needed not in options:
+            raise _Unusable(f"the option {needed}, which this version of the server does not have any more")
+    return options
+
+
+def _absolute(value: Any) -> bool:
+    """Whether a path from a foreign file is text and absolute: a relative one would be taken from the folder the program runs
+    in, which is a project."""
+    return isinstance(value, str) and bool(value) and Path(value).is_absolute()
+
+
+def _first_file(candidates: "list[Path]") -> "Path | None":
+    return next((one for one in candidates if one.is_file()), None)
+
+
+def _python_in(venv_folder: Path, system: str) -> "list[Path]":
+    """Where the Python of a virtual environment is, by system, best first."""
+    if system == "win32":
+        return [venv_folder / "Scripts" / "python.exe"]
+    return [venv_folder / "bin" / "python3", venv_folder / "bin" / "python"]
+
+
+def desktop2_places(system: str, environ: "dict[str, str] | os._Environ[str]", home: "str | Path") -> "tuple[list[Path], list[Path], str] | None":
+    """Where Comfy Desktop 2 keeps its registry and its settings on this system, in the order they are looked for, or None.
+
+    The two lists go together: the settings of the i-th registry folder are in the i-th settings folder, and in the registry
+    folder itself if they are not. On Windows and macOS the two are one folder; on Linux the settings follow XDG_CONFIG_HOME.
+    """
+    home = Path(home)
+    if system == "win32":
+        if not environ.get("APPDATA"):
+            return None
+        registry = [Path(environ["APPDATA"]) / name for name in _DESKTOP2_NAMES]
+        return registry, list(registry), system
+    if system == "darwin":
+        registry = [home / "Library" / "Application Support" / name for name in _DESKTOP2_NAMES]
+        return registry, list(registry), system
+
+    def xdg(variable: str, fallback: Path) -> Path:
+        value = environ.get(variable)
+        return Path(value) if value and Path(value).is_absolute() else fallback  # the rule of XDG: a relative path counts for nothing
+
+    names = tuple(reversed(_DESKTOP2_NAMES))
+    data, config = xdg("XDG_DATA_HOME", home / ".local" / "share"), xdg("XDG_CONFIG_HOME", home / ".config")
+    return [data / name for name in names], [config / name for name in names], system
+
+
+def comfy_cli_places(system: str, home: "str | Path") -> "tuple[list[Path], Path, str]":
+    """The folder where comfy-cli keeps its config.ini on this system, the home folder, and the system."""
+    home = Path(home)
+    if system == "win32":
+        folder = home / "AppData" / "Local" / "comfy-cli"
+    elif system == "darwin":
+        folder = home / "Library" / "Application Support" / "comfy-cli"
+    else:
+        folder = home / ".config" / "comfy-cli"
+    return [folder], home, system
+
+
+def _system() -> str:
+    return "win32" if _ON_WINDOWS else ("darwin" if sys.platform == "darwin" else "linux")
+
+
+def _desktop2_folders() -> "tuple[list[Path], list[Path], str] | None":
+    """Where Comfy Desktop 2 would be on this machine (see desktop2_places); tests put nothing or a folder of their own here."""
+    try:
+        return desktop2_places(_system(), os.environ, Path.home())
+    except (RuntimeError, KeyError):
+        return None
+
+
+def _comfy_cli_folders() -> "tuple[list[Path], Path, str] | None":
+    """Where comfy-cli would keep its configuration on this machine (see comfy_cli_places)."""
+    try:
+        return comfy_cli_places(_system(), Path.home())
+    except (RuntimeError, KeyError):
+        return None
+
+
+def _desktop2_record(port: int, record: dict, settings: dict, dirs: "list[Path]", system: str) -> "tuple[list[str], Path, str, list[str]]":
+    """The command for one record of the registry, or _Unusable with the reason. dirs are the folders of the instance files."""
+    name = record["name"] if isinstance(record.get("name"), str) and record["name"].strip() else str(record.get("id", "unnamed"))
+    status = record.get("status")
+    if status is not None and status != "installed":
+        raise _Unusable(f"its status is {json.dumps(status)[:40]}, not installed")
+    if not _absolute(record["installPath"]):
+        raise _Unusable(f"its folder, {record['installPath']}, is not an absolute path")
+    install = Path(record["installPath"])
+    nested = install / "ComfyUI"
+    code = nested if nested.is_dir() else install
+    main = code / "main.py"
+    if not main.is_file():
+        raise _Unusable(f"there is no server (main.py) in {code}")
+    adopted = record.get("adopted") is True
+    if adopted:
+        given = record.get("adoptedPythonPath")
+        python = Path(given) if isinstance(given, str) and given else None
+        if python is None or not _absolute(given) or not python.is_file():
+            raise _Unusable(f"the Python it adopted, {given if isinstance(given, str) else 'none'}, is not a file with an absolute path")
+    else:
+        python = _first_file(_python_in(code / ".venv", system) + _python_in(install / "envs" / "default", system))
+        if python is None:
+            raise _Unusable(f"it has no Python in {code / '.venv'} or in {install / 'envs' / 'default'}")
+    options = _server_options(code)
+    problem = _dependency_reason(code, python, system, "Open the app once so that it prepares the environment, or give a start command.")
+    if problem:
+        raise _Unusable(problem)
+    arguments = [str(python), "-s", str(main)]
+
+    def add(option: str, value: str) -> None:
+        if option in options:
+            arguments.extend([option, value])
+
+    if adopted:
+        base = record.get("adoptedBaseDir")
+        if not _absolute(base):
+            raise _Unusable("it adopted a Python but names no base folder with an absolute path (adoptedBaseDir)")
+        add("--base-directory", base)
+        add("--user-directory", str(Path(base) / "user"))
+        add("--database-url", "sqlite:///" + (Path(base) / "user" / "comfyui.db").as_posix())
+    instance_id = record.get("id")
+    if isinstance(instance_id, str) and _RECORD_ID.fullmatch(instance_id):
+        for folder in reversed(dirs):
+            yaml = folder / "instance-model-paths" / (instance_id + ".yaml")
+            if yaml.is_file():
+                add("--extra-model-paths-config", str(yaml))
+                break
+    warnings: "list[str]" = []
+    for kind, shared in (("input", "useSharedInput"), ("output", "useSharedOutput")):
+        key = kind + "Dir"
+        sources = ([("the shared settings", settings.get(key))] if record.get(shared) is not False else []) + [("the installation", record.get(key))]
+        for source, wanted in sources:
+            if isinstance(wanted, str) and wanted:
+                if _absolute(wanted):
+                    add(f"--{kind}-directory", wanted)
+                    break
+                warnings.append(f"The {kind} folder of {source}, {wanted}, is not an absolute path, so it is not used.")
+    launch = record.get("launchArgs")
+    if launch is not None and not isinstance(launch, str):
+        raise _Unusable("its launch arguments (launchArgs) are not text")
+    if launch:
+        try:
+            kept, manager, unknown = _launch_options(launch, options)
+        except ValueError as error:
+            raise _Unusable(f"its launch arguments cannot be split ({str(error)[:60]})") from None
+        arguments += kept
+        warnings += _launch_warnings(f"the installation {name}", manager, unknown)
+    arguments += ["--listen", "127.0.0.1", "--port", str(port)]
+    return arguments, install, f"the server of the Comfy Desktop 2 installation {name}", warnings
+
+
+def desktop2_command(port: int, registry_dirs: "list[Path]", settings_dirs: "list[Path]", system: str) -> "tuple[list[str] | None, Path | None, str, list[str]] | None":
+    """The command that runs the server of a Comfy Desktop 2 installation, without opening the app.
+
+    None if Comfy Desktop 2 is not installed (no installations.json in any of the folders). Otherwise (arguments, folder to run
+    in, how, warnings) of the installation used most recently that can be used; or, if none can, arguments and folder are None
+    and the last item says why not, installation by installation. Every file of the app is foreign: a bad one is a reason, never
+    an exception. Run from the folder of the installation, with the arguments the app gives, except that the server listens on
+    127.0.0.1 and the port asked for. An option the server does not declare is left out, not guessed.
+    """
+    how = "the server of Comfy Desktop 2"
+    index = next((i for i, one in enumerate(registry_dirs) if (Path(one) / "installations.json").is_file()), None)
+    if index is None:
+        return None
+    registry = Path(registry_dirs[index])
+    own = Path(settings_dirs[index]) if index < len(settings_dirs) else registry
+    dirs = [own, registry]  # where settings.json is looked for; the instance files are looked for the other way round
+    try:
+        records = _foreign_json(registry / "installations.json")
+        if not isinstance(records, list):
+            raise ValueError(f"{registry / 'installations.json'} is not a list of installations")
+        settings: Any = {}
+        found = next((one / "settings.json" for one in dirs if (one / "settings.json").is_file()), None)
+        if found is not None:
+            settings = _foreign_json(found)
+            if not isinstance(settings, dict):
+                raise ValueError(f"{found} is not a table of settings")
+    except ValueError as error:
+        return None, None, how, [str(error)]
+    local = [(i, one) for i, one in enumerate(records) if isinstance(one, dict) and isinstance(one.get("installPath"), str) and one["installPath"]]
+    local.sort(key=lambda pair: (_latest(pair[1]) is None, -(_latest(pair[1]) or 0.0)))
+    reasons = []
+    for _, record in local:
+        try:
+            arguments, folder, how, warnings = _desktop2_record(port, record, settings, dirs, system)
+        except _Unusable as error:
+            reasons.append(f"the installation {record.get('name') if isinstance(record.get('name'), str) else record.get('id', 'unnamed')}: {error}")
+            continue
+        return arguments, folder, how, warnings
+    return None, None, how, reasons or [f"{registry / 'installations.json'} lists no installation on this machine (a cloud one has no server to start)"]
+
+
+def _latest(record: dict) -> "float | None":
+    """When an installation was last launched or stopped, in the milliseconds the app writes, or None if it says neither."""
+    values = [one for one in (_number(record.get("lastLaunchedAt")), _number(record.get("lastStoppedAt"))) if one is not None]
+    return max(values) if values else None
+
+
+def comfy_cli_command(port: int, config_dirs: "list[Path]", home: "str | Path", system: str) -> "tuple[list[str] | None, Path | None, str, list[str]] | None":
+    """The command that runs the server of a comfy-cli workspace.
+
+    None if comfy-cli is not there (no config.ini, and no ComfyUI in its default folder). Otherwise (arguments, folder, how,
+    warnings), or arguments and folder None with the reasons. The workspace is the default one of config.ini, else the
+    most recent one, else the default folder, the first of them that has a main.py. The launch extras of config.ini belong to the
+    default workspace and are passed only to that one.
+    """
+    home = Path(home)
+    how = "the server of the comfy-cli workspace"
+    fallback = home / ("comfy" if system not in ("win32", "darwin") else "Documents/comfy") / "ComfyUI"
+    config_file = next((Path(one) / "config.ini" for one in config_dirs if (Path(one) / "config.ini").is_file()), None)
+    if config_file is None and not (fallback / "main.py").is_file():
+        return None
+    values: "dict[str, str]" = {}
+    if config_file is not None:
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            if config_file.stat().st_size > _MAX_FOREIGN_FILE:
+                raise ValueError("it is far too big")
+            raw = config_file.read_bytes()
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:  # comfy-cli writes the file in the encoding of the platform
+                text = raw.decode(locale.getpreferredencoding(False))
+            parser.read_string(text)
+            values = {key: value.strip().strip("\"'") for key, value in parser.defaults().items()}
+        except (OSError, ValueError, configparser.Error) as error:
+            return None, None, how, [f"{config_file} cannot be read ({str(error)[:100]})"]
+    workspace, is_default = None, False
+    skipped: "list[str]" = []
+    for key in ("default_workspace", "recent_workspace"):
+        if values.get(key) and not _absolute(values[key]):
+            skipped.append(f"{key} {values[key]} is not an absolute path")
+        elif values.get(key) and (Path(values[key]) / "main.py").is_file():
+            workspace, is_default = Path(values[key]), key == "default_workspace"
+            break
+    if workspace is None and (fallback / "main.py").is_file():
+        workspace = fallback
+    if workspace is None:
+        return None, None, how, [f"no workspace with a main.py: {config_file} names none that has one" + "".join(f" ({one})" for one in skipped) + f", and {fallback} has none"]
+    how = f"the server of the comfy-cli workspace {workspace}"
+    python = _first_file(_python_in(workspace / ".venv", system) + _python_in(workspace / "venv", system))
+    if python is None:
+        return None, None, how, [f"the workspace {workspace} has no Python of its own (.venv or venv in it): give a start command"]
+    try:
+        options = _server_options(workspace)
+    except _Unusable as error:
+        return None, None, how, [f"the workspace {workspace}: {error}"]
+    problem = _dependency_reason(workspace, python, system, "Update the workspace (comfy update, or pip install -r requirements.txt in its environment), or give a start command.")
+    if problem:
+        return None, None, how, [f"the workspace {workspace}: {problem}"]
+    arguments = [str(python), str(workspace / "main.py")]
+    warnings: "list[str]" = []
+    extras = values.get("default_launch_extras") if is_default else None
+    if extras:
+        try:
+            kept, manager, unknown = _launch_options(extras, options)
+        except ValueError as error:
+            return None, None, how, [f"the launch extras of {config_file} cannot be split ({str(error)[:60]})"]
+        arguments += kept
+        warnings = _launch_warnings("the launch extras of comfy-cli", manager, unknown)
+    warnings = [f"Not used: {one}." for one in skipped] + warnings
+    arguments += ["--listen", "127.0.0.1", "--port", str(port)]
+    return arguments, workspace, how, warnings
+
+
+def _desktop1_way(port: int, folders: "tuple[Path, Path] | None") -> "tuple[list[str] | None, Path | None, str, list[str]] | None":
+    """Comfy Desktop 1 in the shape of the other ways: None if it is not installed (no config.json of the app)."""
+    how = "the server inside Comfy Desktop"
+    if folders is None or not (Path(folders[0]) / "ComfyUI" / "config.json").exists():
+        return None
+    arguments, base, missing = desktop_command(port, *folders)
+    if arguments is None or base is None:
+        return None, None, how, ["it is not as KeepCool expects (an update may have changed it). Missing: " + "; ".join(missing)]
+    problem = _dependency_reason(Path(folders[1]) / "Programs" / "ComfyUI" / "resources" / "ComfyUI", base / ".venv" / "Scripts" / "python.exe", "win32", "Open the app once so that it prepares the environment, or give a start command.")
+    if problem:
+        return None, None, how, [problem]
+    return arguments, base, how, []
+
+
+def _plan(config: Settings) -> "tuple[str, list[str], Path, bool, list[str]]":
+    """How to start the server: a name for the way, the command, the folder to run it in, whether to check that the server sees
+    a checkpoint (every way but the start command of the machine), and the warnings about the way.
+
+    After the start command, each way that is installed on this machine is tried in turn: Comfy Desktop 1, Comfy Desktop 2, comfy-cli.
+    The first that gives a command wins; one that is installed and cannot be used is told in the error if none can.
+    """
     if config.start_command:
         program = rounds.find_program(config.start_command[0], Path.home())
         if program is None:
             raise ServerError(f"The start command of the machine config names a program that is not there: {json.dumps(config.start_command[0])} (a name without a folder is looked for in the PATH only). Fix it with: python kc.py comfy config --start-command '[...]'")
-        return "the start command of the machine config", [program, *config.start_command[1:]], Path.home(), False
+        return "the start command of the machine config", [program, *config.start_command[1:]], Path.home(), False, []
     asked = (
         "Give the address of a ComfyUI that is running (python kc.py comfy config --address http://127.0.0.1:PORT), or the command that starts one (python kc.py comfy config --start-command '[\"python\", \"main.py\", \"--port\", \"8188\"]')."
     )
-    folders = _desktop_folders()
-    if folders is None:
-        raise ServerError(f"No ComfyUI answers at {config.address}, and KeepCool has no command to start one on this system. {asked}")
     _, host, port = Comfy._check_address(config.address, False)
-    if host not in ("127.0.0.1", "localhost"):
-        raise ServerError(f"No ComfyUI answers at {config.address}, and the server of Comfy Desktop is only started on 127.0.0.1. Use an address with 127.0.0.1, or give a start command. {asked}")
-    arguments, base, missing = desktop_command(port, *folders)
-    if arguments is None or base is None:
-        raise ServerError("Comfy Desktop is not as KeepCool expects (an update may have changed it), so no server was started. Missing: " + "; ".join(missing) + f". {asked}")
-    return "the server inside Comfy Desktop", arguments, base, True
+    desktop1, desktop2, cli = _desktop_folders(), _desktop2_folders(), _comfy_cli_folders()
+    ways: "list[tuple[str, Callable[[], Any]]]" = [("Comfy Desktop 1", lambda: _desktop1_way(port, desktop1))]
+    if desktop2 is not None:
+        ways.append(("Comfy Desktop 2", lambda: desktop2_command(port, *desktop2)))
+    if cli is not None:
+        ways.append(("comfy-cli", lambda: comfy_cli_command(port, *cli)))
+    unusable: "list[str]" = []
+    for label, way in ways:
+        try:
+            found = way()
+        except (OSError, ValueError, RecursionError) as error:  # a folder that may not be read, a path that is not one
+            unusable.append(f"{label} may be installed but cannot be used: a file or folder could not be read ({str(error)[:100]}).")
+            continue
+        if found is None:
+            continue
+        if host not in _LOCAL:
+            raise ServerError(f"No ComfyUI answers at {config.address}, and the server of {label} is only started on 127.0.0.1. Use an address with 127.0.0.1, or give a start command. {asked}")
+        arguments, folder, how, notes = found
+        if arguments is not None and folder is not None:
+            return how, arguments, folder, True, notes
+        unusable.append(f"{label} is installed but cannot be used: " + "; ".join(notes) + ".")
+    if not unusable:
+        raise ServerError(f"No ComfyUI answers at {config.address}, and KeepCool has no command to start one on this system. {asked}")
+    raise ServerError(f"No ComfyUI answers at {config.address}, and no server was started. " + " ".join(unusable) + f" {asked}")
 
 
 #: The processes this program started, kept so that Python does not complain, when one is dropped, that it is still running.
@@ -611,7 +1128,8 @@ def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, pol
         return _already(home, config, found)
     home.mkdir(parents=True, exist_ok=True)
     process: "subprocess.Popen[bytes] | None" = None
-    desktop = False
+    checking = False
+    plan_warnings: "list[str]" = []
     try:
         with locks.alone(home / RECORD):  # a session that was first has recorded its server by now, and that is found below
             record = read_record(home)
@@ -620,14 +1138,14 @@ def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, pol
                     raise ServerError(f"KeepCool started a server earlier (process {record['pid']}), which was to answer at {record['address']} and does not answer there now, and the machine config says {config.address}. Stop it with the stop command, or put that address back.")
                 how, pid, began, log = "waited for the server that another session started", record["pid"], record["began"], record["log"]
             else:
-                how, arguments, folder, desktop = _plan(config)
+                how, arguments, folder, checking, plan_warnings = _plan(config)
                 process = _spawn(home, arguments, folder)
                 pid, log = process.pid, str(home / LOG)
                 began = process_began(pid) or ""
                 formats.write(home / RECORD, "server", {"pid": pid, "began": began, "started": formats.timestamp(), "address": config.address, "log": log, "command": arguments})
     except TimeoutError as error:
         raise ServerError(str(error)) from None
-    warnings = [] if began else ["The system would not say when the server began, so KeepCool cannot tell it from another process later: the stop command will not stop it."]
+    warnings = list(plan_warnings) + ([] if began else ["The system would not say when the server began, so KeepCool cannot tell it from another process later: the stop command will not stop it."])
     started_at = time.monotonic()
     end = started_at + wait_s
     while True:
@@ -642,7 +1160,7 @@ def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, pol
         if time.monotonic() > end:
             raise ServerError(f"ComfyUI does not answer at {config.address} after {wait_s:g} seconds. It is still running (process {pid}) and may be loading: run the start command again to go on waiting. Its log ({log}) says:\n{_log_tail(log)}")
         time.sleep(poll_s)
-    if desktop:
+    if checking:
         warnings += _checkpoint_warnings(comfy)
     return {"started": process is not None, "how": how, "address": config.address, "version": found.version, "pid": pid, "log": log, "waited_s": round(time.monotonic() - started_at, 1), "warnings": warnings}
 

@@ -97,9 +97,10 @@ class Case(unittest.TestCase):
         environment = mock.patch.dict(os.environ, {"FAKE_SSH_DIR": str(self.control), "PATH": str(self.bin)})
         environment.start()
         self.addCleanup(environment.stop)
-        desktop = mock.patch.object(server, "_desktop_folders", return_value=None)  # never the real Comfy Desktop
-        desktop.start()
-        self.addCleanup(desktop.stop)
+        for name in ("_desktop_folders", "_desktop2_folders", "_comfy_cli_folders"):  # never the real Comfy Desktop, Comfy Desktop 2 or comfy-cli
+            patched = mock.patch.object(server, name, return_value=None)
+            patched.start()
+            self.addCleanup(patched.stop)
         stub = self.root / "stub.py"
         stub.write_text(STUB.replace("__ROOT__", repr(str(ROOT))), encoding="utf-8")
         server.configure(self.bhome, address=f"http://127.0.0.1:{self.port}", start_command=[sys.executable, str(stub), "--port", str(self.port)])

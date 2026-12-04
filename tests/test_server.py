@@ -107,6 +107,12 @@ class Case(unittest.TestCase):
         desktop = mock.patch.object(server, "_desktop_folders", return_value=None)  # never the real Comfy Desktop
         self.desktop = desktop.start()
         self.addCleanup(desktop.stop)
+        desktop2 = mock.patch.object(server, "_desktop2_folders", return_value=None)  # nor the real Comfy Desktop 2
+        self.desktop2 = desktop2.start()
+        self.addCleanup(desktop2.stop)
+        comfy_cli = mock.patch.object(server, "_comfy_cli_folders", return_value=None)  # nor the real comfy-cli
+        self.comfy_cli = comfy_cli.start()
+        self.addCleanup(comfy_cli.stop)
         self.stub = self.root / "stub.py"
         self.stub.write_text(STUB.replace("__ROOT__", repr(str(ROOT))), encoding="utf-8")
         self.starts = self.root / "starts.txt"
@@ -684,6 +690,8 @@ class DesktopStart(DesktopStructure):
 class DesktopAddress(Case):
     def test_the_server_of_the_app_is_only_started_on_the_address_of_this_machine_by_number(self) -> None:
         self.desktop.return_value = (self.root / "a", self.root / "b")
+        (self.root / "a" / "ComfyUI").mkdir(parents=True)
+        (self.root / "a" / "ComfyUI" / "config.json").write_text("{}", encoding="utf-8")  # the app is installed (broken or not), so the address is what counts
         server.configure(self.home, address="http://[::1]:9999")
         with self.assertRaisesRegex(ServerError, "only started on 127.0.0.1"):
             server.start(self.home, wait_s=1)
