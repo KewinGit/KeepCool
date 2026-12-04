@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable
 from unittest import mock
 
-from keepcool import formats, pixel, rounds
+from keepcool import formats, parts, pixel, rounds
 from keepcool.pixel import PixelError
 
 from .links_for_tests import junction, link_folder
@@ -868,6 +868,42 @@ class Again(Case):
         self.assertEqual((done["made"], done["refused"]), (1, []))
         self.assertEqual([entry["item"] for entry in done["skipped"]], ["still"])
         self.assertEqual(sorted(self.items(done["round"])), ["potion", "still"])
+
+    def round_with_parts(self) -> str:
+        """A round of a still and an animation of two 4 by 4 frames that has its parts."""
+        art = self.project / "art2"
+        art.mkdir()
+        (art / "potion.png").write_bytes(png(RED))
+        for number in (1, 2):
+            (art / f"walk-{number}.png").write_bytes(png(RED))
+        (art / "walk.parts.json").write_text(json.dumps({"format": "keepcool/parts", "version": 1, "parts": ["head"], "frames": [{"size": [4, 4], "masks": {"head": [1, 2]}}] * 2}), encoding="utf-8")
+        origin = {"style": "flat"}
+        formats.write(art / "sources.json", "sources", {"items": [
+            {"id": "potion", "subject": "potion", "family": "potions", "file": "potion.png", "origin": origin},
+            {"id": "walk", "subject": "walk", "family": "potions", "frames": [{"file": "walk-1.png"}, {"file": "walk-2.png"}], "parts": "walk.parts.json", "origin": origin},
+        ]})
+        return rounds.create(self.project, kind="choose", source={"folder": "art2"}, family="potions").name
+
+    def test_the_parts_of_an_animation_come_over_with_its_frames_which_are_as_they_were(self) -> None:
+        name = self.round_with_parts()
+        done = self.again(round_name=name)
+        old, new = (self.project / "keepcool" / "rounds" / each for each in (name, done["round"]))
+        before, after = self.items(name)["walk"], self.items(done["round"])["walk"]
+        self.assertEqual((new / after["parts"]).read_bytes(), (old / before["parts"]).read_bytes())
+        self.assertEqual((new / after["parts"]).parent, (new / after["frames"][0]["file"]).parent)
+        found = parts.load(new, after)
+        assert found is not None
+        self.assertEqual(found.names, ("head",))
+        self.assertTrue(parts.fits(found, [(4, 4), (4, 4)]))
+
+    def test_parts_that_are_gone_from_the_old_round_are_said_so_and_no_round_is_made(self) -> None:
+        name = self.round_with_parts()
+        folder = self.project / "keepcool" / "rounds" / name
+        (folder / self.items(name)["walk"]["parts"]).unlink()
+        with self.assertRaises(PixelError) as caught:
+            self.again(round_name=name)
+        self.assertIn('the parts of "walk" are not in the round any more', str(caught.exception))
+        self.assertEqual(sorted(path.name for path in (self.project / "keepcool" / "rounds").iterdir()), ["potions-01", name])
 
     def test_what_made_a_picture_is_still_said_after_it_is_made_small_again(self) -> None:
         name = self.second_round([{"id": "potion", "subject": "potion", "family": "potions", "file": "potion.png", "origin": {"style": "flat"}}])

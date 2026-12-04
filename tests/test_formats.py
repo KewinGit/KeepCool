@@ -308,6 +308,10 @@ SAMPLES = {
     },
     "pixelenv": {"python": "3.12.4", "pillow": "12.3.0", "numpy": "2.2.6", "made": "2026-01-31T09:30:00Z", "requirements": "0" * 64},
     "pixelmade": {"files": {"red-potion-1.png": "a" * 64, "walk/001.png": "b" * 64}},
+    "parts": {
+        "parts": ["head", "sword"],
+        "frames": [{"size": [4, 3], "masks": {"head": [1, 2, 9]}, "points": {"origin": [0, 0]}}],
+    },
     "sources": {
         "items": [
             {
@@ -1504,5 +1508,13 @@ class Models(Case):
         self.assertEqual(keys, ["sdxl-base"])
 
 
+
+
+class ReadingAPathNoFileCanHave(unittest.TestCase):
+    """A path that no file can have is a FormatError, which every caller of read() catches, not a bare ValueError."""
+
+    def test_a_path_with_a_nul_is_a_format_error(self) -> None:
+        with self.assertRaises(formats.FormatError):
+            formats.read("answers\0.json", "votes")
 if __name__ == "__main__":
     unittest.main()

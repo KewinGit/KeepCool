@@ -28,6 +28,22 @@ Without sources.json the names speak:
 - the subject of a file in nested subfolders is the path of its folder, with spaces: "knight walk" for
   knight/walk.
 
+The pieces of an animation may come with the parts of a character and its named points (head, torso, sword; shoulder, hand,
+origin), which checks that look at one part or one point need, and which the project provides: KeepCool never works them
+out. They are optional. They are one JSON file of the format "keepcool/parts" (see parts.py), with one entry for each frame, in
+order: its "size" [width, height], its "masks" (for each part, the pixels it covers, also those that are hidden, as a
+run-length encoding over the pixels row by row: a list of runs that alternate outside, inside, outside... starting with
+outside) and its "points" ({"hand": [x, y]}; a point may be missing from some frames). Where to put the file:
+
+- in sources.json, an animation item says "parts": "walk.parts.json", a path inside the folder of the list, with no "..";
+- without sources.json, a file named parts.json in the subfolder that holds the numbered frames is the parts of that animation;
+- a command writes the same things into its folder.
+
+The file is checked when the round is made: a file that is not as the format says, a different number of entries from the
+frames, or a size that is not the size of its frame, stop the round, with the item and the problem told. "parts" on an item that
+is not an animation is an error too. The file is copied into the round next to the frames (images/<id>/parts.json), and the
+item in round.json says it: "parts": "images/<id>/parts.json". parts.load() reads it back.
+
 An animation ends up as separate frames with their milliseconds, wherever it comes from: a list of
 files, a sheet cut into pieces, or a GIF taken apart.
 
@@ -74,7 +90,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import formats, inside, pictures
+from . import formats, inside, parts, pictures
 
 #: What each extension must really be inside, and the type of item it makes.
 FILES = {
@@ -153,6 +169,9 @@ class Item:
     large: "Path | None" = None  # a larger version of the picture of file, which travels with the item
     id: "str | None" = None
     extra: dict = field(default_factory=dict)
+    parts: "Path | None" = None  # the parts and points of the frames of an animation, in the format of parts.py
+    place: str = ""  # where a list put the item ("item 3"), for the messages about it
+    parts_name: str = ""  # the parts file as the list or the folder wrote it, for the messages about it
 
 
 # Where a round comes from
@@ -190,13 +209,22 @@ def _named(folder: Path, skipped: "Path | None") -> "list[Item]":
         place_now = _resolved(place)
         if place_now is None:
             continue
+        listed_folders = list(subfolders)
         subfolders[:] = sorted(name for name in subfolders if _worth_walking(place / name, folder, place_now, skipped))
         files = [place / name for name in sorted(names, key=_natural) if not name.startswith(".") and Path(name).suffix.lower() in FILES and _regular(place / name, folder)]
         subject = " ".join(place.relative_to(folder).parts)
         pictures_here = [path for path in files if FILES[path.suffix.lower()][1] == "image"]
         if place != folder and len(pictures_here) > 1 and all(_FRAME.match(path.stem) for path in pictures_here):
             in_order = sorted(pictures_here, key=lambda path: int(_FRAME.match(path.stem).group(1)))  # type: ignore[union-attr]
-            items.append(Item(subject=subject, family=None, type="animation", frames=[(_checked(path), DEFAULT_MS) for path in in_order]))
+            animation = Item(subject=subject, family=None, type="animation", frames=[(_checked(path), DEFAULT_MS) for path in in_order])
+            # Looked for by the name the walk gives, so that it is the same on every system (Windows and macOS would match "Parts.JSON" otherwise).
+            # A folder that is not an animation may have a file of this name for other reasons, and it is left alone.
+            if "parts.json" in names or "parts.json" in listed_folders:
+                beside = place / "parts.json"
+                if "parts.json" not in names or not _regular(beside, folder):
+                    raise RoundError(f'"{subject}": parts.json is next to the frames, and it is not a file of this folder (it is a folder, or a link that leads out of it or nowhere)')
+                animation.parts, animation.parts_name = beside, "parts.json"
+            items.append(animation)
             files = [path for path in files if path not in pictures_here]
         for path in files:
             items.append(Item(subject=subject if place != folder else _TRY.sub("", path.stem) or path.stem, family=None, type=FILES[path.suffix.lower()][1], file=_checked(path)))
@@ -236,6 +264,7 @@ def _listed(folder: Path, entries: "list[dict]") -> "list[Item]":
     for position, entry in enumerate(entries):
         try:
             items.append(_entry(folder, entry))
+            items[-1].place = f"item {position}"
         except RoundError as error:
             problems.append(f"item {position}: {error}")
     ids: "dict[str, int]" = {}
@@ -250,7 +279,7 @@ def _listed(folder: Path, entries: "list[dict]") -> "list[Item]":
     return items
 
 
-_KNOWN = ("id", "subject", "family", "file", "frames", "sheet", "ms", "type", "large")
+_KNOWN = ("id", "subject", "family", "file", "frames", "sheet", "ms", "type", "large", "parts")
 
 #: What a larger version of a picture may be: a still that pixel art is made from, so not an animation, a drawing or a sound.
 LARGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -284,7 +313,29 @@ def _entry(folder: Path, entry: dict) -> Item:
         item.sheet = _sheet(folder, entry["sheet"], entry.get("ms", DEFAULT_MS))
         first = item.sheet["file"]
     item.subject = (entry.get("subject") or _TRY.sub("", first.stem) or first.stem).strip()
+    if "parts" in entry:
+        if item.file is not None and item.file.suffix.lower() != ".gif":
+            raise RoundError('"parts" goes with an animation, and this item is not an animation')
+        item.parts, item.parts_name = _parts_file(folder, entry["parts"]), entry["parts"]
     return item
+
+
+def _parts_file(folder: Path, name: Any) -> Path:
+    """The parts file an item of a list names: a file of the folder of the list, whose name has no "..". Its content is looked at when the round is copied."""
+    try:
+        if not isinstance(name, str) or not name.strip():
+            raise RoundError("it must be the name of a file")
+        _relative(name)
+        if ".." in name.replace("\\", "/").split("/"):
+            raise RoundError(f"{name}: no \"..\" in the name of a file, which must stay inside the folder of the list")
+        path = _resolved(folder / name.replace("\\", "/"))
+        if path is None or not path.is_relative_to(folder):
+            raise RoundError(f"{name}: outside the folder of the list")
+        if not path.is_file():
+            raise RoundError(f"{name}: there is no such file")
+        return path
+    except RoundError as error:
+        raise RoundError(f'"parts": {error}') from None
 
 
 def _large(folder: Path, name: Any) -> Path:
@@ -974,6 +1025,8 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
     taken: "set[str]" = set()
     found: "set[str]" = set()
     written = []
+    held: "list[tuple[Path, bytes]]" = []  # the parts files, as they were read and checked, to be written when nothing is wrong
+    trouble: "list[str]" = []  # what is wrong with the parts of each item, told together
     for item in items:
         first = item.file or (item.frames[0][0] if item.frames else item.sheet["file"])  # type: ignore[index]
         own = first.relative_to(root)
@@ -1007,6 +1060,12 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
                 path = f"images/{identifier}/{position:03d}{suffix}"
                 _put(ready / path, content)
                 entry["frames"].append({"file": path, "ms": ms})
+        if item.parts is not None:
+            try:
+                held.append((ready / "images" / identifier / "parts.json", _check_parts(item, frames)))
+            except RoundError as error:
+                trouble.append(str(error))
+            entry["parts"] = f"images/{identifier}/parts.json"
         given = item.extra.get("origin")
         entry["origin"] = {**(given if isinstance(given, dict) else {}), **origin, "file": own.as_posix()}
         if asked is not None:
@@ -1015,7 +1074,38 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
     missing = sorted(set(asked or ()) - found)
     if missing:
         raise RoundError(("some of the items to correct are not here: " if written else "none of the items to correct is here: ") + ", ".join(missing))
+    if trouble:
+        listed = root / "sources.json"
+        raise RoundError((f"{listed}: " if listed.is_file() else "") + "; ".join(trouble))
+    for target, content in held:
+        _put(target, content)
     return written
+
+
+def _check_parts(item: Item, frames: "list[tuple[Path | bytes, str, int]]") -> bytes:
+    """The bytes of the parts file of an animation, read once and checked against the frames: the same number of entries, and each size the real size of its frame.
+
+    The checks that will use the parts compare them pixel by pixel with the frames. Any problem is a RoundError that names the
+    item, as a list tells its items ("item 3"), and the file as it was written there.
+    """
+    who = f'{item.place + " " if item.place else ""}"{item.subject}"'
+    if not frames:
+        raise RoundError(f'{who}: "parts" goes with an animation, and this item is not an animation (a GIF of one frame is a picture)')
+    sizes = []
+    for position, (content, _, _) in enumerate(frames):
+        try:
+            seen = pictures.read(content if isinstance(content, bytes) else content.read_bytes())
+        except (OSError, pictures.PictureError) as error:
+            raise RoundError(f"{who}: frame {position}: its size cannot be told ({error}), so the parts cannot be matched to it") from None
+        sizes.append((seen.width, seen.height))
+    try:
+        data = parts.read_bytes(item.parts, item.parts_name)  # type: ignore[arg-type]
+        problem = parts.mismatch(parts.parse(data, item.parts_name), sizes)
+    except parts.PartsError as error:
+        raise RoundError(f"{who}: {error}") from None
+    if problem:
+        raise RoundError(f"{who}: parts {json.dumps(item.parts_name)}: {problem}")
+    return data
 
 
 def _sequences(root: Path, here: "set[str]") -> "list[dict]":

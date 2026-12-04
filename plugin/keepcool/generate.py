@@ -1893,7 +1893,7 @@ def _how(change: dict) -> str:
 
 def _carried(old: dict) -> dict:
     """What an item of the round says besides its picture and its origin: its title and whatever else the project put there."""
-    return {name: value for name, value in old.items() if name not in ("id", "type", "subject", "file", "frames", "large", "origin", "before")}
+    return {name: value for name, value in old.items() if name not in ("id", "type", "subject", "file", "frames", "large", "origin", "before", "parts")}
 
 
 def _kept(root: Path, round_folder: Path, old: dict, into: Path, family: str) -> dict:
@@ -1916,6 +1916,13 @@ def _kept(root: Path, round_folder: Path, old: dict, into: Path, family: str) ->
         entry["file"] = copied(old["file"])
         if old.get("large"):
             entry["large"] = copied(old["large"], "large-")  # its name differs from the small one's, whose folder it no longer is
+    if old.get("parts") is not None and old.get("frames"):  # the frames are as they were, so the parts still fit them
+        source = (round_folder / old["parts"]).resolve() if formats.is_project_path(old["parts"]) else None
+        if source is None or not source.is_relative_to(round_folder.resolve()) or not source.is_file():
+            raise GenerateError(f'the parts of "{old["id"]}" are not in the round any more: {old["parts"]}.')
+        target = into / old["id"] / "parts.json"
+        inside.copy(root, source, target)
+        entry["parts"] = target.relative_to(into.parent).as_posix()
     if isinstance(old.get("origin"), dict):
         entry["origin"] = {name: value for name, value in old["origin"].items() if name != "file"}
     return entry

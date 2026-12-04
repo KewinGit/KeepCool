@@ -58,6 +58,41 @@ A page shows the same pictures reduced with each method, side by side, and you
 pick one for a family of pictures or for a whole style. The large pictures are
 kept, so the method can be changed later without drawing again.
 
+An animation may come with its parts and named points: one optional JSON file
+that your project provides (KeepCool never guesses it). For each frame it says
+which pixels each named part covers (head, torso, sword; also the covered
+ones) and where its named points are (shoulder, hand, origin):
+
+```json
+{
+  "format": "keepcool/parts",
+  "version": 1,
+  "parts": ["head", "sword"],
+  "frames": [
+    {"size": [4, 3], "masks": {"head": [1, 2, 9], "sword": [0, 1]}, "points": {"shoulder": [1, 2], "origin": [0, 0]}},
+    {"size": [4, 3], "masks": {"head": [5, 2]}, "points": {"origin": [3, 2]}}
+  ]
+}
+```
+
+- `parts` lists the names (1 to 40 letters A-Z, digits, `-` or `_`; at most 64 parts and 64 points).
+- `frames` has one entry for each frame of the animation, in order. `size` is
+  that frame's `[width, height]` in pixels and must be the real size of the picture.
+- A mask is a run-length encoding over the width times height pixels, row by
+  row: runs alternate outside, inside, outside... and start with outside (so a
+  mask that starts inside begins with 0). The runs add up to at most width times
+  height; what they do not cover is outside. A part with no mask in a frame is
+  empty there. In the example, the head of the first frame is pixels 1 and 2 of
+  the first row.
+- `points` are `[x, y]` whole numbers inside the frame, counted from 0; a point
+  may be missing from some frames.
+
+Name the file in `sources.json` with `"parts": "walk.parts.json"` on the
+animation item (a path inside that folder, without `..`), or, without
+`sources.json`, call it `parts.json` and put it in the folder of the numbered
+frames. The file is checked when the round is made (the number of entries and the
+size of each frame too) and copied into the round.
+
 ## What you approve, and what that covers
 
 A project can name commands: to draw its pictures, check them, or carry an

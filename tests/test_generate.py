@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from keepcool import comfy, formats, generate, inside, pictures, pixel, recipes, rounds, server
+from keepcool import comfy, formats, generate, inside, parts, pictures, pixel, recipes, rounds, server
 from keepcool.comfy import Comfy
 from keepcool.generate import GenerateError
 
@@ -1279,6 +1279,34 @@ class Redoing(Case):
         self.assertEqual(self.fake.made("red-potion-1"), 2)
         self.assertEqual(self.fake.made("red-potion-2"), 1)
         self.assertEqual([entry["prompt"][3]["keepcool"]["round"] for entry in self.fake.history.values()][-2:], [f"{made['id']}-pass2"] * 2)
+
+    def with_an_animation_that_has_parts(self, name: str) -> None:
+        """Adds to a round, as it is on disk, an animation of two 4 by 4 frames with its parts file."""
+        folder = self.project / "keepcool" / "rounds" / name
+        (folder / "images" / "walk").mkdir()
+        for number in (0, 1):
+            (folder / "images" / "walk" / f"{number:03d}.png").write_bytes(png())
+        (folder / "images" / "walk" / "parts.json").write_text(json.dumps({"format": "keepcool/parts", "version": 1, "parts": ["head"], "frames": [{"size": [4, 4], "masks": {"head": [1, 2]}}] * 2}), encoding="utf-8")
+        document = self.round(name)
+        document["items"].append({"id": "walk", "type": "animation", "subject": "walk", "frames": [{"file": f"images/walk/{number:03d}.png", "ms": 80} for number in (0, 1)], "parts": "images/walk/parts.json"})
+        formats.write(folder / "round.json", "round", document)
+
+    def test_a_redo_of_a_still_keeps_the_parts_of_an_animation_of_the_round(self) -> None:
+        _, name = self.first_round()
+        self.with_an_animation_that_has_parts(name)
+        self.redo_it(name, {"red-potion-1": "too dark"}, prompt={"red-potion-1": "bright"})
+        folder = self.project / "keepcool" / "rounds" / "potions-02"
+        walk = {item["id"]: item for item in self.round("potions-02")["items"]}["walk"]
+        found = parts.load(folder, walk)
+        assert found is not None
+        self.assertTrue(parts.fits(found, [(4, 4), (4, 4)]))
+        self.assertEqual((folder / walk["parts"]).parent, (folder / walk["frames"][0]["file"]).parent)
+
+    def test_a_redo_says_when_the_parts_of_an_animation_are_gone_from_the_round(self) -> None:
+        _, name = self.first_round()
+        self.with_an_animation_that_has_parts(name)
+        (self.project / "keepcool" / "rounds" / name / "images" / "walk" / "parts.json").unlink()
+        self.refused(lambda: self.redo_it(name, {"red-potion-1": "too dark"}, prompt={"red-potion-1": "bright"}), 'the parts of "walk"', "not in the round any more")
 
     def test_the_old_round_is_not_touched(self) -> None:
         _, name = self.first_round()

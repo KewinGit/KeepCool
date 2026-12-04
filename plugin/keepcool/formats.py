@@ -19,6 +19,7 @@ Standard library only.
 from __future__ import annotations
 
 import errno
+import itertools
 import json
 import math
 import os
@@ -359,11 +360,128 @@ def _redone_problems(position: int, entry: dict) -> list[str]:
 
 
 def round_problem(document: dict) -> "str | None":
-    """What a round says of the pictures it replaced and redone: each one whole."""
+    """What a round says of the pictures it replaced and redone: each one whole, and where the parts of an animation are."""
     problems: list[str] = []
     for position, entry in enumerate(document.get("redone", [])):
         problems += _redone_problems(position, entry)
+    for position, item in enumerate(document["items"]):
+        if isinstance(item, dict) and "parts" in item and not is_project_path(item["parts"]):
+            problems.append(f'"items"[{position}]: "parts" must be a path inside the round, found {_brief(item["parts"])}')
     return "; ".join(problems) or None
+
+
+#: What a parts file may hold. See parts_problem().
+_PART_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
+MOST_PARTS = 64
+MOST_POINTS = 64
+MOST_PARTS_FRAMES = 1000
+MOST_PARTS_PIXELS = 16 * 1024 * 1024  # the most a picture may have anywhere in KeepCool (see pictures.MAX_PIXELS)
+_MOST_PARTS_PROBLEMS = 10  # a file of a thousand frames, all wrong, is not worth a message of a thousand lines
+
+
+def _brief(value: Any) -> str:
+    """A value as it stands in a message, cut short: a mask can be very long."""
+    if isinstance(value, str):
+        value = value[:61]  # cut before it is written out: the value may be as big as the file
+    elif isinstance(value, list) and len(value) > 8:
+        value = [*value[:8], "..."]
+    elif isinstance(value, dict) and len(value) > 4:
+        value = {**{key: value[key] for key in itertools.islice(value, 4)}, "...": "..."}
+    text = _show(value)
+    return text if len(text) <= 60 else text[:57] + "..."
+
+
+def _whole_numbers(value: Any, count: int, least: int = 0) -> bool:
+    """Whether a value is a list of exactly count whole numbers, none below least. A boolean is not a number here."""
+    return isinstance(value, list) and len(value) == count and all(type(number) is int and number >= least for number in value)
+
+
+class _Problems:
+    """The problems found in a file, of which only the first few are kept: the rest is counted, so a file that is wrong everywhere costs no memory."""
+
+    def __init__(self) -> None:
+        self.told: list[str] = []
+        self.count = 0
+
+    def add(self, text: str) -> None:
+        self.count += 1
+        if len(self.told) < _MOST_PARTS_PROBLEMS:
+            self.told.append(text)
+
+    def text(self) -> "str | None":
+        more = self.count - len(self.told)
+        return "; ".join(self.told + ([f"{more} more problems"] if more else [])) or None
+
+
+def _parts_frame_problems(position: int, frame: Any, names: "set[str]", points_seen: "set[str]", problems: _Problems) -> None:
+    """Adds what is wrong with one frame of a parts file: its size, the run-length encoding of each mask, and its points."""
+    where = f'"frames"[{position}]'
+    if not isinstance(frame, dict):
+        problems.add(f"{where} must be an object, found {_spell(frame)}")
+        return
+    size = frame.get("size")
+    if not _whole_numbers(size, 2, least=1):
+        problems.add(f'{where}: "size" must be [width, height], two whole numbers from 1 up, found {_brief(size)}')
+        return
+    width, height = size
+    if width * height > MOST_PARTS_PIXELS:
+        problems.add(f'{where}: "size" {_brief(size)} has more than {MOST_PARTS_PIXELS} pixels')
+        return
+    masks = frame.get("masks", {})
+    if not isinstance(masks, dict):
+        problems.add(f'{where}: "masks" must be an object, found {_spell(masks)}')
+        masks = {}
+    for name, runs in masks.items():
+        if name not in names:
+            problems.add(f'{where}: "masks" has {_brief(name)}, which is not in "parts"')
+        elif not isinstance(runs, list) or not all(type(run) is int and run >= 0 for run in runs):
+            problems.add(f'{where}: the mask of "{name}" must be a list of whole numbers from 0 up (the runs), found {_brief(runs)}')
+        elif sum(runs) > width * height:
+            problems.add(f'{where}: the runs of "{name}" add up to more than the {width * height} pixels of the frame')
+    points = frame.get("points", {})
+    if not isinstance(points, dict):
+        problems.add(f'{where}: "points" must be an object, found {_spell(points)}')
+        points = {}
+    for name, point in points.items():
+        if not _PART_NAME.fullmatch(name):
+            problems.add(f'{where}: the point name {_brief(name)} must be 1 to 40 letters, digits, "-" or "_"')
+            continue
+        if len(points_seen) <= MOST_POINTS:  # one past the most is enough to say there are too many
+            points_seen.add(name)
+        if not _whole_numbers(point, 2) or not (point[0] < width and point[1] < height):
+            problems.add(f'{where}: the point "{name}" must be [x, y], whole numbers inside the frame ({width} by {height} pixels, from 0), found {_brief(point)}')
+
+
+def parts_problem(document: dict) -> "str | None":
+    """What is wrong inside a parts file: the names, and each frame's size, masks and points. The first few problems are told, the rest is counted.
+
+    The names are 1 to 40 letters (A to Z, no accents), digits, "-" or "_". A mask is a run-length encoding over the pixels of
+    the frame, row by row: runs alternate outside, inside, outside... and start with outside, so a mask that starts inside
+    starts with 0. The runs may add up to less than the pixels of the frame: the rest is outside.
+    """
+    problems = _Problems()
+    listed = document["parts"]
+    names: "set[str]" = set()
+    for position, name in enumerate(listed):
+        if not isinstance(name, str) or not _PART_NAME.fullmatch(name):
+            problems.add(f'"parts"[{position}] must be 1 to 40 letters, digits, "-" or "_", found {_brief(name)}')
+        elif name in names:
+            problems.add(f'"parts"[{position}]: "{name}" is listed twice')
+        else:
+            names.add(name)
+    if len(listed) > MOST_PARTS:
+        problems.add(f"there are {len(listed)} parts, and {MOST_PARTS} is the most")
+    frames = document["frames"]
+    if not frames:
+        problems.add('"frames" needs at least one frame: one for each frame of the animation')
+    elif len(frames) > MOST_PARTS_FRAMES:
+        problems.add(f'"frames" has {len(frames)} frames, and {MOST_PARTS_FRAMES} is the most')
+    points_seen: "set[str]" = set()
+    for position, frame in enumerate(frames[:MOST_PARTS_FRAMES]):
+        _parts_frame_problems(position, frame, names, points_seen, problems)
+    if len(points_seen) > MOST_POINTS:
+        problems.add(f"there are more than {MOST_POINTS} points with different names, and {MOST_POINTS} is the most")
+    return problems.text()
 
 
 def is_project_path(value: Any) -> bool:
@@ -1551,6 +1669,9 @@ KINDS: dict[str, Kind] = {
         Kind("models", 1, required={"models": "array"}, object_lists=("models",), check=_known_models_problem),
         # The list a project command may write next to its images: subject, family, frames with their durations, scene.
         Kind("sources", 1, required={"items": "array"}, object_lists=("items",)),
+        # parts.json next to the frames of an animation in a project, and copied into its round: the full mask of every named part and the
+        # named points of each frame, which the project provides (KeepCool never works them out). Read by parts.py.
+        Kind("parts", 1, required={"parts": "array", "frames": "array"}, object_lists=("frames",), check=parts_problem),
         # drafts/<page id>.json in the user's .keepcool folder: the choices not sent yet, as the page server last got them.
         Kind("draft", 1, required={"page": "string", "revision": "integer", "saved": "timestamp", "draft": "object"}),
         # The answers of a page, written once by its server where the page file says, when the person sends them.
@@ -1584,7 +1705,21 @@ def read(path: "str | os.PathLike[str]", kind: "str | Kind") -> dict:
     kind, path = _kind(kind), Path(path)
     try:
         text = _patiently(lambda: path.read_text(encoding="utf-8-sig"))
-        document = json.loads(text, parse_constant=_no_constant)
+    except UnicodeDecodeError:
+        raise FormatError(f"{path}: not valid JSON (the file is not UTF-8 text).") from None
+    except ValueError as error:  # a path that no file can have, such as one with a NUL in it
+        raise FormatError(f"{path}: not valid JSON ({error}).") from None
+    return loads(text, path, kind)
+
+
+def loads(data: "bytes | str", name: "str | os.PathLike[str]", kind: "str | Kind") -> dict:
+    """What read() does with the content of a file that was read already (its bytes, or its text): checked, and brought up to the current version.
+
+    name stands for the file in the messages, so a caller may tell it as the person who wrote it knows it.
+    """
+    kind, path = _kind(kind), name
+    try:
+        document = json.loads(data.decode("utf-8-sig") if isinstance(data, bytes) else data, parse_constant=_no_constant)
     except json.JSONDecodeError as error:
         raise FormatError(f"{path}: not valid JSON (line {error.lineno}, column {error.colno}: {error.msg}).") from None
     except UnicodeDecodeError:

@@ -930,7 +930,7 @@ def again(project: "str | Path", round_name: str, home: "str | Path | None", all
             raise PixelError("no picture was made small: " + "; ".join(f"{entry['item']}: {entry['why']}" for entry in refused))
         listed = []
         for item in document["items"]:
-            carried = {name: value for name, value in item.items() if name not in ("id", "type", "subject", "file", "frames", "large", "origin", "before")}
+            carried = {name: value for name, value in item.items() if name not in ("id", "type", "subject", "file", "frames", "large", "origin", "before", "parts")}
             origin = dict(item["origin"]) if isinstance(item.get("origin"), dict) else {}
             entry = {**carried, "id": item["id"], "subject": item["subject"], "family": family}
             if item["id"] in reduced:
@@ -939,6 +939,11 @@ def again(project: "str | Path", round_name: str, home: "str | Path | None", all
                 origin.update(pixel=said["pixel"], again={"of": round_name})
             elif item.get("frames"):
                 entry["frames"] = [{"file": _carry(folder, frame["file"], work / "kept" / item["id"] / f"{position:03d}{Path(frame['file']).suffix}", work), "ms": frame["ms"]} for position, frame in enumerate(item["frames"])]
+                if item.get("parts") is not None:  # the frames are as they were, so the parts still fit them
+                    try:
+                        entry["parts"] = _carry(folder, item["parts"], work / "kept" / item["id"] / "parts.json", work)
+                    except PixelError:
+                        raise PixelError(f'the parts of "{item["id"]}" are not in the round any more: {item["parts"]}') from None
             else:
                 entry["file"] = _carry(folder, item["file"], work / "kept" / f"{item['id']}{Path(item['file']).suffix}", work)
                 if item.get("large"):
