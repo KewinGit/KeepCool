@@ -560,16 +560,32 @@ def _origin_marks(project: Path, family: str) -> "tuple[dict[str, tuple[str, dic
     return last, known[-1][1] if known else None, notes
 
 
-def _approved(project: Path, family: str) -> "set[str]":
-    """The subjects (as slugs) that have an approved picture in the registry of the project."""
+def _approved(project: Path, family: str) -> "list[str]":
+    """The subjects, as the registry of the project keeps them, that have an approved picture in this family."""
     path = project / "keepcool" / "registry.json"
     if not path.is_file():
-        return set()
+        return []
     try:
         entries = formats.read(path, "registry")["approved"]
     except (formats.FormatError, OSError) as error:
         raise RecipeError(str(error)) from None
-    return {rounds.slug(entry["subject"]) for entry in entries if family == entry["family"] or rounds.slug(family) == rounds.slug(entry["family"])}
+    return [entry["subject"] for entry in entries if family == entry["family"] or rounds.slug(family) == rounds.slug(entry["family"])]
+
+
+def _is_approved(name: str, names: "list[str]", approved: "list[str]") -> bool:
+    """Whether a subject of the recipe has an approved picture: the registry has one of its name as its id says it (the slug).
+
+    Where another subject of the recipe shortens to the same name, only the full name tells them apart: the picture counts for the subject whose full name the registry keeps.
+    A registry that has a picture of that short name and no full name of either subject cannot tell (that is a RecipeError that says so).
+    """
+    slug = rounds.slug(name)
+    pair = [each for each in dict.fromkeys(names) if rounds.slug(each) == slug]
+    kept = [each for each in approved if rounds.slug(each) == slug]
+    if len(pair) < 2:
+        return bool(kept)
+    if any(each not in pair for each in kept):
+        raise RecipeError(f'the subjects {" and ".join(formats._show(each) for each in pair)} make the same ids ("{slug}-<seed>"), and the registry has an approved picture that says only {formats._show(next(each for each in kept if each not in pair))}, so it cannot tell which of them it is a picture of. Say it in the recipe by giving one of them a name that differs in its first 60 characters.')
+    return name in kept
 
 
 def _differences(job: dict, origin: Any) -> "list[str]":
@@ -736,7 +752,8 @@ def describe(project: "str | Path", recipe: str, subjects: "list[str] | None" = 
             job["changes"], job["since"] = found, marks[0] if marks else None
     drawn = {rounds.slug(name) for name in made}
     changes["gone"] = sorted(origin.get("subject", slug) for slug, (_, origin) in last.items() if slug not in drawn)
-    absent = [name for name in wanted if rounds.slug(name) not in approved]
+    every = [subject["name"] for subject in document["subjects"]]
+    absent = [name for name in wanted if not _is_approved(name, every, approved)]
     jobs = [job for name in wanted if (not only_missing or name in absent) for job in made[name] or []]
     return {
         "recipe": recipe,

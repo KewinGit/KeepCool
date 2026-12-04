@@ -1724,6 +1724,23 @@ class Again(Voted):
             self.retouch()
         self.assertIn("generate redo", str(caught.exception), "a command that is not there is not mended by a yes")
 
+    def test_approve_is_said_only_when_a_yes_is_all_that_is_missing_after_looking_at_all_the_steps(self) -> None:
+        formats.write(self.project / "keepcool" / "keepcool.json", "config", {"commands": {"tidy": {"run": ["python", "tidy.py", "{out}"]}}})
+        self.make_large_round()
+        names = [name for name in formats.PIXEL_STEPS if name != "reduce"]
+        first, second = names[0], names[-1]  # the steps come in this order: the command that needs a yes is met before the one that does not exist
+        self.settings = {"size": {"height": 8}, "steps": {"reduce": {"method": "average"}, first: {"command": "tidy"}, second: {"command": "missing"}}}
+        one = fix.show(self.project, "potions-01", self.home)["items"][0]
+        self.assertEqual(one["how"], "redo", one["why"])
+        self.assertNotIn("approve the command", one["why"])
+        with self.assertRaises(FixError) as caught:
+            self.retouch()
+        self.assertNotIn("approve the command", str(caught.exception))
+        self.assertIn("missing", str(caught.exception))
+        self.assertEqual(pixel.blocked(self.project, self.settings, "potions", "average", lambda command: False)[1], False)
+        self.settings = {"size": {"height": 8}, "steps": {"reduce": {"method": "average"}, first: {"command": "tidy"}, second: {"command": "tidy"}}}
+        self.assertEqual(pixel.blocked(self.project, self.settings, "potions", "average", lambda command: False)[1], True)
+
     def test_the_old_settings_stay_in_the_origin_while_the_old_pixels_are_kept_so_that_the_next_retouch_warns_again(self) -> None:
         old = pixel.settings_digest(self.settings, "potions", "average")
         self.make_large_round(said={"settings": old})

@@ -664,6 +664,23 @@ class WhatThePageShows(Served):
         opened = self.open(round_name="potions-02")
         self.assertEqual(self.view(self.compare_id_of(opened))["style"], "flat")
 
+    def test_pictures_of_another_style_than_the_one_compared_are_left_out_with_a_note_and_the_others_are_compared(self) -> None:
+        formats.write(self.project / "keepcool" / "styles" / "bold.json", "style", {"prompt": "bold", "pixel": {"size": {"height": 64}, "steps": {"reduce": True}}})
+        (self.project / "art3").mkdir()
+        for name in ("gem", "ring", "crown"):
+            (self.project / "art3" / f"{name}.png").write_bytes(png(RED, 5, 5))
+        items = [{"id": name, "subject": name, "family": "potions", "file": f"{name}.png", "origin": {"style": style}} for name, style in (("gem", "flat"), ("ring", "bold"), ("crown", "bold"))]
+        formats.write(self.project / "art3" / "sources.json", "sources", {"items": items})
+        rounds.create(self.project, kind="choose", source={"folder": "art3"}, family="potions")
+        opened = self.open(round_name="potions-02")
+        self.assertEqual([subject["id"] for subject in self.view(self.compare_id_of(opened))["subjects"]], ["gem"])
+        (note,) = [text for text in opened["notes"] if "left out" in text]
+        self.assertIn("2 pictures", note)
+        self.assertIn("bold", note)
+        self.assertIn("flat", note)
+        with self.assertRaisesRegex(MethodsError, "drawn with the style flat, not bold"):  # only when none is left of the style that is compared
+            methods.open_page(self.project, "bold", round_name="potions-01", home=self.home)
+
     def test_the_page_knows_whether_pixel_again_will_work(self) -> None:
         self.assertIs(self.view(self.compare_id_of(self.open()))["again"], True)
         self.assertIs(self.view(self.compare_id_of(self.open(round_name=None, files=[str(self.project / "art" / "potion.png")])))["again"], False)

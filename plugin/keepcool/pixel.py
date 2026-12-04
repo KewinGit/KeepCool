@@ -436,11 +436,13 @@ def blocked(project: "str | Path", settings: dict, family: "str | None", method:
     """Why process() would stop at once with these settings and this method, and whether a yes of the person to a command is all that is missing; None if nothing that can be seen without running it is wrong.
 
     The method must be one of the catalogue, and every step that a command of the project stands in for must name a command that the project has and approves.
+    All the steps are looked at first: it is "a yes is all that is missing" (True) only if every command that a step names is there, and none but the approval is wrong.
     """
     chosen = method or chosen_method(settings, family)
     if chosen and chosen not in _catalogue().METHODS:
         return f'there is no method "{chosen}"; the methods are: {", ".join(_catalogue().METHODS)}', False
-    for kind, what in _stretches(_steps_on(settings, chosen)):
+    needs_yes = None
+    for kind, what in _stretches(_steps_on(settings, chosen)):  # all of the steps are looked at: a yes is not asked for while a later step is wrong in a way that a yes does not mend
         if kind != "command":
             continue
         step, name = what
@@ -448,9 +450,9 @@ def blocked(project: "str | Path", settings: dict, family: "str | None", method:
             command = _command_named(Path(project), name)
         except (PixelError, TypeError) as error:
             return str(error), False
-        if not allowed(command):
-            return f'the command "{name}" stands in for the step "{step}" and the project has not approved it: open the page with "python kc.py trust" to approve it', True
-    return None
+        if needs_yes is None and not allowed(command):
+            needs_yes = f'the command "{name}" stands in for the step "{step}" and the project has not approved it: open the page with "python kc.py trust" to approve it'
+    return (needs_yes, True) if needs_yes else None
 
 
 def cannot_run(project: "str | Path", settings: dict, family: "str | None", method: "str | None", allowed: "Callable[[dict], bool]") -> "str | None":

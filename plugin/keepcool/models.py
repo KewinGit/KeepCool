@@ -485,6 +485,12 @@ def _download_one(model: _Model, models_folder: Path, home: Path) -> dict:
             sha = _fingerprint(part, label)
             if sha != declared and not fetched:  # not deleted: this call put no byte in it, and its name comes from a public fingerprint, so another project that declares exactly its size must not be able to destroy it
                 raise ModelsError(f"{label}: the partial file {part} is as large as the {wanted} bytes declared for this model but its fingerprint is {sha}, not the declared {declared}, so nothing was put in place and the file was left as it is. If it is not wanted, delete it by hand and ask again.")
+            if sha != declared and have:  # not deleted: a file that was there before this call is cut back to the size it had, because its name comes from a public fingerprint and another project that declares a size a little larger must not be able to destroy it
+                _cut_back(part, have)
+                raise ModelsError(
+                    f"{label}: the fingerprint of what was downloaded is {sha}, not the declared {declared}: it is not the model that was declared "
+                    f"(or the download was damaged). The partial file was cut back to the {have} bytes it had before this call and was not deleted, and nothing was put in place."
+                )
             if sha != declared:
                 _discard(part)
                 raise ModelsError(
@@ -500,6 +506,15 @@ def _download_one(model: _Model, models_folder: Path, home: Path) -> dict:
             return {"file": model.file, "folder": model.folder, "state": "downloaded", "path": str(place), "bytes": found.st_size, "sha256": sha}
     except locks.Busy:
         raise ModelsError(f"{label}: somebody else is downloading it. Nothing was done.") from None
+
+
+def _cut_back(path: Path, size: int) -> None:
+    """Cuts a partial file back to the size it had before a call put more bytes after them."""
+    try:
+        with open(path, "r+b") as file:
+            file.truncate(size)
+    except OSError:
+        pass
 
 
 def _discard(path: Path) -> None:
@@ -740,13 +755,13 @@ FOR_REMOTE_NOTE = "models-for-remote.json"
 
 
 def _remembered_for_remote(home: Path) -> "set[str]":
-    """The models kept for projects of other machines, as _norm names. A missing file is none; a file that is damaged is a FormatError, and nobody can tell then which models are kept."""
+    """The models kept for projects of other machines, as _norm names. A missing file is none, unless a damaged one was put aside; a file that is damaged is a FormatError, and nobody can tell then which models are kept."""
+    if sorted(home.glob(FOR_REMOTE_NOTE + ".damaged*")):  # looked for first: a list that was put aside and not replaced (no room to write the new one) leaves no list at all, which must not read as "none"
+        raise formats.FormatError(f"{home / (FOR_REMOTE_NOTE + '.damaged')}: an earlier list of models kept for other machines was found damaged and put aside; what it named is not known.")
     try:
         names = _note_models(home / FOR_REMOTE_NOTE)
     except FileNotFoundError:
         return set()
-    if sorted(home.glob(FOR_REMOTE_NOTE + ".damaged*")):
-        raise formats.FormatError(f"{home / (FOR_REMOTE_NOTE + '.damaged')}: an earlier list of models kept for other machines was found damaged and put aside; what it named is not known.")
     return {_norm(one) for one in names}
 
 

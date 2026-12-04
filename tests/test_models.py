@@ -740,7 +740,15 @@ class Downloading(Case):
         self.assertIn(str(part), result["problem"])
         self.assertEqual((part.read_bytes(), self.site.seen, self.place().exists()), (b"y" * len(BODY), [], False))
 
-    def test_a_partial_file_that_was_fetched_to_the_end_by_this_call_and_does_not_match_is_deleted(self) -> None:
+    def test_a_file_that_this_call_fetched_from_the_start_and_does_not_match_is_deleted(self) -> None:
+        self.want(self.model())
+        self.site.serve("/a.safetensors", body=OTHER)
+        (result,) = self.download(["a.safetensors"])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("deleted", result["problem"])
+        self.assertEqual((self.parts(), self.place().exists()), ([], False))
+
+    def test_a_partial_file_that_was_there_before_and_does_not_match_what_this_call_fetched_is_cut_back_to_the_size_it_had_and_never_deleted(self) -> None:
         self.want(self.model())
         self.site.serve("/a.safetensors", body=OTHER)
         part = self.part_of()
@@ -748,7 +756,18 @@ class Downloading(Case):
         part.write_bytes(OTHER[:1000])
         (result,) = self.download(["a.safetensors"])
         self.assertEqual(result["state"], "failed")
-        self.assertFalse(part.exists())
+        self.assertEqual((part.read_bytes(), self.place().exists()), (OTHER[:1000], False))
+        self.assertIn("cut back to the 1000 bytes", result["problem"])
+
+    def test_a_project_that_declares_one_byte_more_than_a_partial_file_cannot_make_a_download_delete_it(self) -> None:
+        part = self.part_of()
+        part.parent.mkdir(parents=True)
+        part.write_bytes(BODY[:4000])  # of the model that this project declares (the name of the partial file comes from a fingerprint, which is public)
+        self.want(self.model(bytes=4001))
+        self.site.serve("/a.safetensors", body=b"z" * 4001)  # what answers for the range is not the model
+        (result,) = self.download(["a.safetensors"], ["a.safetensors=4001"])
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(part.read_bytes(), BODY[:4000])
 
     def test_a_model_that_declares_the_same_first_digits_has_a_partial_file_of_its_own(self) -> None:
         place = self.place()
@@ -996,6 +1015,24 @@ class Unused(Case):
         aside = self.home / (models.FOR_REMOTE_NOTE + ".damaged")
         self.assertEqual(aside.read_text(encoding="utf-8"), "[\"unet/flux/two.g")
         self.assertEqual(len(list(self.home.glob(models.FOR_REMOTE_NOTE + ".damaged*"))), 2)
+
+    def test_a_damaged_list_that_was_put_aside_and_whose_new_list_could_not_be_written_still_means_nobody_can_tell(self) -> None:
+        self.needs(self.project)
+        self.needs(self.second)
+        (self.home / models.FOR_REMOTE_NOTE).write_text("{ broken", encoding="utf-8")
+        real = formats.write
+
+        def full(path: Any, kind: str, document: Any) -> Any:
+            if kind == "remote_models":
+                raise OSError(28, "No space left on device")
+            return real(path, kind, document)
+
+        with mock.patch.object(formats, "write", full), self.assertRaises(OSError):
+            models._remember_for_remote(self.home, [{"file": "one.safetensors", "folder": "checkpoints"}])
+        self.assertFalse((self.home / models.FOR_REMOTE_NOTE).exists())  # the list is aside, and no new one is there
+        found = self.unused()
+        self.assertEqual((found["can_tell"], found["unused"]), (False, None))
+        self.assertIn("cannot tell", found["message"])
 
     def test_what_no_project_needs_is_listed_with_where_it_is_and_what_it_weighs(self) -> None:
         self.needs(self.project, self.entry("one.safetensors", "checkpoints"))

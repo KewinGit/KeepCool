@@ -469,8 +469,8 @@ def open_page(
     and after the session. A page of the same comparison that is open and answers is returned as it is; one that is marked open and whose
     server is gone is closed as cancelled, and the new page starts from its draft. Nothing is written in the style.
 
-    With --round the family is the one of the round and the style the one its pictures were drawn with (a different one of either is refused;
-    pictures that say no style, as those of a round made from a folder, take the style that is given), and the settings are those that pixel again would use for
+    With --round the family is the one of the round (a different one is refused) and the style the one its pictures were drawn with (pictures of
+    another style are left out with a note that says how many and which, and it is refused only if none is left; pictures that say no style, as those of a round made from a folder, take the style that is given), and the settings are those that pixel again would use for
     each picture. It is refused if the reduce step is off for every picture, because a choice of method would then change nothing. Of two that
     open the same comparison at once, the second waits and is given the page of the first. The same pictures with other settings, or the same
     names with other pictures in the files, are another comparison; what a person chose in the style is not part of the settings that tell comparisons apart. A page that is
@@ -499,12 +499,16 @@ def _open_alone(project: Path, style: str, family: "str | None", round_name: "st
         if family is not None and family != round_family:
             raise MethodsError(f"the round {round_name} is of the family {round_family}, not {family}: a method chosen for {family} would not change this round.")
         family = round_family
-        drawn_with = sorted({picture["style"] for picture in found[:most] if picture.get("style") not in (None, style)})
-        if drawn_with:
-            raise MethodsError(
-                f"the pictures of the round {round_name} were drawn with the style {', '.join(drawn_with)}, not {style}: pixel again uses the settings of the style a picture was drawn with, "
-                f"so a method chosen here for {style} would not change them."
-            )
+        other = [picture for picture in found if picture.get("style") not in (None, style)]
+        if other:
+            drawn_with = sorted({picture["style"] for picture in other})
+            found = [picture for picture in found if all(picture is not left for left in other)]
+            if not found:
+                raise MethodsError(
+                    f"the pictures of the round {round_name} were drawn with the style {', '.join(drawn_with)}, not {style}: pixel again uses the settings of the style a picture was drawn with, "
+                    f"so a method chosen here for {style} would not change them."
+                )
+            notes.append(f"{len(other)} {'picture' if len(other) == 1 else 'pictures'} left out: drawn with the style {', '.join(drawn_with)}, not {style}, and pixel again uses the settings of the style a picture was drawn with (compare them with --style {drawn_with[0]})")
     else:
         found = _from_files(project, files)
     if len(found) > most:

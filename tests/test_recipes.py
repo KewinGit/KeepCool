@@ -426,6 +426,28 @@ class Selecting(Case):
         self.assertEqual(recipes.describe(self.project, "potions", ["red potion"])["missing"], {"count": 0, "subjects": []})
         self.assertEqual(recipes.describe(self.project, "potions", only_missing=False)["missing"]["count"], 1)
 
+    LONG = "the very long name of a potion that is red and round and shines in the dark of the cave "
+
+    def two_long_names(self) -> "tuple[str, str]":
+        first, second = self.LONG + "one", self.LONG + "two"
+        self.assertEqual(rounds.slug(first), rounds.slug(second))  # they shorten to the same name
+        self.recipe(subjects=[{"name": first, "prompt": "p"}, {"name": second, "prompt": "q"}])
+        return first, second
+
+    def test_of_two_subjects_that_shorten_to_the_same_name_the_approval_of_one_is_not_the_approval_of_the_other(self) -> None:
+        first, second = self.two_long_names()
+        self.approve(first)
+        self.assertEqual({each["subject"] for each in self.plan()}, {second})
+        self.assertEqual(recipes.describe(self.project, "potions")["missing"], {"count": 1, "subjects": [second]})
+        self.approve(second)
+        self.assertEqual(self.plan(), [])
+
+    def test_of_two_subjects_that_shorten_to_the_same_name_an_approval_that_names_only_the_short_name_cannot_tell_and_the_pair_is_refused_in_words(self) -> None:
+        first, second = self.two_long_names()
+        self.approve(rounds.slug(first))
+        with self.refused("approved picture", "which of them", "make the same ids"):
+            self.plan()
+
     def test_a_registry_that_cannot_be_read_is_told_in_words(self) -> None:
         (self.project / "keepcool" / "registry.json").write_text("{", encoding="utf-8")
         with self.refused("registry.json", "not valid JSON"):

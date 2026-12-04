@@ -1601,10 +1601,102 @@ class Hardening(Case):
         (item,) = self.state(made)["passes"][0]["items"]
         self.assertEqual(item["state"], "failed")
         self.assertIn("lost", item["reason"])
-        self.assertIn("redo", item["reason"])
+        self.assertIn("new plan", item["reason"])
+        self.assertTrue(item["job"], "the number of the job is kept for ever")
         failing[0] = False
-        again = self.run_it(made)
-        self.assertEqual((again["made"], len(self.fake.history)), (0, 1))
+        again = self.run_it(made)  # a lost picture is looked for again at every later run, and taken if the server has it
+        self.assertEqual((again["made"], len(self.fake.history)), (1, 1))
+
+    def test_a_picture_that_is_told_as_lost_and_still_cannot_be_found_is_not_drawn_in_any_later_run_either(self) -> None:
+        made, failing = self._history_cannot_be_read()
+        results = [self.run_it(made) for _ in range(6)]
+        self.assertEqual(len(self.fake.history), 1)
+        last = results[-1]
+        self.assertTrue(last["stopped"])
+        self.assertIn("1 picture could not be had", last["why"])
+        self.assertIn("output folder", last["why"])
+        self.assertIn("generate plan", last["to_go_on"])
+        self.assertNotIn("same command again", last["to_go_on"])
+
+    def test_a_run_that_could_not_read_the_queue_does_not_count_towards_lost_and_says_what_it_could_not_read(self) -> None:
+        self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}], seeds=[1])
+        made = self.plan()
+        real, failing, sent = Comfy._get, [False], []
+
+        def get(client: Comfy, path: str) -> object:
+            if failing[0] and (path.startswith("/history/") or path.startswith("/queue")):
+                raise comfy.ComfyError("The server answered with status 502, not 200.")
+            return real(client, path)
+
+        real_submit = Comfy.submit
+
+        def submit(client: Comfy, *arguments: object, **options: object) -> str:
+            sent.append(real_submit(client, *arguments, **options))
+            failing[0] = True
+            return sent[-1]
+
+        with mock.patch.object(generate, "LOOK_AGAIN_S", 0.01), mock.patch.object(Comfy, "_get", get), mock.patch.object(Comfy, "submit", submit):
+            results = [self.run_it(made) for _ in range(4)]
+            self.assertTrue(all(each["stopped"] for each in results), results)
+            (item,) = self.state(made)["passes"][0]["items"]
+            self.assertEqual((item["state"], item.get("job")), ("queued", sent[0]))
+            self.assertIn("queue", results[-1]["why"])
+            self.assertNotIn("not in the queue", results[-1]["why"])
+            failing[0] = False
+            third = self.run_it(made)
+        self.assertEqual((third["made"], len(self.fake.history)), (1, 1))
+
+    def _view_fails(self, *items: str, times: "int | None" = None) -> "list[int]":
+        """The fetching of the finished picture of these items (all if none) is answered 404, this many times (always if None). Returns the count of the answers given."""
+        real, count = Comfy._call, [0]
+
+        def call(client: Comfy, method: str, path: str, *arguments: object, **options: object) -> "tuple[int, bytes]":
+            if path.startswith("/view") and (not items or any(name in path for name in items)) and (times is None or count[0] < times):
+                count[0] += 1
+                return 404, b""
+            return real(client, method, path, *arguments, **options)
+
+        for patch in (mock.patch.object(Comfy, "_call", call), mock.patch.object(generate, "LOOK_AGAIN_S", 0.01)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return count
+
+    def test_one_failed_fetch_of_a_finished_picture_is_tried_again_and_nothing_is_drawn_twice(self) -> None:
+        self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}], seeds=[1])
+        self._view_fails(times=1)
+        made, result = self.drawn()
+        self.assertEqual((result["made"], len(self.fake.history)), (1, 1))
+
+    def test_a_picture_that_cannot_be_fetched_in_three_tries_is_told_as_not_had_and_keeps_its_job_for_a_later_run_to_fetch_first(self) -> None:
+        self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}], seeds=[1])
+        count = self._view_fails(times=3)
+        made = self.plan()
+        first = self.run_it(made)
+        self.assertEqual(count[0], 3)
+        self.assertTrue(first["stopped"], first)
+        self.assertIn("1 picture could not be had", first["why"])
+        (item,) = self.state(made)["passes"][0]["items"]
+        self.assertEqual(item["state"], "failed")
+        self.assertTrue(item["job"])
+        second = self.run_it(made)
+        self.assertEqual((second["made"], second["stopped"], len(self.fake.history)), (1, False, 1))
+
+    def test_a_picture_that_is_never_given_is_never_drawn_again_however_many_runs_there_are(self) -> None:
+        self._view_fails()
+        made = self.plan()
+        for _ in range(3):
+            result = self.run_it(made)
+            self.assertTrue(result["stopped"], result)
+            self.assertEqual(len(self.fake.history), 4)
+        self.assertIn("4 pictures could not be had", result["why"])
+        self.assertIn("generate plan", result["to_go_on"])
+
+    def test_a_picture_that_is_not_given_while_the_others_are_makes_the_round_without_it_and_no_job_is_sent_again(self) -> None:
+        self._view_fails("red-potion-1")
+        made, result = self.drawn()
+        self.assertEqual((result["made"], [each["item"] for each in result["failed"]], len(self.fake.history)), (3, ["red-potion-1"], 4))
+        self.assertEqual(self.run_it(made)["already_done"], True)
+        self.assertEqual(len(self.fake.history), 4)
 
     def test_a_job_that_is_told_as_lost_does_not_block_the_other_pictures(self) -> None:
         made, _ = self._history_cannot_be_read("red potion", "blue potion", only="red-potion-1")
