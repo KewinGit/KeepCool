@@ -18,9 +18,16 @@ The cell of frame k of an animation is its "start" plus k.
 "name": "hit"}]), carried through the round and the registry; without them an animation loops and has no signals. Subjects are in
 alphabetical order, so approving one more does not move the others.
 
+Next to them go two descriptions of the same sheet for tools that read sprite sheets (sheetformats.py says what is in them): <family>.tres, a
+Godot 4 SpriteFrames resource, and <family>.aseprite.json, the data Aseprite writes with --data. The "formats" of the export section (and
+--formats) chooses them: none, either or both of "godot" and "aseprite", both if not said. The sheet and its JSON are always written, being
+what the others describe. All of them are made and checked first, and then written one after another: each file is replaced in one move, but a failure of the disk in the middle can leave
+some files of a family new and others old. A description of a format that is no longer asked for, if an earlier export of the family wrote it, is removed (it would
+describe an old sheet); one that is not ours is left alone. Each is replaced only if it is from an earlier export of the family.
+
 The same approved pictures give the same bytes with the same zlib: the PNG has no time in it and is always compressed the same way, but
 another build of zlib (zlib-ng, say) may compress the same pixels to other bytes, which decode to the same picture. Nothing is written
-unless the whole export is possible (every file is made and checked first), and then each file is replaced in one move. A file that
+unless the whole export is possible (every file is made and checked first), and then each file is replaced in one move (the files of a family one after another, not as a whole). A file that
 is there already is replaced only if it is the sheet of the same family from an earlier export. Frames are read with pictures.py, which reads PNG
 and GIF; a frame in another kind of file stops the export and says which.
 
@@ -38,7 +45,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import approvals, formats, inside, parts, pictures, rounds
+from . import approvals, formats, inside, parts, pictures, rounds, sheetformats
 
 #: How many cells a row has when the project does not say.
 DEFAULT_COLUMNS = 16
@@ -59,15 +66,17 @@ class _Frame:
         self.origin = origin
 
 
-def run(project: "str | Path", families: "list[str] | None" = None, to: "str | None" = None, columns: "int | None" = None) -> dict:
+def run(project: "str | Path", families: "list[str] | None" = None, to: "str | None" = None, columns: "int | None" = None, formats_to_write: "list[str] | None" = None) -> dict:
     """Exports the families named, or all of them if families is None, and says what was written.
 
-    to and columns, if given, are used in place of the "export" section of keepcool.json. The answer is {"exported": [{"family", "image",
-    "data", "animations", "cell", "columns"}]}, with the paths from the project, and "skipped": [families without an approved animation]
-    when all families were asked for. ExportError if there is nothing to export or no place to put it.
+    to, columns and formats_to_write, if given, are used in place of the "export" section of keepcool.json ("formats_to_write" is the "formats"
+    of the section: a list of sheetformats names, none or both of "godot" and "aseprite"; without it, and without the section's, both are written).
+    The answer is {"exported": [{"family", "image", "data", "animations", "cell", "columns"}]}, with the paths from the project, and, for
+    each format written, "godot" and "aseprite" with the path of its file, and "removed" with the paths of old descriptions that were taken away; and "skipped": [families without an approved animation] when all
+    families were asked for. ExportError if there is nothing to export or no place to put it.
 
     Everything is made and checked, the bytes of every file included, before the first file is written; a file that is there already is
-    replaced only if it is the sheet of the same family from an earlier export.
+    replaced only if it is from an earlier export of the same family (the sheet, and the description for each tool alike).
     """
     project = approvals._project(project)
     config = approvals._config(project)
@@ -79,23 +88,33 @@ def run(project: "str | Path", families: "list[str] | None" = None, to: "str | N
     wide = columns if columns is not None else section.get("columns", DEFAULT_COLUMNS)
     if type(wide) is not int or not 1 <= wide <= formats.MOST_COLUMNS:
         raise ExportError(f"columns must be a whole number from 1 to {formats.MOST_COLUMNS}, found {wide!r}.")
+    wanted = formats_to_write if formats_to_write is not None else section.get("formats", list(formats.EXPORT_FORMATS))
+    problem = formats.export_formats_problem(wanted)
+    if problem:
+        raise ExportError(f"the formats to write {problem}.")
     groups = _groups(approvals._load(project)["approved"])
     chosen, skipped = _choose(groups, families)
     made = []
     for name, entries in chosen:
         image, document = _sheet(project, name, entries, wide)
         picture_path, data_path = _target(project, folder / document["image"]), _target(project, folder / f"{name}.json")
-        _may_replace(project, picture_path, data_path, document)
         try:
             content = formats._content(data_path, "sheet", document)  # checks the document too
         except formats.FormatError as error:
             raise ExportError(str(error)) from None
-        made.append((entries[-1]["family"], picture_path, image, data_path, content, document))
+        extras = _descriptions(project, folder, name, document, image, [one for one in formats.EXPORT_FORMATS if one in wanted])
+        _may_replace(project, picture_path, data_path, document, extras)
+        stale = _stale(project, folder, name, document, [one for one in formats.EXPORT_FORMATS if one not in wanted])
+        made.append((entries[-1]["family"], picture_path, image, data_path, content, document, extras, stale))
     folder.mkdir(parents=True, exist_ok=True)
     answer: dict = {"exported": []}
-    for family, picture_path, image, data_path, content, document in made:
+    for family, picture_path, image, data_path, content, document, extras, stale in made:
         inside.write(project, picture_path, image)
         inside.write(project, data_path, content)
+        for _, path, text in extras:
+            inside.write(project, path, text)
+        for path in stale:
+            path.unlink()
         answer["exported"].append(
             {
                 "family": family,
@@ -104,6 +123,8 @@ def run(project: "str | Path", families: "list[str] | None" = None, to: "str | N
                 "animations": list(document["animations"]),
                 "cell": document["cell"],
                 "columns": document["columns"],
+                **{kind: path.relative_to(project).as_posix() for kind, path, _ in extras},
+                **({"removed": [path.relative_to(project).as_posix() for path in stale]} if stale else {}),
             }
         )
     if families is None:
@@ -118,17 +139,52 @@ def _target(project: Path, path: Path) -> Path:
         raise ExportError(str(error)) from None
 
 
-def _may_replace(project: Path, picture: Path, data: Path, document: dict) -> None:
-    """Refuses to write over a picture or a JSON that is not the sheet of this family from an earlier export (a family called "sources" must not take art/sources.json)."""
-    if not (picture.exists() or data.exists()):
-        return
+def _descriptions(project: Path, folder: Path, name: str, document: dict, image: bytes, kinds: "list[str]") -> "list[tuple[str, Path, bytes]]":
+    """The files that describe the sheet for other tools, as (the format, the path, the bytes), for the formats asked for."""
+    made = []
+    for kind in kinds:
+        path = _target(project, folder / f"{name}{sheetformats.SUFFIXES[kind]}")
+        if kind == sheetformats.GODOT:
+            # The uid of a resource that an earlier export wrote stays, for the scenes that name it by uid.
+            uid = sheetformats.godot_uid(path.read_bytes()) if path.is_file() and _ours(kind, path, document["image"]) else None
+            content = sheetformats.godot_resource(document, uid=uid)
+        else:
+            content = sheetformats.aseprite_data(document, _header_size(image, "png"))
+        made.append((kind, path, content))
+    return made
+
+
+def _stale(project: Path, folder: Path, name: str, document: dict, kinds: "list[str]") -> "list[Path]":
+    """The descriptions of formats that are not asked for now and that an earlier export wrote: they describe an old sheet, so they are removed.
+    A file of that name that is not ours is left alone."""
+    paths = [_target(project, folder / f"{name}{sheetformats.SUFFIXES[kind]}") for kind in kinds]
+    return [path for kind, path in zip(kinds, paths) if path.is_file() and _ours(kind, path, document["image"])]
+
+
+def _may_replace(project: Path, picture: Path, data: Path, document: dict, extras: "list[tuple[str, Path, bytes]]") -> None:
+    """Refuses to write over a file that is not from an earlier export of this family: the picture and JSON of its sheet, and each description
+    for another tool (a family called "sources" must not take art/sources.json)."""
+    if picture.exists() or data.exists():
+        try:
+            earlier = formats.read(data, "sheet") if data.is_file() else None
+        except (OSError, formats.FormatError):
+            earlier = None
+        if earlier is None or earlier["image"] != document["image"]:
+            shown = [path.relative_to(project).as_posix() for path in (picture, data) if path.exists()]
+            raise ExportError(f"{' and '.join(shown)} is there already and is not the sheet of an earlier export, so it is not replaced: name another folder.")
+    for kind, path, _ in extras:
+        if path.exists() and not _ours(kind, path, document["image"]):
+            raise ExportError(f"{path.relative_to(project).as_posix()} is there already and is not the {kind} file of an earlier export, so it is not replaced: name another folder.")
+
+
+def _ours(kind: str, path: Path, image: str) -> bool:
+    """True if the file at this path is the description for this tool that an earlier export made for the sheet picture of this name."""
     try:
-        earlier = formats.read(data, "sheet") if data.is_file() else None
-    except (OSError, formats.FormatError):
-        earlier = None
-    if earlier is None or earlier["image"] != document["image"]:
-        shown = [path.relative_to(project).as_posix() for path in (picture, data) if path.exists()]
-        raise ExportError(f"{' and '.join(shown)} is there already and is not the sheet of an earlier export, so it is not replaced: name another folder.")
+        content = path.read_bytes() if path.is_file() else b""
+    except OSError:
+        return False
+    check = sheetformats.is_godot_resource_of if kind == sheetformats.GODOT else sheetformats.is_aseprite_data_of
+    return check(content, image)
 
 
 def _destination(project: Path, name: Any) -> Path:
@@ -285,12 +341,14 @@ def main(arguments: "list[str] | None" = None) -> int:
     which.add_argument("--all", action="store_true", help="every family that has an approved animation")
     parser.add_argument("--to", help='the folder to write in, inside the project; "export": {"to": ...} of keepcool.json if not given')
     parser.add_argument("--columns", type=int, help='cells in a row; "export": {"columns": ...} of keepcool.json, or 16, if not given')
+    parser.add_argument("--formats", help='the descriptions to write next to the sheet, from "godot" and "aseprite", separated by commas (--formats= for none); "export": {"formats": [...]} of keepcool.json, or both, if not given')
     try:
         options = parser.parse_args(arguments)
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 2
     try:
-        answer = run(options.project, None if options.all else options.family, options.to, options.columns)
+        chosen = None if options.formats is None else [one.strip() for one in options.formats.split(",") if one.strip()]
+        answer = run(options.project, None if options.all else options.family, options.to, options.columns, chosen)
     except (OSError, formats.FormatError, approvals.ApprovalError, ExportError) as error:
         print(f"keepcool: {' '.join(str(error).split())}", file=sys.stderr)
         return 1

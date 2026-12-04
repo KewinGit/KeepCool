@@ -284,14 +284,14 @@ class Commands(Case):
         self.approve("props", self.still("barrel"))
         answer = self.exported("--family", "mage", "--to", "out")
         self.assertEqual([one["family"] for one in answer["exported"]], ["mage"])
-        self.assertEqual(sorted(path.name for path in (self.project / "out").iterdir()), ["mage.json", "mage.png"])
+        self.assertEqual(sorted(path.name for path in (self.project / "out").iterdir()), ["mage.aseprite.json", "mage.json", "mage.png", "mage.tres"])
         self.assertNotIn("skipped", answer)
         answer = self.exported("--all", "--to", "all")
         self.assertEqual([one["family"] for one in answer["exported"]], ["knight", "mage"])
         self.assertEqual(answer["skipped"], ["props"])
         self.assertEqual(answer["exported"][0]["animations"], ["walk"])
         self.assertEqual(answer["exported"][0]["image"], "all/knight.png")
-        self.assertEqual(sorted(path.name for path in (self.project / "all").iterdir()), ["knight.json", "knight.png", "mage.json", "mage.png"])
+        self.assertEqual(sorted(path.name for path in (self.project / "all").iterdir()), ["knight.aseprite.json", "knight.json", "knight.png", "knight.tres", "mage.aseprite.json", "mage.json", "mage.png", "mage.tres"])
 
     def test_the_family_is_found_by_its_name_or_the_name_of_its_folder(self) -> None:
         self.approve("Dark Knight", self.animation("walk", (png(RED),)))
@@ -463,7 +463,7 @@ class OnApproval(Case):
         self.approve("knight", self.animation("walk", (png(RED),)))
         answer = self.approve("props", self.still("barrel"))
         self.assertNotIn("export", answer)
-        self.assertEqual(sorted(path.name for path in (self.project / "sheets").iterdir()), ["knight.json", "knight.png"])
+        self.assertEqual(sorted(path.name for path in (self.project / "sheets").iterdir()), ["knight.aseprite.json", "knight.json", "knight.png", "knight.tres"])
 
     def test_it_is_the_same_sheet_as_the_command_makes(self) -> None:
         self.configure(to="sheets", on_approval=True)

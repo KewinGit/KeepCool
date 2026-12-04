@@ -108,7 +108,7 @@ python kc.py export --project . --all
 needs `--to`:
 
 ```json
-{"export": {"to": "game/sheets", "columns": 16, "on_approval": true}}
+{"export": {"to": "game/sheets", "columns": 16, "formats": ["godot", "aseprite"], "on_approval": true}}
 ```
 
 - `to` is the folder the sheets are written in: a relative path inside the
@@ -116,6 +116,12 @@ needs `--to`:
   replaces it for one run, and is held to the same rules.
 - `columns` (default 16) is the most cells in a row; a row is never wider than
   the longest animation. `--columns` replaces it for one run.
+- `formats` (default both) says which descriptions of the sheet are written next
+  to it, for Godot and Aseprite (see below): `["godot"]`, `["aseprite"]` or `[]`
+  for only the sheet and its JSON. `--formats godot,aseprite` replaces it for one
+  run (`--formats=` for none). A project that uses one tool has no use for the
+  files of the other, and a file that is not written cannot be mistaken for the
+  project's own, so each can be left out.
 - `on_approval` (default false) exports a family by itself each time an
   animation of it is approved. The approval is kept whatever the export says.
 
@@ -166,8 +172,87 @@ For a family called `knight` this writes `knight.png` and `knight.json`:
   another one may compress the same pixels to other bytes, which decode to the
   same picture). A `<family>.png` or `<family>.json` that is in the folder
   already is replaced only if it is the sheet of an earlier export; otherwise
-  the export stops, and writes nothing. Frames are read when they are
+  the export stops, and writes nothing (the same for the files for Godot and Aseprite). Frames are read when they are
   PNG or GIF; a frame in another kind of file stops the export and says which.
+
+### For Godot and Aseprite
+
+Next to `knight.png` and `knight.json`, the export writes two more files that say
+the same thing for tools that read sprite sheets. All of them are made first and
+written one after another: each file is replaced in one move, but the files of a
+family are not replaced as a whole, so a disk that fails in the middle can leave
+some new and some old. A `knight.tres` or `knight.aseprite.json` that is in the
+folder already is replaced only if an earlier export of the family wrote it
+(and, like the sheet, it stops the whole export otherwise). If a format is no
+longer asked for, its file from an earlier export is removed, because it would
+describe the old sheet (the answer lists it under `removed`); a file of that name
+that the export did not write is left alone.
+
+- `knight.tres` is a Godot 4 `SpriteFrames` resource: one animation for each
+  animation of the sheet, named as the subject was written, each frame an
+  `AtlasTexture` that is its cell of the picture, and `loop` as the sheet has it.
+  A frame lasts `duration / speed` seconds, so each animation gets the speed
+  `1000 / g` and each frame the duration `ms / g`, where `g` is the greatest
+  common divisor of the `ms` of its frames and of 1000: frames of 100 ms each
+  are speed 10 and duration 1, and every frame has its `ms` exactly. The editor
+  of SpriteFrames does not take a speed above 120, so when `1000 / g` is more than
+  that (frames of 83 ms, say) the speed is 10 and the duration is `ms / 100`, with
+  two decimals at most (0.83). The `uid` in the header of a file written by an
+  earlier export is kept, so scenes that name the resource by uid still find it. The
+  picture is named by its file name alone, so Godot finds it next to the resource
+  wherever the folder is in the project; the files can be moved together.
+- `knight.aseprite.json` is the data Aseprite writes with `--data`, in the array
+  variant (`--format json-array`): the order of the frames is part of the file
+  there, and the tags count in it, where the hash variant leaves the order to
+  the reader. Its `frames` are the cells of the picture with their `duration`
+  (the cells that only complete a row are left out, so the position of a frame in
+  the list is not its cell: the rectangle says which cell it is), and `meta` has
+  `image`, `size`, `format` and `scale`, and one `frameTags` entry for each
+  animation, direction `forward`, and `"repeat": "1"` on the tags that play once
+  (`loop` false), as Aseprite 1.3 writes it. The `filename` of a frame is its
+  position in the list as text (`"0"`, `"1"`, ...), what `--filename-format
+  "{frame}"` gives and what readers that look frames up by number expect.
+
+Neither tool has a field for the origin, the loop of Aseprite or the signals, so
+they are kept where each tool keeps free data:
+
+| | Godot | Aseprite |
+|---|---|---|
+| origin, cell | `metadata/keepcool`: `origin`, `cell` | `meta.keepcool`: `origin`, `cell`, `columns` |
+| signals | `metadata/keepcool`: `animations` > name > `signals` | the `data` of the tag: JSON `{"loop": ..., "signals": [...]}` |
+
+A game reads them from the resource itself. In Godot (the origin is where the
+feet or the pivot of every frame are in a cell, `[x, y]` from the top left):
+
+```gdscript
+extends Node2D
+
+@onready var sprite: AnimatedSprite2D = $AnimatedSprite2D
+var info: Dictionary
+
+func _ready() -> void:
+    var frames: SpriteFrames = load("res://sprites/knight.tres")
+    info = frames.get_meta("keepcool")
+    var origin := Vector2(info["origin"][0], info["origin"][1])
+    var cell := Vector2(info["cell"][0], info["cell"][1])
+    sprite.sprite_frames = frames
+    sprite.offset = cell / 2.0 - origin  # draws the origin of the frames on the node's position
+    sprite.frame_changed.connect(_fire_signals)
+    play_animation("walk")
+
+func play_animation(animation: StringName) -> void:
+    # frame_changed is not emitted for a frame 0 that was already the current frame,
+    # so a signal on frame 0 is fired here when the frame does not change.
+    var before := sprite.frame
+    sprite.play(animation)
+    if before == 0:
+        _fire_signals()
+
+func _fire_signals() -> void:
+    for signal_info in info["animations"][str(sprite.animation)]["signals"]:
+        if signal_info["frame"] == sprite.frame:
+            print(signal_info["name"])  # here, do what the name says
+```
 
 The hook that carries one approved picture into the product (the `hook` of
 `keepcool.json`) is separate and stays as it is.

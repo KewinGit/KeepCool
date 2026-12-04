@@ -1533,6 +1533,21 @@ LONGEST_FRAME_MS = 60_000
 #: The most columns a sheet may be asked to have.
 MOST_COLUMNS = 1024
 
+#: The descriptions of a sheet that an export may write next to it, for tools that read sprite sheets (see sheetformats.py).
+EXPORT_FORMATS = ("godot", "aseprite")
+
+
+def export_formats_problem(value: Any) -> "str | None":
+    """What is wrong with a list of the formats to write next to the sheet (the "formats" of the export section); None if it is fine. The list may be empty."""
+    if not isinstance(value, list) or not all(isinstance(one, str) for one in value):
+        return f"must be a list of names from {', '.join(EXPORT_FORMATS)}, found {_brief(value)}"
+    unknown = [one for one in value if one not in EXPORT_FORMATS]
+    if unknown:
+        return f"has {_brief(unknown[0])}, which is not one of {', '.join(EXPORT_FORMATS)}"
+    if len(set(value)) != len(value):
+        return "names a format twice"
+    return None
+
 
 def _signal_name(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and len(value) <= LONGEST_SIGNAL and not any(ord(letter) < 32 or ord(letter) == 127 for letter in value)
@@ -1567,7 +1582,7 @@ def animation_fields_problems(entry: dict, count: "int | None") -> list[str]:
 
 
 def _export_config_problems(export: Any) -> list[str]:
-    """The "export" section of keepcool.json: "to" (a folder inside the project), "columns" and "on_approval"."""
+    """The "export" section of keepcool.json: "to" (a folder inside the project), "columns", "formats" and "on_approval"."""
     if not isinstance(export, dict):
         return [f'field "export" must be an object, found {_spell(export)}']
     problems = []
@@ -1580,6 +1595,8 @@ def _export_config_problems(export: Any) -> list[str]:
             problems.append('"export": "to" must not be in keepcool/, which holds what KeepCool keeps: name another folder')
     if "columns" in export and not (type(export["columns"]) is int and 1 <= export["columns"] <= MOST_COLUMNS):
         problems.append(f'"export": "columns" must be a whole number from 1 to {MOST_COLUMNS}, found {_brief(export["columns"])}')
+    if "formats" in export and (problem := export_formats_problem(export["formats"])):
+        problems.append(f'"export": "formats" {problem}')
     if "on_approval" in export and type(export["on_approval"]) is not bool:
         problems.append(f'"export": "on_approval" must be true or false, found {_brief(export["on_approval"])}')
     if export.get("on_approval") is True and "to" not in export:
