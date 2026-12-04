@@ -60,8 +60,10 @@ def waiting_in(project, home):
                 page = json.load(opened)
             if page["kind"] not in ROUND_KINDS + (PROPOSAL_KIND, METHODS_KIND) or not same(page["project"], project):
                 continue
-            if page["state"] == "sent" or (page["kind"] in ROUND_KINDS and page["state"] == "open" and answered(page)):
-                if page["kind"] == METHODS_KIND:  # its answers are in compare-<id>/page
+            if page["state"] == "sent" or (page["kind"] in ROUND_KINDS + (METHODS_KIND,) and page["state"] == "open" and answered(page)):
+                if page["kind"] == METHODS_KIND:  # its answers are in compare-<id>/page, and the comparison is only waiting while its folder is there
+                    if not os.path.isfile(os.path.join(os.path.dirname(page["answers"]), "data.json")):
+                        continue
                     comparisons.append(os.path.basename(os.path.dirname(os.path.dirname(page["answers"]))).replace("compare-", "", 1))
                 else:
                     (proposals if page["kind"] == PROPOSAL_KIND else found).append(os.path.basename(os.path.dirname(page["answers"])))

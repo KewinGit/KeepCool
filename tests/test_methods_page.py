@@ -28,13 +28,13 @@ SUBJECTS = (("potion", 17, 32), ("mushroom", 34, 32), ("shield", 32, 32), ("whit
 COLOURS = {"average": RED, "dominant": GREEN, "grid": BLUE}
 
 
-def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png, refuse: str = "no grid of squares was found in the picture: the best is squares of about 63.7 pixels, but only 3% sure, and 50% is needed") -> "tuple[Path, str, Path]":
+def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png, notes: "list[str] | None" = None, language: str = "en", subjects: Any = None, refuse: str = "no grid of squares was found in the picture: the best is squares of about 63.7 pixels, but only 3% sure, and 50% is needed") -> "tuple[Path, str, Path]":
     """A project and the page of its comparison, as methods.open_page writes it, without drawing anything. make(colour, width, height) is the picture. odd: the grid refuses every picture, and the first two are of one subject."""
     project = root / "workshop"
     (project / "keepcool" / "styles").mkdir(parents=True)
     (project / "art").mkdir()
     formats.write(project / "keepcool" / "styles" / "icons.json", "style", {"prompt": "flat", "pixel": {"size": {"height": 32}}})
-    config: dict = {"pages": {"language": "en"}}
+    config: dict = {"pages": {"language": language}}
     if scene:
         (project / "keepcool" / "scenes").mkdir()
         (project / "art" / "ring.png").write_bytes(make(RED, 32, 32))
@@ -47,17 +47,17 @@ def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png
     for name in COLOURS:
         result["methods"][name] = {"folder": str(made / name), "files": [], "numbers": {}, "warnings": [], "refused": {}}
         (made / name).mkdir(parents=True)
-    for position, (subject, width, height) in enumerate(SUBJECTS):
+    for position, (subject, width, height) in enumerate(subjects or SUBJECTS):
         original = project / "art" / f"{subject}.png"
         original.write_bytes(make(GREEN, 64, 64))
         chosen.append({"id": subject, "path": original, "subject": "potion", "seed": 11 + position} if odd and position < 2 else {"id": subject, "path": original, "subject": subject})
         for name, colour in COLOURS.items():
-            if name == "grid" and (odd or position < len(SUBJECTS) - 1):
+            if name == "grid" and (odd or position < len(subjects or SUBJECTS) - 1):
                 result["methods"][name]["refused"][original.name] = refuse
                 continue
             (made / name / f"{subject}.png").write_bytes(make(colour, width, height))
             result["methods"][name]["files"].append(str(made / name / f"{subject}.png"))
-    folder, _ = methods._build(project, "aaaaaaaa", style="icons", family="icons", round_name="icons-01", chosen=chosen, result=result, size={"height": 32}, title="Which method of reduction?", lead=None)
+    folder, _ = methods._build(project, "aaaaaaaa", style="icons", family="icons", round_name="icons-01", chosen=chosen, result=result, size={"height": 32}, title="Which method of reduction?", lead=None, notes=notes)
     return project, "aaaaaaaa", folder
 
 
@@ -65,6 +65,9 @@ def build(root: Path, *, scene: bool = False, odd: bool = False, make: Any = png
 class Case(unittest.TestCase):
     scene = False
     odd = False
+    notes: "list[str] | None" = None
+    language = "en"
+    subjects: Any = None
     size: dict = DESK
     playwright: Any
     browser: Any
@@ -84,7 +87,7 @@ class Case(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
-        self.project, self.id, self.folder = build(self.root, scene=self.scene, odd=self.odd)
+        self.project, self.id, self.folder = build(self.root, scene=self.scene, odd=self.odd, notes=self.notes, language=self.language, subjects=self.subjects)
         self.answers = self.folder / "answers.json"
         view = formats.read(self.folder / "data.json", "methodsview")
         self.server = MethodsServer(view=view, compare_id=self.id, project=self.project, title="Which method of reduction?", home=self.root / "home")
@@ -307,12 +310,95 @@ class Scenarios:
         self.assertIn("already been sent", page.locator("p.mut").first.inner_text())
 
 
+    def test_a_picture_reached_with_the_tab_key_is_not_left_under_the_bar(self: Any) -> None:
+        page = self.open()
+        page.locator('.subj >> nth=0 >> .pic[data-pick="average"]').focus()
+        for _ in range(14):
+            page.keyboard.press("Tab")
+            gap = page.evaluate("(() => { const at = document.activeElement.getBoundingClientRect(); return document.querySelector('.bar').getBoundingClientRect().top - at.bottom; })()")
+            self.assertGreaterEqual(gap, -1, "the picture that has the focus is under the bar")
+
+    def test_the_sheet_says_that_the_choice_for_the_style_also_replaces_what_the_family_has_of_its_own(self: Any) -> None:
+        page = self.open()
+        self.pick(page, "dominant")
+        page.locator("#go").click()
+        self.assertEqual(page.locator(".sheet .opt").nth(1).locator("small").inner_text(), "It holds for every family that has no method of its own. It also replaces the method that this family has of its own.")
+        self.assertNotIn("also replaces", page.locator(".sheet .opt").first.inner_text())
+
+    def test_a_page_that_is_sent_from_another_window_does_not_ask_about_what_is_not_sent_any_more(self: Any) -> None:
+        page = self.open()
+        self.pick(page, "dominant")
+        page.locator("#go").click()
+        page.locator(".sheet").wait_for()
+        code = json.loads(page.evaluate("fetch('api/state').then((r) => r.text())"))["code"]
+        page.evaluate("(code) => fetch('api/submit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code, answers: {decision: 'none'}})})", code)
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")  # the person comes back to this window
+        page.wait_for_selector(".sentbanner")
+        page.wait_for_timeout(400)
+        self.problems[:] = [problem for problem in self.problems if "409" not in problem]  # the browser says so of a draft that came too late
+        self.assertEqual(page.locator(".sheet").count(), 0, page.locator(".sheet").all_inner_texts())
+        self.assertIn("No method is good", page.locator(".sentbanner").inner_text())
+
+
 class OnAPhone(Scenarios, Case):
     size = PHONE
 
 
 class OnADesk(Scenarios, Case):
     size = DESK
+
+
+class Notes(Case):
+    notes = [
+        "only the first 6 of 10 pictures are compared (--most raises it, up to 24)",
+        'the scene "belt" is drawn by a command of the project, which is not run here: there is no "in its place" tab',
+        "2 pictures left out (a, b): the reduce step is off for them, so a method chosen here would not change them",
+    ]
+
+    def test_what_was_left_out_is_said_on_the_page_in_english(self) -> None:
+        page = self.open()
+        self.assertEqual(
+            page.locator("p.note").all_inner_texts(),
+            [
+                "Only the first 6 of 10 pictures are compared. You can ask for up to 24.",
+                "The scene “belt” is drawn by a command of the project, which is not run here: there is no “In their place” tab.",
+                "2 pictures are left out (a, b): the reduce step is off for them, so a method chosen here would change nothing.",
+            ],
+        )
+        self.assertEqual(page.title(), "Which method of reduction? · KeepCool")
+        self.no_sideways_scroll(page)
+
+
+class InItalian(Case):
+    language = "it"
+    notes = ["only the first 1 of 2 pictures are compared"]
+
+    def test_the_page_the_tab_and_the_notes_speak_italian_with_the_plural_that_follows_the_first_number(self) -> None:
+        page = self.open()
+        self.assertEqual(page.title(), "Quale metodo di riduzione? · KeepCool")
+        self.assertEqual(page.locator("p.note").all_inner_texts(), ["È messa a confronto solo la prima immagine su 2."])
+        self.pick(page, "grid", "white-mushroom")
+        self.assertEqual(page.locator(".bar-count").inner_text(), "Scelto: Griglia trovata (riesce su 1 immagine su 4)")
+        page.locator("#go").click()
+        self.assertIn("Sostituisce anche il metodo che questa famiglia ha di suo.", page.locator(".sheet").inner_text())
+
+
+class WideRealSize(Case):
+    subjects = (("potion", 300, 32), ("mushroom", 300, 32), ("shield", 300, 32), ("white-mushroom", 300, 32))
+
+    def test_a_picture_wider_than_its_cell_scrolls_inside_the_cell_and_is_not_cut(self) -> None:
+        for size in (PHONE, DESK):
+            with self.subTest(size["viewport"]["width"]):
+                self.size = size
+                page = self.open()
+                page.locator('.views button:has-text("Real size")').click()
+                self.settled(page)
+                pic = page.locator('.subj >> nth=0 >> .pic[data-pick="average"]')
+                numbers = pic.evaluate("(element) => { const canvas = element.querySelector('canvas').getBoundingClientRect(); const cell = element.getBoundingClientRect(); return {wide: element.scrollWidth > element.clientWidth + 2, left: canvas.left - cell.left}; }")
+                self.assertTrue(numbers["wide"], "the picture is not wider than its cell")
+                self.assertGreaterEqual(numbers["left"], -1, "the left of the picture is cut")
+                self.assertGreater(pic.evaluate("(element) => { element.scrollLeft = 10000; return element.scrollLeft; }"), 0)
+                self.no_sideways_scroll(page)
 
 
 class InTheirPlace(Case):

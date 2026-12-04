@@ -1564,7 +1564,7 @@ KINDS: dict[str, Kind] = {
             "methodsview",
             1,
             required={"title": "string", "project": "string", "language": "string", "style": "string", "subjects": "array", "methods": "array"},
-            optional={"lead": "string", "family": "string", "round": "string", "size": "object", "skipped": "object", "place": "object", "notes": "array"},
+            optional={"lead": "string", "family": "string", "round": "string", "size": "object", "skipped": "object", "place": "object", "notes": "array", "refused": "object"},
             object_lists=("subjects", "methods"),
             check=methodsview_problem,
         ),

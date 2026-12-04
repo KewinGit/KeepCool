@@ -43,7 +43,7 @@ async function start() {
   const language = languageOf(data.language);
   const words = textsFor(language);
   document.documentElement.lang = language;
-  document.title = data.title + ' · KeepCool';
+  document.title = (data.title === 'Which method of reduction?' ? words.methodsTitle : data.title) + ' · KeepCool';
   document.body.classList.add('methods-page');
 
   const nameOf = (method) => (Object.hasOwn(words.methodNames, method) ? words.methodNames[method] : readable(method));
@@ -189,6 +189,7 @@ async function start() {
   function paint() {
     screens = [];
     main.setAttribute('aria-label', words.tabs[state.view]);
+    main.dataset.view = state.view;
     main.replaceChildren(...subjects.map((subject) => h('section', { class: 'subj', 'aria-label': titleOf(subject) }, h('header', {}, h('h2', {}, readable(subject.name)), which(subject) ? h('small', {}, which(subject)) : ''),
       h('div', { class: 'mgrid' }, originalCell(subject), subject.cells.map((cell) => (cell.file ? madeCell(subject, cell) : refusedCell(cell)))))));
     for (const button of tabs.querySelectorAll('button')) {
@@ -227,6 +228,7 @@ async function start() {
   const explains = h('details', { class: 'det' }, h('summary', {}, words.methodsWhat),
     h('dl', {}, data.methods.map((one) => [h('dt', {}, nameOf(one.name)), h('dd', {}, whatOf(one.name))])));
   const skipped = Object.entries(data.skipped || {}).map(([method, why]) => h('p', { class: 'mut small' }, words.skippedNote(nameOf(method), why)));
+  const notes = listOf(data.notes).filter((text) => typeof text === 'string').map((text) => h('p', { class: 'mut small note' }, words.pageNote(text)));
 
   const note = h('textarea', { id: 'note', maxlength: String(MOST), placeholder: words.methodsNoteHint, oninput: () => { state.note = note.value; sync.save(state); } });
   note.value = state.note;
@@ -236,6 +238,7 @@ async function start() {
   const noted = () => (state.note.trim() ? { note: state.note.trim() } : {});
 
   async function submit(answers, mine) {
+    if (sync.closed) return; // the page was sent from elsewhere: it says so, and there is nothing left to send
     if (mine.stale) { await ask(words.changedElsewhere, { yes: words.ok }); return; }
     goButton.disabled = noneButton.disabled = true;
     const done = await sync.submit(answers);
@@ -254,7 +257,7 @@ async function start() {
     const options = (data.family ? ['family', 'style'] : ['style']).map((name) => {
       const input = h('input', { type: 'radio', name: 'scope', value: name, checked: name === scope, onchange: () => { scope = name; } });
       return h('label', { class: 'opt' }, input, h('span', {}, h('b', {}, name === 'family' ? words.methodsScopeFamily(data.family) : words.methodsScopeStyle(data.style)),
-        h('small', {}, name === 'family' ? words.scopeFamilyWhy : words.scopeStyleWhy)));
+        h('small', {}, name === 'family' ? words.scopeFamilyWhy : [words.scopeStyleWhy, data.family ? ' ' + words.scopeStyleAlso : ''])));
     });
     const content = h('div', { class: 'opts', role: 'radiogroup', 'aria-label': words.scopeLabel }, options);
     const yes = await ask(words.sheetTitle(nameOf(method)), { lines: [words.sheetLead], content, yes: words.send, no: words.back });
@@ -273,7 +276,7 @@ async function start() {
   }
 
   document.body.replaceChildren(
-    h('div', { class: 'page' }, head(false), explains, skipped, tabs, main, h('label', { class: 'fl', for: 'note' }, words.methodsNote), note),
+    h('div', { class: 'page' }, head(false), explains, skipped, notes, tabs, main, h('label', { class: 'fl', for: 'note' }, words.methodsNote), note),
     footer);
   paint();
 }

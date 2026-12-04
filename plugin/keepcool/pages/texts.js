@@ -94,6 +94,15 @@ const ENGLISH = {
   tabs: { big: 'Enlarged', real: 'Real size', place: 'In their place' }, tabsLabel: 'How the pictures are shown',
   original: 'Original', styleOf: (name) => 'style “' + name + '”', familyOf: (name) => 'family “' + name + '”',
   noMethod: 'No method chosen', chosenMethod: (name, ok, all) => 'Chosen: ' + name + (ok < all ? ' (works on ' + ok + ' of ' + all + ' pictures)' : ''),
+  pageNote: (text) => {
+    let found;
+    if ((found = /^the scene "(.*)" is drawn by a command of the project, which is not run here/.exec(text))) return `The scene “${found[1]}” is drawn by a command of the project, which is not run here: there is no “In their place” tab.`;
+    if (/^the scene of the family could not be used/.test(text)) return text.charAt(0).toUpperCase() + text.slice(1).replace(/: there is no "in its place" tab$/, ': there is no “In their place” tab') + '.';
+    if ((found = /^only the first (\d+) of (\d+) pictures are compared( \(--most raises it, up to (\d+)\))?$/.exec(text))) return `Only the first ${found[1]} of ${found[2]} pictures are compared.` + (found[4] ? ` You can ask for up to ${found[4]}.` : '');
+    if ((found = /^(\d+) pictures? left out \((.*)\): the reduce step is off/.exec(text))) return `${found[1] === '1' ? '1 picture is' : found[1] + ' pictures are'} left out (${found[2]}): the reduce step is off for ${found[1] === '1' ? 'it' : 'them'}, so a method chosen here would change nothing.`;
+    if ((found = /^the recipe (.*) could not be read \((.*)\): its settings are not used for (.*)$/.exec(text))) return `The recipe ${found[1]} could not be read (${found[2]}): its settings are not used for ${found[3]}.`;
+    return text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
+  },
   noneGood: 'None is good', useMethod: 'Use this method',
   cellNumbers: (w, h, c) => w + ' × ' + h + (c ? ' · ' + (c === 1 ? '1 colour' : c + ' colours') : ''),
   cellLabel: (subject, method, numbers) => method + ': ' + subject + (numbers ? ', ' + numbers : ''),
@@ -108,7 +117,7 @@ const ENGLISH = {
   skippedNote: (name, why) => (/^it refused every picture/.test(why) ? `${name} works on none of these pictures${/no grid of squares/.test(why) ? ': they have no regular squares' : ''}.` : `${name} is not compared: ${why}.`),
   scopeLabel: 'Where it holds', scopeOfFamily: (name) => 'for the family “' + name + '”', scopeOfStyle: (name) => 'for the whole style “' + name + '”',
   methodsScopeFamily: (name) => 'For the family “' + name + '”', scopeFamilyWhy: 'The other families of this style stay as they are.',
-  methodsScopeStyle: (name) => 'For the whole style “' + name + '”', scopeStyleWhy: 'It holds for every family that has no method of its own.',
+  methodsScopeStyle: (name) => 'For the whole style “' + name + '”', scopeStyleWhy: 'It holds for every family that has no method of its own.', scopeStyleAlso: 'It also replaces the method that this family has of its own.',
   sheetTitle: (name) => 'Use “' + name + '”?', sheetLead: 'The large pictures stay: only the reduction is done again, without the graphics card, and the method can be changed whenever you like.',
   noneAsk: 'No method is good: send this to Claude? Sending is final.', noneWithNote: (text) => `Your note goes with it: ${text}`, noneNoNote: 'There is no note: you can write one first.', noneYes: 'Send',
   sentChosen: 'Chosen:', sentNone: 'No method is good.',
@@ -208,7 +217,16 @@ const ITALIAN = {
   },
   tabs: { big: 'Ingrandite', real: 'Reali', place: 'Al loro posto' }, tabsLabel: 'Come si vedono le immagini',
   original: 'Originale', styleOf: (name) => 'stile «' + name + '»', familyOf: (name) => 'famiglia «' + name + '»',
-  noMethod: 'Nessun metodo scelto', chosenMethod: (name, ok, all) => 'Scelto: ' + name + (ok < all ? ' (riesce su ' + ok + ' ' + (all === 1 ? 'immagine' : 'immagini') + ' su ' + all + ')' : ''),
+  noMethod: 'Nessun metodo scelto', chosenMethod: (name, ok, all) => 'Scelto: ' + name + (ok < all ? ' (riesce su ' + ok + ' ' + (ok === 1 ? 'immagine' : 'immagini') + ' su ' + all + ')' : ''),
+  pageNote: (text) => {
+    let found;
+    if ((found = /^the scene "(.*)" is drawn by a command of the project, which is not run here/.exec(text))) return `La scena «${found[1]}» è disegnata da un comando del progetto, che qui non viene eseguito: non c'è la scheda «Al loro posto».`;
+    if ((found = /^the scene of the family could not be used \((.*)\): there is no "in its place" tab$/.exec(text))) return `La scena della famiglia non si è potuta usare (${found[1]}): non c'è la scheda «Al loro posto».`;
+    if ((found = /^only the first (\d+) of (\d+) pictures are compared( \(--most raises it, up to (\d+)\))?$/.exec(text))) return (found[1] === '1' ? `È messa a confronto solo la prima immagine su ${found[2]}.` : `Sono messe a confronto solo le prime ${found[1]} immagini su ${found[2]}.`) + (found[4] ? ` Se ne possono chiedere fino a ${found[4]}.` : '');
+    if ((found = /^(\d+) pictures? left out \((.*)\): the reduce step is off/.exec(text))) return `${found[1] === '1' ? '1 immagine è esclusa' : found[1] + ' immagini sono escluse'} (${found[2]}): per ${found[1] === '1' ? 'lei' : 'loro'} il passo di riduzione è spento, quindi un metodo scelto qui non cambierebbe niente.`;
+    if ((found = /^the recipe (.*) could not be read \((.*)\): its settings are not used for (.*)$/.exec(text))) return `La ricetta ${found[1]} non si è potuta leggere (${found[2]}): le sue impostazioni non valgono per ${found[3]}.`;
+    return text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
+  },
   noneGood: 'Nessuno va bene', useMethod: 'Usa questo metodo',
   cellNumbers: (w, h, c) => w + ' × ' + h + (c ? ' · ' + (c === 1 ? '1 colore' : c + ' colori') : ''),
   cellLabel: (subject, method, numbers) => method + ': ' + subject + (numbers ? ', ' + numbers : ''),
@@ -223,7 +241,7 @@ const ITALIAN = {
   skippedNote: (name, why) => (/^it refused every picture/.test(why) ? `${name} non riesce su nessuna di queste immagini${/no grid of squares/.test(why) ? ': non hanno quadretti regolari' : ''}.` : `${name} non è confrontato: ${why}.`),
   scopeLabel: 'Dove vale', scopeOfFamily: (name) => 'per la famiglia «' + name + '»', scopeOfStyle: (name) => 'per tutto lo stile «' + name + '»',
   methodsScopeFamily: (name) => 'Per la famiglia «' + name + '»', scopeFamilyWhy: 'Le altre famiglie di questo stile restano come sono.',
-  methodsScopeStyle: (name) => 'Per tutto lo stile «' + name + '»', scopeStyleWhy: 'Vale per ogni famiglia che non ha un metodo suo.',
+  methodsScopeStyle: (name) => 'Per tutto lo stile «' + name + '»', scopeStyleWhy: 'Vale per ogni famiglia che non ha un metodo suo.', scopeStyleAlso: 'Sostituisce anche il metodo che questa famiglia ha di suo.', scopeStyleAlso: 'Sostituisce anche il metodo che questa famiglia ha di suo.',
   sheetTitle: (name) => 'Usare «' + name + '»?', sheetLead: 'Le immagini grandi restano: si rifà solo la riduzione, senza scheda grafica, e il metodo si può cambiare quando si vuole.',
   noneAsk: 'Nessun metodo va bene: inviarlo a Claude? L\'invio è definitivo.', noneWithNote: (text) => `Va con la tua nota: ${text}`, noneNoNote: 'Non c\'è nessuna nota: puoi scriverne una prima.', noneYes: 'Invia',
   sentChosen: 'Scelto:', sentNone: 'Nessun metodo va bene.',

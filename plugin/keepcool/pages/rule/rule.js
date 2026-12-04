@@ -426,6 +426,7 @@ async function start() {
     asking = mine;
     const yes = await ask(words.sendAsk, { lines: describe(data, words, frozen), yes: words.send, no: words.cancel });
     asking = null;
+    if (sync.closed) return; // the page was sent from elsewhere: it says so, and there is nothing left to send
     if (mine.stale) { await ask(words.changedElsewhere, { yes: words.ok }); return; }
     if (!yes) return;
     sendButton.disabled = true;

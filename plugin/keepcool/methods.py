@@ -31,7 +31,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import formats, inside, locks, pages, pictures, pixel, recipes, review, rounds, scenes, trust, votes
 from .pageserver import PageServer, _seconds, run
@@ -51,6 +51,12 @@ MOST_TEXT = 2000
 #: What a person decides: a method, for one family or for the whole style, or that none is good.
 DECISIONS = ("choose", "none")
 SCOPES = ("family", "style")
+
+#: How long a second person who opens the same comparison waits for the first, who may be making the pictures small: as long as the chain may take.
+OPENING_WAIT_S = pixel.CHAIN_TIMEOUT_S + 60
+
+#: The ending of the copy of a picture, from what the file really is (its name may have none, or a wrong one).
+SUFFIX_OF = {"png": ".png", "jpeg": ".jpg", "webp": ".webp"}
 
 #: Colours are counted in pictures up to this many pixels; the pictures of the methods are small.
 MOST_PIXELS_COUNTED = 1_000_000
@@ -143,8 +149,10 @@ class MethodsServer(PageServer):
 # Which pictures
 
 
-def _from_round(project: Path, round_name: str) -> "list[dict]":
-    """The pictures of a round: the large version of each item, or its file if it has none. An animation and a sound are left out."""
+def _from_round(project: Path, round_name: str) -> "tuple[list[dict], str]":
+    """The pictures of a round, and its family: the large version of each item, or its file if it has none. An animation and a sound are left out.
+
+    Each picture says its recipe too, if its origin does, because the settings that apply to it are those that pixel again would use."""
     if not round_name or rounds.slug(round_name) != round_name:
         raise MethodsError(f"{round_name!r} is not the name of a round.")
     folder = inside.place(project, project / "keepcool" / "rounds" / round_name)
@@ -165,11 +173,13 @@ def _from_round(project: Path, round_name: str) -> "list[dict]":
             continue
         if path.suffix.lower() not in rounds.LARGE_SUFFIXES:
             continue
-        seed = item["origin"].get("seed") if isinstance(item.get("origin"), dict) else None
-        found.append({"id": item["id"], "path": path, "subject": item.get("subject") or item["id"], **({"seed": seed} if type(seed) is int else {})})
+        origin = item["origin"] if isinstance(item.get("origin"), dict) else {}
+        seed = origin.get("seed")
+        recipe = (origin.get("recipe") or {}).get("name") if isinstance(origin.get("recipe"), dict) else None
+        found.append({"id": item["id"], "path": path, "subject": item.get("subject") or item["id"], **({"seed": seed} if type(seed) is int else {}), **({"recipe": recipe} if isinstance(recipe, str) and rounds.slug(recipe) == recipe else {})})
     if not found:
         raise MethodsError(f"the round {round_name} has no picture that can be compared (a still PNG, JPEG or WebP).")
-    return found
+    return found, document["family"]
 
 
 def _from_files(project: Path, files: "list[str]") -> "list[dict]":
@@ -187,21 +197,34 @@ def _from_files(project: Path, files: "list[str]") -> "list[dict]":
     return found
 
 
-def _staged(project: Path, compare_id: str, chosen: "list[dict]") -> "list[dict]":
-    """A copy of each picture in the folder of the comparison, named by its id: the pictures are known by that name from here on, whatever their files were called."""
+def _checked(chosen: "list[dict]") -> "list[dict]":
+    """The pictures, each looked at before anything is made of it: one that can be read as a picture, with what it really is and a digest of what it holds."""
     seen: "set[str]" = set()
-    staged = []
+    found = []
     for picture in chosen:
         if picture["id"] in seen:
             raise MethodsError(f"two of the pictures are called {picture['id']}: rename one of them.")
         seen.add(picture["id"])
         try:
             pixel._check_picture(picture["path"])
-            target = inside.place(project, folder_of(project, compare_id) / "input" / f"{picture['id']}{picture['path'].suffix.lower()}")
-            inside.copy(project, picture["path"], target)
+            content = picture["path"].read_bytes()
         except (pixel.PixelError, OSError) as error:
             raise MethodsError(str(error)) from None
-        staged.append({**picture, "path": target})
+        found.append({**picture, "kind": pictures.kind_of(content[:2100]), "digest": hashlib.sha256(content).hexdigest(), "source": picture["path"].name})
+    return found
+
+
+def _staged(project: Path, compare_id: str, chosen: "list[dict]") -> "list[dict]":
+    """A copy of each picture in the folder of the comparison, named p1, p2 and so on with the ending of what it really is: whatever its file was called (a # or a % in a name would not be a path on a page), the page and the chain know it by that name."""
+    staged = []
+    for number, picture in enumerate(chosen, 1):
+        stage = f"p{number}"
+        try:
+            target = inside.place(project, folder_of(project, compare_id) / "input" / f"{stage}{SUFFIX_OF[picture['kind']]}")
+            inside.copy(project, picture["path"], target)
+        except OSError as error:
+            raise MethodsError(str(error)) from None
+        staged.append({**picture, "path": target, "stage": stage})
     return staged
 
 
@@ -250,31 +273,34 @@ def _place_of(project: Path, folder: Path, family: "str | None", notes: "list[st
         return None
 
 
-def _build(project: Path, compare_id: str, *, style: str, family: "str | None", round_name: "str | None", chosen: "list[dict]", result: dict, size: "dict | None", title: str, lead: "str | None") -> "tuple[Path, list[str]]":
-    """Writes the page: the pictures it shows, data.json and the files of the page. Returns its folder and what was left out and why."""
+def _build(project: Path, compare_id: str, *, style: str, family: "str | None", round_name: "str | None", chosen: "list[dict]", result: dict, size: "dict | None", title: str, lead: "str | None", notes: "list[str] | None" = None) -> "tuple[Path, list[str]]":
+    """Writes the page: the pictures it shows, data.json and the files of the page. Returns its folder and what was left out and why (notes: what the caller already knows is left out)."""
     folder = inside.place(project, page_folder(project, compare_id))
     folder.mkdir(parents=True, exist_ok=True)
     wanted = pages.preferences(project)
-    notes: "list[str]" = []
+    notes = list(notes or [])
     table = pixel._catalogue().METHODS
     made_by = {name: {Path(file).name: Path(file) for file in done["files"]} for name, done in result["methods"].items()}
     shown = [name for name in result["methods"] if made_by[name]]
     subjects = []
     for picture in chosen:
-        original = f"original/{picture['id']}{picture['path'].suffix.lower()}"
+        stage = picture.get("stage", picture["id"])  # the name of its files on the page
+        original = f"original/{stage}{picture['path'].suffix.lower()}"
         inside.copy(project, picture["path"], folder / original)
         cells = []
         for name in shown:
-            file = made_by[name].get(f"{picture['id']}.png")
+            file = made_by[name].get(f"{stage}.png")
             if file is not None:
                 content = file.read_bytes()
-                target = f"{name}/{picture['id']}.png"
+                target = f"{name}/{stage}.png"
                 inside.write(project, folder / target, content)
                 cells.append({"method": name, "file": target, **_numbers_of(content)})
             else:
                 why = result["methods"][name]["refused"].get(picture["path"].name) or "the chain made no picture of it"
                 cells.append({"method": name, "refused": why})
         subjects.append({"id": picture["id"], "name": picture["subject"], **({"seed": picture["seed"]} if "seed" in picture else {}), "original": original, "cells": cells})
+    named = {picture["path"].name: picture.get("source", picture["path"].name) for picture in chosen}  # what the chain refused is told by the name the file had
+    refused = {name: {named.get(file, file): why for file, why in done["refused"].items()} for name, done in result["methods"].items() if done["refused"]}
     skipped = dict(result["skipped"])
     for name in result["methods"]:
         if name not in shown:  # it has no column, so the page says why
@@ -287,7 +313,7 @@ def _build(project: Path, compare_id: str, *, style: str, family: "str | None", 
         "subjects": subjects,
         "methods": [{"name": name, "description": table[name].description} for name in shown],
     }
-    for name, value in (("family", family), ("round", round_name), ("lead", lead), ("size", size or None), ("skipped", skipped or None)):
+    for name, value in (("family", family), ("round", round_name), ("lead", lead), ("size", size or None), ("skipped", skipped or None), ("refused", refused or None)):
         if value:
             view[name] = value
     place = _place_of(project, folder, family, notes)
@@ -316,6 +342,36 @@ def _style_path(project: Path, style: str) -> Path:
         raise MethodsError(f"the style {style} cannot be changed: {error}") from None
 
 
+def _to_collect(page: dict) -> bool:
+    """True if this page of a comparison was answered and not collected.
+
+    It is, too, if the page file says "open", the answers are there, written by this very page, and its server is gone: the machine stopped
+    after the answers were written and before the page file could say so (review does the same for the pages of rounds).
+    """
+    if page["kind"] != KIND:
+        return False
+    if page["state"] != "open":
+        return page["state"] == "sent"
+    try:
+        answered = formats.read(page["answers"], "answers")["page"] == page["id"]
+    except (OSError, formats.FormatError):
+        return False
+    return answered and not review._alive(page)
+
+
+def _there(page: dict) -> bool:
+    """Whether the folder of the comparison a page file belongs to is still there, with what its page shows."""
+    return os.path.isfile(Path(page["answers"]).parent / "data.json")
+
+
+def _closed_as_gone(path: Path) -> None:
+    """The page file of a comparison whose folder was deleted: nothing can be collected from it, so it stops being waited for."""
+    with contextlib.suppress(OSError, formats.FormatError), locks.alone(path):
+        now = formats.read(path, "page")
+        if now["state"] in ("open", "sent"):
+            formats.write(path, "page", {**now, "state": "cancelled", "updated": formats.timestamp()})
+
+
 def _compare_id(project: Path, home: Path, key: str) -> str:
     """The id of this comparison: the same one for the same pictures and settings, so that a page that is open is found again. A new number if the earlier one was answered."""
     base = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
@@ -324,9 +380,68 @@ def _compare_id(project: Path, home: Path, key: str) -> str:
         answers = page_folder(project, candidate) / "answers.json"
         if not os.path.lexists(answers):
             return candidate
-        if any(review._same(page["answers"], answers) and page["state"] == "sent" for _, page in review._pages(project, home)):
+        if any(review._same(page["answers"], answers) and _to_collect(page) and _there(page) for _, page in review._pages(project, home)):
             raise MethodsError(f"the answers are already there for the comparison {candidate}: collect them (python kc.py methods collect --id {candidate}).")
     raise MethodsError("there are too many answered comparisons of the same pictures: clean keepcool/generated.")
+
+
+@contextlib.contextmanager
+def _opening(path: Path) -> "Iterator[None]":
+    """One who opens at a time: the second waits for the first, as long as the chain may take, and then finds the page of the first."""
+    deadline = time.monotonic() + OPENING_WAIT_S
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(locks.alone(path))
+                break
+            except locks.Busy:
+                if time.monotonic() > deadline:
+                    raise MethodsError("another comparison of the same pictures has been opening for too long: try again later.") from None
+        yield
+
+
+def _groups(project: Path, style: str, family: "str | None", chosen: "list[dict]", notes: "list[str]") -> "list[dict]":
+    """The pictures grouped by the settings that apply to them, as pixel again groups them: by subject and recipe, so that what is compared is what would be made."""
+    groups: "dict[str, dict]" = {}
+    for picture in chosen:
+        recipe = picture.get("recipe")
+        try:
+            settings, _ = pixel.settings_for(project, style, family, picture["subject"], recipe)
+        except pixel.PixelError as error:
+            if not recipe:
+                raise MethodsError(str(error)) from None
+            notes.append(f"the recipe {recipe} could not be read ({error}): its settings are not used for {picture['subject']}")
+            recipe = None
+            try:
+                settings, _ = pixel.settings_for(project, style, family, picture["subject"], None)
+            except pixel.PixelError as again:
+                raise MethodsError(str(again)) from None
+        group = groups.setdefault(json.dumps(settings, sort_keys=True), {"settings": settings, "subject": picture["subject"], "recipe": recipe, "pictures": []})
+        group["pictures"].append(picture)
+    return list(groups.values())
+
+
+def _merged(parts: "list[tuple[dict, list[dict]]]") -> dict:
+    """What the comparisons of the groups made, as one: a method that one group could not do says so of the pictures of that group only."""
+    table = list(pixel._catalogue().METHODS)
+    methods_made: "dict[str, dict]" = {}
+    skipped: "dict[str, str]" = {}
+    left: "dict[str, dict[str, str]]" = {}
+    for result, group_pictures in parts:
+        for name, done in result["methods"].items():
+            one = methods_made.setdefault(name, {"folder": done["folder"], "files": [], "numbers": {}, "warnings": [], "refused": {}})
+            one["files"] += done["files"]
+            one["numbers"].update(done["numbers"])
+            one["refused"].update(done["refused"])
+            one["warnings"] += [text for text in done["warnings"] if text not in one["warnings"]]
+        for name, why in result["skipped"].items():
+            skipped.setdefault(name, why)
+            left.setdefault(name, {}).update({picture["path"].name: why for picture in group_pictures})
+    for name, pictures_left in left.items():
+        if name in methods_made:  # other groups made it: it has its column, and says why for these
+            methods_made[name]["refused"].update(pictures_left)
+            del skipped[name]
+    return {"methods": {name: methods_made[name] for name in table if name in methods_made}, "skipped": skipped, "large": [], "warnings": []}
 
 
 def open_page(
@@ -347,6 +462,11 @@ def open_page(
     "refused" says, for each method, which pictures it refused and why. The server lives on its own, so the page stays open after this call
     and after the session. A page of the same comparison that is open and answers is returned as it is; one that is marked open and whose
     server is gone is closed as cancelled, and the new page starts from its draft. Nothing is written in the style.
+
+    With --round the family is the one of the round (a different one is refused), and the settings are those that pixel again would use for
+    each picture. It is refused if the reduce step is off for every picture, because a choice of method would then change nothing. Of two that
+    open the same comparison at once, the second waits and is given the page of the first. The same pictures with other settings, or the same
+    names with other pictures in the files, are another comparison.
     """
     project = Path(project).resolve()
     home = Path(home) if home is not None else trust.default_home()
@@ -357,30 +477,68 @@ def open_page(
     if family is not None and (not family.strip() or "\0" in family):
         raise MethodsError("the family is not a name.")
     _style_path(project, style)
-    chosen = (_from_round(project, round_name) if round_name else _from_files(project, list(files or [])))[:most]
-    key = json.dumps([style, family, round_name, [str(picture["path"]) for picture in chosen]])
+    home.mkdir(parents=True, exist_ok=True)
+    asked = json.dumps([os.path.normcase(str(project)), style, family, round_name, list(files or [])])
+    with _opening(home / f"opening-methods-{hashlib.sha256(asked.encode('utf-8', 'surrogatepass')).hexdigest()[:16]}"):
+        return _open_alone(project, style, family, round_name, list(files or []), most, title, lead, home, linger_s)
+
+
+def _open_alone(project: Path, style: str, family: "str | None", round_name: "str | None", files: "list[str]", most: int, title: "str | None", lead: "str | None", home: Path, linger_s: float) -> dict:
+    """open_page() for who holds the lock of this comparison."""
+    notes: "list[str]" = []
+    if round_name:
+        found, round_family = _from_round(project, round_name)
+        if family is not None and family != round_family:
+            raise MethodsError(f"the round {round_name} is of the family {round_family}, not {family}: a method chosen for {family} would not change this round.")
+        family = round_family
+    else:
+        found = _from_files(project, files)
+    if len(found) > most:
+        notes.append(f"only the first {most} of {len(found)} pictures are compared" + (f" (--most raises it, up to {LARGEST_MOST})" if most < LARGEST_MOST else ""))
+    chosen = _checked(found[:most])
+    groups = _groups(project, style, family, chosen, notes)
+    reducing = [group for group in groups if pixel.reduces(group["settings"])]
+    if not reducing:
+        raise MethodsError(
+            f'the reduce step is off for these pictures, so a method chosen here would change nothing: turn it on in the style {style} (or in a recipe), for example "pixel": {{"size": {{"height": 32}}, "steps": {{"reduce": true}}}}.'
+        )
+    left_out = [picture for group in groups if group not in reducing for picture in group["pictures"]]
+    if left_out:
+        notes.append(f"{len(left_out)} {'picture' if len(left_out) == 1 else 'pictures'} left out ({', '.join(picture['subject'] for picture in left_out)}): the reduce step is off for {'it' if len(left_out) == 1 else 'them'}, so a method chosen here would not change {'it' if len(left_out) == 1 else 'them'}")
+    chosen = [picture for picture in chosen if all(picture is not other for other in left_out)]
+    key = json.dumps([style, family, round_name, [[picture["id"], picture["digest"], picture["subject"], picture.get("recipe")] for picture in chosen], [group["settings"] for group in reducing]], sort_keys=True)
     compare_id = _compare_id(project, home, key)
-    chosen = _staged(project, compare_id, chosen)
     answers = page_folder(project, compare_id) / "answers.json"
     gone = []
     for path, page in review._pages(project, home):
         if page["kind"] == KIND and page["state"] == "open" and review._same(page["answers"], answers):
             if review._alive(page):
-                return {"url": page["url"], "id": page["id"], "page_file": str(path), "refused": {}}
+                try:
+                    view = read(project, compare_id)
+                except (MethodsError, OSError):  # its folder was deleted while the page was open: what it serves is not there any more
+                    gone.append((path, page))
+                    continue
+                return {"url": page["url"], "id": page["id"], "page_file": str(path), "refused": view.get("refused", {}), **({"notes": view["notes"]} if view.get("notes") else {})}
             gone.append((path, page))
+    chosen = _staged(project, compare_id, chosen)
     made = inside.place(project, folder_of(project, compare_id) / "made")
+    allowed = trust.allowed(project, home)
+    parts = []
     try:
-        result = pixel.compare(project, style, family, None, [picture["path"] for picture in chosen], made, home, trust.allowed(project, home))
+        for number, group in enumerate(reducing, 1):
+            wanted = [picture for picture in chosen if any(picture["id"] == one["id"] for one in group["pictures"])]
+            parts.append((pixel.compare(project, style, family, group["subject"], [picture["path"] for picture in wanted], made / f"g{number}", home, allowed, recipe=group["recipe"]), wanted))
     except (pixel.PixelError, formats.FormatError, recipes.RecipeError, rounds.RoundError, locks.Busy) as error:
         raise MethodsError(str(error)) from None
+    result = _merged(parts)
     if not any(done["files"] for done in result["methods"].values()):
         why = "; ".join(f"{name}: {text}" for name, text in result["skipped"].items())
         refused_all = "; ".join(f"{name}: {text}" for done in result["methods"].values() for name, text in done["refused"].items())
         raise MethodsError("no method made a picture" + (f" ({why})" if why else "") + (f" ({refused_all})" if refused_all else "") + ".")
-    settings, _ = pixel.settings_for(project, style, family)
-    size = settings.get("size") if isinstance(settings.get("size"), dict) else None
+    sizes = {json.dumps(group["settings"].get("size"), sort_keys=True) for group in reducing}
+    size = reducing[0]["settings"].get("size") if len(sizes) == 1 and isinstance(reducing[0]["settings"].get("size"), dict) else None
     title = title or "Which method of reduction?"
-    _, notes = _build(project, compare_id, style=style, family=family, round_name=round_name, chosen=chosen, result=result, size=size, title=title, lead=lead)
+    _, notes = _build(project, compare_id, style=style, family=family, round_name=round_name, chosen=chosen, result=result, size=size, title=title, lead=lead, notes=notes)
     draft = review._draft_of(home, [page["id"] for _, page in gone])
     command = [sys.executable, "-m", "keepcool.methods", "serve", compare_id, "--title", title, "--project", str(project), "--home", str(home), "--linger-s", str(linger_s)]
     if draft is not None:
@@ -396,8 +554,7 @@ def open_page(
             now = formats.read(path, "page")
             if now["state"] == "open":
                 formats.write(path, "page", {**now, "state": "cancelled", "updated": formats.timestamp()})
-    refused = {name: dict(done["refused"]) for name, done in result["methods"].items() if done["refused"]}
-    return {**opened, "refused": refused, **({"notes": notes} if notes else {})}
+    return {**opened, "refused": read(project, compare_id).get("refused", {}), **({"notes": notes} if notes else {})}
 
 
 def _serve(project: "str | Path", compare_id: str, *, title: str, home: "Path | None", linger_s: float, draft_from: "str | None") -> int:
@@ -425,22 +582,29 @@ def _id_of(page: dict) -> "str | None":
 
 
 def waiting(project: "str | Path", home: "str | Path | None" = None) -> "list[dict]":
-    """The comparisons of this project whose page was answered and whose answers have not been collected."""
+    """The comparisons of this project whose page was answered and whose answers have not been collected, the oldest answer first.
+
+    One whose folder was deleted cannot be collected: it is closed, and not listed.
+    """
     project = Path(project).resolve()
     home = Path(home) if home is not None else trust.default_home()
-    return [
-        {"id": _id_of(page), "title": page["title"], "sent": review._answers_time(page), "answers": page["answers"]}
-        for _, page in review._pages(project, home)
-        if page["state"] == "sent" and page["kind"] == KIND and _id_of(page) is not None
-    ]
+    found = []
+    for path, page in review._pages(project, home):
+        if page["kind"] != KIND or _id_of(page) is None or not _to_collect(page):
+            continue
+        if not _there(page):
+            _closed_as_gone(path)
+            continue
+        found.append({"id": _id_of(page), "title": page["title"], "sent": review._answers_time(page), "answers": page["answers"]})
+    return sorted(found, key=lambda entry: entry["sent"] or "")
 
 
 def collect(project: "str | Path", compare_id: "str | None" = None, home: "str | Path | None" = None) -> dict:
     """Keeps in the style what the answers chose, and says what was chosen. Returns {"collected": [...], "problems": [...]}.
 
     With an id, that comparison: one that was collected already, is still open or was closed with no answer is refused, and so are answers
-    that are not what its page offered, with nothing changed. Without it, every comparison that is waiting, and what fails is told under
-    "problems" and left as it was. Two collectors at the same time do the work once.
+    that are not what its page offered, with nothing changed. Without it, every comparison that is waiting, the oldest answer first so that
+    the latest one is the one that stays, and what fails is told under "problems" and left as it was. Two collectors at the same time do the work once.
     """
     project = Path(project).resolve()
     home = Path(home) if home is not None else trust.default_home()
@@ -456,10 +620,13 @@ def collect(project: "str | Path", compare_id: "str | None" = None, home: "str |
 
 
 def _collect_id(project: Path, compare_id: str, home: Path) -> dict:
-    view = read(project, compare_id)
     answers_file = page_folder(project, compare_id) / "answers.json"
     of_this = [(path, page) for path, page in review._pages(project, home) if page["kind"] == KIND and review._same(page["answers"], answers_file)]
-    sent = [path for path, page in of_this if page["state"] == "sent"]
+    sent = [path for path, page in of_this if _to_collect(page)]
+    if sent and not _there(formats.read(sent[-1], "page")):
+        _closed_as_gone(sent[-1])
+        raise MethodsError(f"the folder of the comparison {compare_id} was deleted, so its answers cannot be applied: its page was closed.")
+    view = read(project, compare_id)
     if not sent:
         states = sorted({page["state"] for _, page in of_this})
         if "collected" in states:
@@ -470,11 +637,58 @@ def _collect_id(project: Path, compare_id: str, home: Path) -> dict:
     path = sent[-1]
     with locks.alone(path):
         page = formats.read(path, "page")
-        if page["state"] != "sent":
+        if not _to_collect(page):
             raise MethodsError(f"{compare_id} was collected already: nothing was changed.")
         told = _collect_one(project, compare_id, view, answers_file)
         formats.write(path, "page", {**page, "state": "collected", "updated": formats.timestamp()})
     return told
+
+
+def _effects(project: Path, view: dict, method: str) -> "tuple[bool, list[str], str | None]":
+    """What the choice of a method would do to the pictures of this comparison, as the next drawing of them would find it.
+
+    Returns whether pixel again can make a round of them small with the reduce step on (always False for a comparison of files, which is not a
+    round), what still wins over the choice for some of them, and why pixel again could not work, if it could not.
+    """
+    family, style = view.get("family"), view["style"]
+    if view.get("round"):
+        try:
+            document = rounds.read(project / "keepcool" / "rounds" / view["round"])
+        except (OSError, ValueError):
+            return False, [], f"the round {view['round']} cannot be read"
+        family = document["family"]
+        items = []
+        for item in document["items"]:
+            origin = item.get("origin") if isinstance(item.get("origin"), dict) else {}
+            if item.get("frames") or not isinstance(item.get("file"), str) or Path(item.get("large") or item["file"]).suffix.lower() not in rounds.LARGE_SUFFIXES:
+                continue
+            recipe = (origin.get("recipe") or {}).get("name") if isinstance(origin.get("recipe"), dict) else None
+            items.append((item["subject"], origin.get("style") if isinstance(origin.get("style"), str) else None, recipe))
+    else:
+        items = [(subject["name"], style, None) for subject in view["subjects"]]
+    reducing, wins = 0, {}
+    for subject, item_style, recipe in items:
+        try:
+            settings, _ = pixel.settings_for(project, item_style, family, subject, recipe)
+        except pixel.PixelError:
+            continue
+        if not pixel.reduces(settings):
+            continue
+        reducing += 1
+        chosen = pixel.chosen_method(settings, family)
+        if chosen != method:
+            wins.setdefault(chosen, []).append(subject)
+    overridden = [
+        f"{', '.join(subjects[:5])}{' and more' if len(subjects) > 5 else ''}: other settings (a recipe, or the choice of the family) still say \"{chosen}\", and they win over the choice"
+        if chosen
+        else f"{', '.join(subjects[:5])}{' and more' if len(subjects) > 5 else ''}: the settings do not use the choice"
+        for chosen, subjects in wins.items()
+    ]
+    if not view.get("round"):
+        return False, overridden, None
+    if not reducing:
+        return False, overridden, 'pixel again would find the reduce step off for every picture of the round (the items say which style and recipe they come from, and a round made from a folder says neither): turn it on in the style or the recipe, for example "steps": {"reduce": true}'
+    return True, overridden, None
 
 
 def _collect_one(project: Path, compare_id: str, view: dict, answers_file: Path) -> dict:
@@ -489,14 +703,20 @@ def _collect_one(project: Path, compare_id: str, view: dict, answers_file: Path)
         return told
     family = view.get("family") if answers["scope"] == "family" else None
     try:
-        kept = pixel.choose(project, view["style"], answers["method"], family)
+        # For the whole style, the method the family has of its own goes too: the person was looking at that family, which would otherwise go on with it.
+        kept = pixel.choose(project, view["style"], answers["method"], family, clear_family=view.get("family") if family is None else None)
     except (pixel.PixelError, formats.FormatError, recipes.RecipeError, locks.Busy, OSError) as error:  # an Outside is an OSError
         raise MethodsError(f"the method {answers['method']} could not be kept in the style {view['style']}, and nothing was changed: {error}") from None
     told.update(method=answers["method"], scope=answers["scope"], chosen=kept)
-    if view.get("round"):
-        told["next"] = f"pixel again --round {view['round']}"
-    else:
-        told["next"] = None
+    try:
+        works, overridden, why = _effects(project, view, answers["method"])
+    except (OSError, ValueError, KeyError):  # what the style says now could not be read: the choice is kept, and the next step is not promised
+        works, overridden, why = False, [], "what the style and the recipes say now could not be read" if view.get("round") else None
+    if overridden:
+        told["overridden"] = overridden
+    told["next"] = f"pixel again --round {view['round']}" if works else None
+    if view.get("round") and not works:
+        told["why_no_next"] = why
     return told
 
 

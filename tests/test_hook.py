@@ -115,6 +115,8 @@ class Hook(unittest.TestCase):
 
     def test_a_comparison_of_methods_that_was_answered_is_said_with_its_id_and_the_command_that_collects_it(self) -> None:
         answers = self.project / "keepcool" / "generated" / "compare-3fa9c01b" / "page" / "answers.json"
+        (answers.parent).mkdir(parents=True)
+        (answers.parent / "data.json").write_text("{}", encoding="utf-8")  # the folder of the comparison is there
         self.page("p-1", "sent", kind="methods", answers=str(answers))
         text = self.said(self.run_hook())
         self.assertIn("1 comparison", text)
@@ -125,6 +127,22 @@ class Hook(unittest.TestCase):
         self.assertNotIn("kc-review", text)
         self.page("p-2", "collected", kind="methods", answers=str(answers))
         self.page("p-1", "open", kind="methods", answers=str(answers))
+        self.silent(self.run_hook())
+
+    def test_a_comparison_whose_answers_are_written_though_its_page_file_says_open_is_said(self) -> None:
+        answers = self.project / "keepcool" / "generated" / "compare-3fa9c01b" / "page" / "answers.json"
+        answers.parent.mkdir(parents=True)
+        (answers.parent / "data.json").write_text("{}", encoding="utf-8")
+        self.page("p-1", "open", kind="methods", answers=str(answers))
+        self.silent(self.run_hook())  # no answers yet
+        formats.write(answers, "answers", {"page": "p-1", "sent": "2026-01-31T09:30:00Z", "answers": {"decision": "none"}})
+        self.assertIn("3fa9c01b", self.said(self.run_hook()))
+        formats.write(answers, "answers", {"page": "p-9", "sent": "2026-01-31T09:30:00Z", "answers": {"decision": "none"}})  # answers of another page are not this page's
+        self.silent(self.run_hook())
+
+    def test_a_comparison_whose_folder_was_deleted_is_not_said(self) -> None:
+        answers = self.project / "keepcool" / "generated" / "compare-3fa9c01b" / "page" / "answers.json"
+        self.page("p-1", "sent", kind="methods", answers=str(answers))
         self.silent(self.run_hook())
 
     def test_rounds_and_proposals_are_each_said_once(self) -> None:

@@ -229,6 +229,7 @@ SAMPLES = {
         "methods": [{"name": "average", "description": "area average"}, {"name": "grid", "description": "finds the squares"}],
         "place": {"type": "row", "files": ["places/belt/ring.png"], "position": 0, "gap": 4},
         "notes": ["a note"],
+        "refused": {"grid": {"vial.png": "no grid of squares was found in the picture"}},
     },
     "draft": {
         "page": "p-20260101-120000-abc123",

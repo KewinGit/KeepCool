@@ -356,6 +356,11 @@ def is_on(settings: dict, family: "str | None" = None, method: "str | None" = No
     return bool(_steps_on(settings, method or chosen_method(settings, family)))
 
 
+def reduces(settings: dict) -> bool:
+    """Whether settings turn the reduce step on, which is the step a choice of method acts on: a size alone, or other steps alone, do not reduce anything."""
+    return (settings.get("steps") or {}).get("reduce") not in (None, False)
+
+
 def applied(settings: dict, family: "str | None", method: "str | None" = None) -> dict:
     """What the chain does with settings, short enough for the origin of a picture: {"method": the one that reduces (None if a command of the project does), "steps": the names of the steps that run}."""
     chosen = method or chosen_method(settings, family)
@@ -364,8 +369,12 @@ def applied(settings: dict, family: "str | None", method: "str | None" = None) -
     return {"method": said if isinstance(said, str) else None, "steps": [name for name, _ in _steps_on(settings, chosen)]}
 
 
-def choose(project: "str | Path", style: str, method: str, family: "str | None" = None) -> dict:
-    """Writes the method a person chose into the style, for a family or for all, and nothing else of the style (it is read, changed and written again under a lock)."""
+def choose(project: "str | Path", style: str, method: str, family: "str | None" = None, clear_family: "str | None" = None) -> dict:
+    """Writes the method a person chose into the style, for a family or for all, and nothing else of the style (it is read, changed and written again under a lock).
+
+    clear_family: for a choice made for the whole style by somebody who was looking at one family, the method that this family has of its own is taken away too,
+    or the family would go on using it. The method it had is told under "cleared".
+    """
     if method not in _catalogue().METHODS:
         raise PixelError(f'there is no method "{method}"; the methods are: {", ".join(_catalogue().METHODS)}')
     try:
@@ -373,6 +382,7 @@ def choose(project: "str | Path", style: str, method: str, family: "str | None" 
     except recipes.RecipeError as error:
         raise PixelError(str(error)) from None
     path = inside.place(project, path)
+    cleared = None
     with locks.alone(path):
         try:
             document = formats.read(path, "style")
@@ -388,9 +398,16 @@ def choose(project: "str | Path", style: str, method: str, family: "str | None" 
         else:
             before = said.get("default")
             said["default"] = method
+            if clear_family and isinstance((said.get("families") or {}).get(clear_family), str):
+                families = dict(said["families"])
+                cleared = families.pop(clear_family)
+                if families:
+                    said["families"] = families
+                else:
+                    del said["families"]
         pixel["methods"] = said
         formats.write(path, "style", {**document, "pixel": pixel})
-    return {"style": style, "family": family, "method": method, "before": before, "file": str(path)}
+    return {"style": style, "family": family, "method": method, "before": before, "file": str(path), **({"cleared": cleared} if cleared else {})}
 
 
 # Inputs and outputs
