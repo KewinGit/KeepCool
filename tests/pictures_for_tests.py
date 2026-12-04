@@ -66,3 +66,18 @@ def wav() -> bytes:
         sound.setframerate(8000)
         sound.writeframes(b"\x80" * 80)
     return out.getvalue()
+
+
+def flac(seconds: int = 1, rate: int = 44100) -> bytes:
+    """The start of a FLAC file as the encoder writes it: the marker and the STREAMINFO block. The frames that follow are not real audio,
+    which no code of KeepCool decodes (it looks at the first bytes only); the header is there so that a reader of it would believe it."""
+    info = struct.pack(">HH", 4096, 4096) + b"\0\0\0" + b"\0\0\0"  # block sizes, and frame sizes unknown
+    packed = (rate << 44) | (1 << 41) | (15 << 36) | (seconds * rate)  # rate (20 bits), channels - 1 (3), bits per sample - 1 (5), samples (36)
+    return b"fLaC" + b"\x80\x00\x00\x22" + info + packed.to_bytes(8, "big") + bytes(16) + b"\xff\xf8" + bytes(32)
+
+
+def opus() -> bytes:
+    """The start of an Opus file: an Ogg page that holds the OpusHead packet."""
+    head = b"OpusHead" + bytes([1, 2]) + struct.pack("<HIhB", 312, 48000, 0, 0)
+    page = b"OggS" + bytes([0, 2]) + bytes(8) + struct.pack("<III", 1, 0, 0) + bytes([1, len(head)])
+    return page + head

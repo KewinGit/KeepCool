@@ -393,6 +393,10 @@ def round_problem(document: dict) -> "str | None":
     for position, item in enumerate(document["items"]):
         if isinstance(item, dict) and "parts" in item and not is_project_path(item["parts"]):
             problems.append(f'"items"[{position}]: "parts" must be a path inside the round, found {_brief(item["parts"])}')
+        if isinstance(item, dict):
+            for name, found in (("sound", sound_problems), ("provenance", provenance_problems)):
+                if name in item and item.get("type") == "audio":  # on any other item they are the project's own fields, and are kept as they are
+                    problems += found(item[name], f'"items"[{position}]: "{name}"')
     return "; ".join(problems) or None
 
 
@@ -1107,6 +1111,32 @@ def proposal_problem(document: dict) -> "str | None":
 
 #: The parameters of a picture that a style, a recipe or a subject may set by name, and the sizes that are taken for sane.
 PARAMETER_NAMES = ("width", "height", "steps", "cfg", "sampler", "scheduler", "denoise", "checkpoint", "image", "mask")
+
+#: What a sound recipe may say beyond the picture parameters (they go to the music workflows; see recipes.py): the tempo, the key
+#: ("D minor"), the time signature (2, 3, 4 or 6 beats), the lyrics ("[Instrumental]" for none), the language of the lyrics, and which
+#: model of the family draws it: "sft" (slow, the best) or "turbo" (few steps).
+#: They have this meaning only in a recipe whose workflow saves sounds, and only when the recipe does not link a node under the same name in "nodes":
+#: in a recipe of pictures, or when linked, such a name is the recipe's own. The keys and the languages are the choices of the music encoder.
+SOUND_PARAMETERS = ("bpm", "key", "time_signature", "lyrics", "language", "variant")
+BPM_RANGE = (10, 300)
+TIME_SIGNATURES = (2, 3, 4, 6)
+VARIANTS = ("sft", "turbo")
+MUSIC_KEYS = tuple(f"{root} {quality}" for quality in ("major", "minor") for root in ("C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B"))
+MUSIC_LANGUAGES = tuple("ar az bg bn ca cs da de el en es fa fi fr he hi hr ht hu id is it ja ko la lt ms ne nl no pa pl pt ro ru sa sk sr sv sw ta te th tl tr uk ur vi yue zh".split()) + ("unknown",)
+
+#: The workflows that come with KeepCool and save sounds: a recipe on one of them is written in version 2 of the recipe format.
+SOUND_WORKFLOWS = ("music", "sound-effect")
+
+#: What a sound is. A recipe says it in these fields (all optional, and a recipe that says any of them is a recipe of sounds); an item of a
+#: round carries the same under "sound", for the rules that look at what kind of sound it is. genre: what it is for; duration: the length in
+#: seconds that is asked of the generator and expected of the sound; loop: whether it is made to be played in a loop; loudness: the target in
+#: LUFS; series: how many variants of a subject are approved together (a game picks one at random each time), where without it the variants
+#: are alternatives and one of them is approved.
+GENRES = ("music", "effect", "voice", "ambience")
+SOUND_KEYS = ("genre", "duration", "loop", "loudness", "series")
+MOST_SOUND_SECONDS = 1000
+LOUDNESS_RANGE = (-70.0, 0.0)
+MOST_SERIES = 64
 SMALLEST_SIDE, LARGEST_SIDE, SIDE_MULTIPLE = 64, 8192, 8
 MOST_STEPS = 10_000
 MOST_CFG = 100
@@ -1151,7 +1181,7 @@ def parameters_problems(parameters: Any, where: str, nodes: "dict | None" = None
         return [f"{where} must be an object, found {_spell(parameters)}"]
     problems = []
     for name, value in parameters.items():
-        if nodes is not None and name not in PARAMETER_NAMES and name not in nodes:
+        if nodes is not None and name not in PARAMETER_NAMES and name not in SOUND_PARAMETERS and name not in nodes:  # a musical name is looked at by recipes.py, which knows the workflow
             problems.append(f'{where}: "{name}" is not a parameter ({", ".join(PARAMETER_NAMES)}) and no node of the recipe is linked under that name in "nodes"')
             continue
         problem = parameter_problem(name, value)
@@ -1195,6 +1225,95 @@ def _linked_problems(nodes: Any) -> list[str]:
         if not isinstance(link, dict) or not _has_text(link.get("title")) or not _has_text(link.get("input")):
             problems.append(f'field "nodes": "{name}" must be {{"title": the title of a node, "input": the name of an input of it}}, found {_show(link)}')
     return problems
+
+
+def sound_parameter_problems(parameters: dict, nodes: "dict | None", where: str) -> list[str]:
+    """What is wrong with the musical parameters (SOUND_PARAMETERS) of a recipe of sounds: those that the recipe links under "nodes" are left alone."""
+    problems = []
+    for name in SOUND_PARAMETERS:
+        if name not in parameters or (nodes and name in nodes):
+            continue
+        value, seen = parameters[name], f'{where}: "{name}" must be %s, found {_show(parameters[name])}'
+        if name == "bpm" and (type(value) is not int or not BPM_RANGE[0] <= value <= BPM_RANGE[1]):
+            problems.append(seen % f"a whole number of beats a minute from {BPM_RANGE[0]} to {BPM_RANGE[1]}")
+        elif name == "key" and value not in MUSIC_KEYS:
+            problems.append(seen % f'one of the keys of the music encoder ({", ".join(MUSIC_KEYS)})')
+        elif name == "time_signature" and (type(value) not in (int, str) or str(value) not in {str(each) for each in TIME_SIGNATURES}):
+            problems.append(seen % f"the number of beats of a bar: {', '.join(str(each) for each in TIME_SIGNATURES)}")
+        elif name == "language" and value not in MUSIC_LANGUAGES:
+            problems.append(seen % f'one of the languages of the music encoder ({", ".join(MUSIC_LANGUAGES)})')
+        elif name == "variant" and value not in VARIANTS:
+            problems.append(seen % f"one of {', '.join(VARIANTS)}")
+        elif name == "lyrics" and not _has_text(value):
+            problems.append(seen % "a text with something in it")
+    return problems
+
+
+def sound_problems(sound: Any, where: str) -> list[str]:
+    """What is wrong with what a sound says of itself: an object with some of SOUND_KEYS, each sound. Nothing is required, so that a recipe or a
+    list of a project says only what it knows; a field that is not one of the five is a problem, because a typo would be silently ignored."""
+    if not isinstance(sound, dict):
+        return [f"{where} must be an object, found {_spell(sound)}"]
+    problems = [f'{where}: "{name}" is not a field of a sound ({", ".join(SOUND_KEYS)})' for name in sound if name not in SOUND_KEYS]
+    if "genre" in sound and sound["genre"] not in GENRES:
+        problems.append(f'{where}: "genre" must be one of {", ".join(GENRES)}, found {_show(sound["genre"])}')
+    if "duration" in sound and not (_number(sound["duration"]) and 0 < sound["duration"] <= MOST_SOUND_SECONDS):
+        problems.append(f'{where}: "duration" must be a number of seconds above 0 and up to {MOST_SOUND_SECONDS}, found {_show(sound["duration"])}')
+    if "loop" in sound and type(sound["loop"]) is not bool:
+        problems.append(f'{where}: "loop" must be true or false, found {_show(sound["loop"])}')
+    if "loudness" in sound and not (_number(sound["loudness"]) and LOUDNESS_RANGE[0] <= sound["loudness"] <= LOUDNESS_RANGE[1]):
+        problems.append(f'{where}: "loudness" must be a number of LUFS from {LOUDNESS_RANGE[0]:g} to {LOUDNESS_RANGE[1]:g}, found {_show(sound["loudness"])}')
+    if "series" in sound and not (type(sound["series"]) is int and 1 <= sound["series"] <= MOST_SERIES):
+        problems.append(f'{where}: "series" must be a whole number from 1 to {MOST_SERIES} (how many variants are approved together), found {_show(sound["series"])}')
+    return problems
+
+
+#: How a sound that was generated says where it came from, under "provenance" in the item of a round. The shape is open on purpose: what is
+#: common to every way of making a sound is "version" (of this shape) and "generator" (who made it); the rest depends on the generator, and a
+#: generator that is not known here is only checked for those two. For "comfyui": the workflow (its name, and its SHA-256 if known), the model
+#: files it loaded (each with its SHA-256 if it was known), the parameters it was given, the seed, and the words it was asked with.
+PROVENANCE_VERSION = 1
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def provenance_problems(provenance: Any, where: str = 'field "provenance"') -> list[str]:
+    """What is wrong with the provenance of a sound. A later version, or another generator, adds fields: they are kept and not looked at."""
+    if not isinstance(provenance, dict):
+        return [f"{where} must be an object, found {_spell(provenance)}"]
+    problems = []
+    version = provenance.get("version")
+    if type(version) is not int or version < 1:
+        problems.append(f'{where}: "version" must be a whole number from 1 up, found {_show(version)}')
+    elif version > PROVENANCE_VERSION:
+        problems.append(f'{where}: written in version {version} of the provenance, but this KeepCool reads up to version {PROVENANCE_VERSION}. Update the KeepCool plugin')
+    if not _has_text(provenance.get("generator")):
+        problems.append(f'{where}: "generator" must be a text with something in it (who made the sound), found {_show(provenance.get("generator"))}')
+    elif provenance["generator"] == "comfyui":
+        workflow = provenance.get("workflow")
+        if not (isinstance(workflow, dict) and _has_text(workflow.get("name")) and ("sha256" not in workflow or (isinstance(workflow["sha256"], str) and _SHA.match(workflow["sha256"])))):
+            problems.append(f'{where}: "workflow" must be {{"name": the workflow, "sha256": its fingerprint if known}}, found {_show(workflow)}')
+        models = provenance.get("models")
+        if not (isinstance(models, list) and all(isinstance(each, dict) and _has_text(each.get("file")) and ("sha256" not in each or (isinstance(each["sha256"], str) and _SHA.match(each["sha256"]))) for each in models)):
+            problems.append(f'{where}: "models" must be a list of {{"file": the model file, "sha256": its fingerprint if known}}, found {_show(models)}')
+        if not isinstance(provenance.get("parameters"), dict):
+            problems.append(f'{where}: "parameters" must be an object, found {_show(provenance.get("parameters"))}')
+        if type(provenance.get("seed")) is not int or not 0 <= provenance["seed"] <= LARGEST_SEED:
+            problems.append(f'{where}: "seed" must be a whole number from 0 to {LARGEST_SEED}, found {_show(provenance.get("seed"))}')
+        for name in ("prompt", "negative", "comfyui"):
+            if name in provenance and not isinstance(provenance[name], str):
+                problems.append(f'{where}: "{name}" must be a text, found {_show(provenance[name])}')
+    return problems
+
+
+def _sound_fields(document: dict) -> dict:
+    """The fields of a recipe or of one of its subjects that say what sound it is."""
+    return {name: document[name] for name in SOUND_KEYS if name in document}
+
+
+def _recipe_needs_two(document: dict) -> bool:
+    """Version 2 of the recipe is only needed by a recipe of sounds. Whether a recipe makes sounds is decided by its workflow (see recipes.py), which a
+    project may have written itself; the ones that come with KeepCool are known here, and a recipe on any other is written in version 1, which reads as well."""
+    return document.get("workflow") in SOUND_WORKFLOWS
 
 
 def style_problem(document: dict) -> "str | None":
@@ -1822,13 +1941,18 @@ KINDS: dict[str, Kind] = {
         Kind("style", 1, required={"prompt": "string"}, optional={"negative": "string", "parameters": "object", "palette": "array", "pixel": "object"}, check=style_problem),
         # keepcool/recipes/<name>.json in the project: what to draw. The family, the style and the workflow it uses, the subjects
         # (each may differ from the recipe), the seeds, the parameters, the nodes of the workflow it links by title, the models.
+        # Version 2: a recipe of sounds (its workflow saves sounds), which may say what kind of sound it makes ("genre", "duration", "loop", "loudness", "series";
+        # see sound_problems, which recipes.py applies). Those fields are not checked here, because on a recipe of pictures they are the project's own.
+        # A recipe on another workflow is still written in version 1, so that a machine with an older KeepCool reads the recipes of pictures.
         Kind(
             "recipe",
-            1,
+            2,
             required={"family": "string", "workflow": "string", "subjects": "array"},
             optional={"style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array", "pixel": "object"},
             object_lists=("subjects",),
             check=recipe_problem,
+            upgrades={1: lambda document: document},
+            needs_current=_recipe_needs_two,
         ),
         # keepcool/generated/<plan id>/plan.json in the project, outside git: what would be drawn, how many pictures and at most how many with the
         # redoing, how long, what is missing, and the fingerprints that tell whether it is still what a person said yes to.

@@ -41,6 +41,7 @@ HOSTS = ("127.0.0.1", "::1", "localhost")
 #: The most that is read of one answer, of a picture, of a file sent up, of a workflow sent.
 MAX_ANSWER = 16 * 1024 * 1024
 MAX_PICTURE = 64 * 1024 * 1024
+MAX_SOUND = 256 * 1024 * 1024  # ten minutes of stereo FLAC at 48 kHz are about 100 MB
 MAX_UPLOAD = 64 * 1024 * 1024
 MAX_WORKFLOW = 8 * 1024 * 1024
 
@@ -60,11 +61,16 @@ LOST_POLLS = 3
 LOST_S = 3.0
 SETTLE_S = 0.5
 
-#: What a downloaded file may be: the pictures, not the drawings (a drawing can carry a script) or the sounds.
+#: What a downloaded file may be: the pictures, or (download_sound) the sounds; never the drawings, which can carry a script.
 PICTURE_KINDS = ("png", "gif", "jpeg", "webp")
-_EXTENSIONS = {"png": (".png",), "gif": (".gif",), "jpeg": (".jpg", ".jpeg"), "webp": (".webp",)}
+SOUND_KINDS = ("flac", "wav", "ogg", "mp3")
+_EXTENSIONS = {
+    "png": (".png",), "gif": (".gif",), "jpeg": (".jpg", ".jpeg"), "webp": (".webp",),
+    "flac": (".flac",), "wav": (".wav",), "ogg": (".ogg", ".opus"), "mp3": (".mp3",),  # Opus is kept in an Ogg file, and its first bytes say Ogg
+}
 
 #: The kinds of place where the server keeps a file; "temp" is its folder of throw-away previews.
+SOUND_EXTENSIONS = tuple(sorted({extension for kind in SOUND_KINDS for extension in _EXTENSIONS[kind]}))
 _PLACES = ("output", "input", "temp")
 _NAME_LIMIT = 100
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -251,7 +257,7 @@ def safe_name(name: Any, kind: "str | None" = None) -> str:
     stem, dot, extension = name.rpartition(".")
     if not dot or not stem or len(extension) > 8:
         stem, extension = name, ""
-    stem = stem.strip(" .") or "picture"
+    stem = stem.strip(" .") or ("sound" if kind in SOUND_KINDS else "picture")
     if _WINDOWS_RESERVED.match(stem):
         stem = "_" + stem
     stem = stem[:_NAME_LIMIT]
@@ -270,7 +276,7 @@ class Comfy:
     """
 
     def __init__(self, address: str, *, remote: bool = False, client: "str | None" = None, request_s: float = REQUEST_S, poll_s: float = POLL_S,
-                 down_s: float = DOWN_S, lost_polls: int = LOST_POLLS, lost_s: float = LOST_S, settle_s: float = SETTLE_S, max_answer: int = MAX_ANSWER, max_picture: int = MAX_PICTURE) -> None:
+                 down_s: float = DOWN_S, lost_polls: int = LOST_POLLS, lost_s: float = LOST_S, settle_s: float = SETTLE_S, max_answer: int = MAX_ANSWER, max_picture: int = MAX_PICTURE, max_sound: int = MAX_SOUND) -> None:
         self.address, self._host, self._port = self._check_address(address, remote)
         if client is None:
             client = secrets.token_hex(4)
@@ -285,6 +291,7 @@ class Comfy:
         self.settle_s = settle_s
         self.max_answer = max_answer
         self.max_picture = max_picture
+        self.max_sound = max_sound
         #: What the server said about the last workflow it accepted: outputs it left out because they could not run, in words.
         self.warnings: "list[str]" = []
 
@@ -672,11 +679,20 @@ class Comfy:
 
     def pictures(self, job: str, *, temp: bool = False) -> "list[Saved]":
         """What the job saved, as (node id, node title, filename, subfolder, type). The previews, which the server keeps
-        in its throw-away folder (type "temp", what a Preview node makes), are left out unless temp is true."""
+        in its throw-away folder (type "temp", what a Preview node makes), are left out unless temp is true. The sounds
+        (the "audio" of a node's outputs) are not here: see sounds()."""
+        return self._saved_by(job, temp, "picture")
+
+    def sounds(self, job: str, *, temp: bool = False) -> "list[Saved]":
+        """What the job saved as sound: the "audio" entries of the outputs of its nodes, in the same form as pictures(), and only those whose
+        file has the extension of a known kind of sound (.flac, .wav, .ogg, .opus or .mp3). Download them with download_sound()."""
+        return self._saved_by(job, temp, "sound")
+
+    def _saved_by(self, job: str, temp: bool, noun: str) -> "list[Saved]":
         job = _job_id(job)
         entry = self._history(job)
         if entry is None:
-            raise ComfyError(f"The history of {self.address} does not have the job {job} (any more). Its pictures cannot be found; send the workflow again.")
+            raise ComfyError(f"The history of {self.address} does not have the job {job} (any more). Its {noun}s cannot be found; send the workflow again.")
         outputs = entry.get("outputs")
         if not isinstance(outputs, dict):
             raise ComfyError(f"The history of {self.address} has the job {job} without its outputs. It may not be ComfyUI.")
@@ -688,10 +704,12 @@ class Comfy:
             if not isinstance(node, dict):
                 continue
             title = self._title(workflow, node_id)
-            for files in node.values():
+            for key, files in node.items():
+                if (key == "audio") != (noun == "sound"):
+                    continue
                 for each in files if isinstance(files, list) else []:
                     saved = self._saved(node_id, title, each)
-                    if saved is not None and (temp or saved.type != "temp"):
+                    if saved is not None and (temp or saved.type != "temp") and (noun == "picture" or os.path.splitext(saved.filename)[1].lower() in SOUND_EXTENSIONS):
                         out.append(saved)
         return out
 
@@ -715,18 +733,33 @@ class Comfy:
         """Fetches a picture into a folder and returns the path of the file. The content must be a picture (PNG, GIF, JPEG or
         WebP, by its first bytes, not by what the server says); the name is made safe and agrees with the content; the file is
         never put outside the folder and never over a file that is already there: it gets (2), (3)... in its name instead."""
+        return self._fetch(picture, into, "picture", PICTURE_KINDS, self.max_picture)
+
+    def download_sound(self, sound: "Saved | tuple", into: "str | os.PathLike[str]") -> Path:
+        """Fetches a sound into a folder, with the same care as download(): it must be one of the tuples that sounds() gives; its
+        extension must be a known one (.flac, .wav, .ogg, .opus, .mp3) and the content must be the kind of sound that the extension says,
+        by its first bytes and not by what the server says; no more than max_sound bytes are read; the name is made safe; the file is
+        never put outside the folder and never over a file that is already there."""
+        return self._fetch(sound, into, "sound", SOUND_KINDS, self.max_sound)
+
+    def _fetch(self, picture: "Saved | tuple", into: "str | os.PathLike[str]", noun: str, allowed: "tuple[str, ...]", limit: int) -> Path:
         if not isinstance(picture, tuple) or len(picture) != 5 or not all(isinstance(part, str) for part in picture):
-            raise ValueError("A picture to download is one of the tuples that pictures() gives.")
+            raise ValueError(f"A {noun} to download is one of the tuples that {noun}s() gives.")
         _, _, filename, subfolder, place = picture
         if place not in _PLACES:
-            raise ValueError(f"A picture is of type output, input or temp, not {place!r}.")
+            raise ValueError(f"A {noun} is of type output, input or temp, not {place!r}.")
+        extension = os.path.splitext(filename)[1].lower()
+        if noun == "sound" and extension not in SOUND_EXTENSIONS:
+            raise ComfyError(f"The file {_text(filename, 100)!r} does not have the extension of a sound ({', '.join(SOUND_EXTENSIONS)}), so it was not fetched.")
         query = urlencode({"filename": filename, "subfolder": subfolder, "type": place})
-        status, data = self._call("GET", f"/view?{query}", limit=self.max_picture)
+        status, data = self._call("GET", f"/view?{query}", limit=limit)
         if status != 200:
             raise ComfyError(f"The server at {self.address} does not give {_text(filename, 100)!r} (status {status}). The file may have been deleted from its folder: send the workflow again.")
         kind = pictures.kind_of(data[:2200])
-        if kind not in PICTURE_KINDS:
-            raise ComfyError(f"What the server at {self.address} gave for {_text(filename, 100)!r} is not a picture (PNG, GIF, JPEG or WebP), so it was not saved.")
+        if kind not in allowed:
+            raise ComfyError(f"What the server at {self.address} gave for {_text(filename, 100)!r} is not a {noun} ({'FLAC, WAV, Ogg or MP3' if noun == 'sound' else 'PNG, GIF, JPEG or WebP'}), so it was not saved.")
+        if noun == "sound" and extension not in _EXTENSIONS[kind]:
+            raise ComfyError(f"The file {_text(filename, 100)!r} says {extension[1:]} and its content is {kind}, so it was not saved.")
         folder = Path(into)
         folder.mkdir(parents=True, exist_ok=True)
         folder = folder.resolve()
@@ -735,7 +768,7 @@ class Comfy:
         for number in range(1, 10_000):
             target = folder / (name if number == 1 else f"{stem} ({number}){extension}")
             if target.parent != folder:
-                raise ComfyError("The name of the picture would put it outside its folder.")
+                raise ComfyError(f"The name of the {noun} would put it outside its folder.")
             try:
                 with open(target, "xb") as file:
                     file.write(data)
@@ -809,6 +842,23 @@ class Comfy:
         if status != 200:
             raise ComfyError(f"The server at {self.address} did not free its memory (status {status}).")
         return True
+
+    def limits(self, class_type: str, input: str) -> "tuple[float | None, float | None]":
+        """The least and the most that the server accepts for a number input of a node class, as it declares them (None where it declares none)."""
+        if not isinstance(class_type, str) or not class_type or len(class_type) > 200:
+            raise ValueError("The class of a node is a short text.")
+        data = self._get(f"/object_info/{quote(class_type, safe='')}")
+        node = data.get(class_type)
+        if not isinstance(node, dict):
+            raise ComfyError(f"ComfyUI at {self.address} has no node of the class {_text(class_type, 100)!r}.")
+        sections = node.get("input") if isinstance(node.get("input"), dict) else {}
+        for section in ("required", "optional"):
+            group = sections.get(section)
+            spec = group.get(input) if isinstance(group, dict) else None
+            if spec is not None:
+                options = spec[1] if isinstance(spec, list) and len(spec) > 1 and isinstance(spec[1], dict) else {}
+                return _number(options.get("min")), _number(options.get("max"))
+        raise ComfyError(f"The node {_text(class_type, 100)!r} has no input called {_text(input, 100)!r}.")
 
     def available(self, class_type: str, input: str) -> "list[str]":
         """The values the server offers for an input of a node class, such as the models of "CheckpointLoaderSimple" for "ckpt_name"."""

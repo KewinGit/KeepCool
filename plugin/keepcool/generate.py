@@ -71,6 +71,11 @@ The server is stopped at the end only if this run started it, its queue is empty
 keep it when the round will probably be drawn again: always after a run, and after a redo while a redone subject has a pass left.
 The skill stops it with "comfy stop" when the round is done.
 
+Sounds: a recipe of sounds (see recipes.py) goes the same way, with the sounds of a job fetched in place of pictures (comfy.sounds() and download_sound()),
+and the pixel art chain and the rules that add words to prompts left out. The item of a sound in the round has "sound" (what the recipe says of it) and
+"provenance" (recipes.provenance_of), next to its origin, which says the seed and the words, so a sound is drawn again as a picture is: redo, with the same
+workflow and recipe, or a new seed.
+
 Standard library only.
 """
 
@@ -188,6 +193,8 @@ def _pixel_of(root: Path, job: dict, memo: "dict | None" = None) -> dict:
     """
     if "pixel_settings" in job:  # a picture drawn again to be shown next to an approved one: what its origin says was done, not what the style says now
         return job["pixel_settings"] if pixel.is_on(job["pixel_settings"], job["family"]) else {}
+    if isinstance(job.get("sound"), dict):  # the chain makes pictures small: a sound has nothing for it to do
+        return {}
     key = (job["style"], job["family"], job["subject"], job["recipe"]["name"])
     if memo is not None and key in memo:
         return memo[key]
@@ -280,6 +287,8 @@ def _kind_of_job(job: dict) -> tuple:
     """What a picture takes its time from: the workflow, and the size."""
     parameters = job["parameters"]
     size = [parameters.get(name) if type(parameters.get(name)) in (int, float) else None for name in ("width", "height")]  # an old round may say anything
+    if isinstance(job.get("sound"), dict):  # a sound takes its time from how long it is
+        size = [job["sound"].get("duration"), None]
     return (job["workflow"].get("sha256"), *size)
 
 
@@ -1093,21 +1102,23 @@ class _Painter:
     def collect(self, each: dict, seconds: "float | None") -> None:
         """Fetches the picture of a job that ended well: tried up to MOST_LOOKS times, with a short pause. A picture that cannot be had is told as not had, and keeps its job."""
         why = ""
+        sound = isinstance(self.jobs[each["item"]].get("sound"), dict)
+        noun = "sound" if sound else "picture"
         for tried in range(MOST_LOOKS):
             if tried:
-                self.say(f"{each['item']}: its picture could not be had ({why}): looking again")
+                self.say(f"{each['item']}: its {noun} could not be had ({why}): looking again")
                 time.sleep(LOOK_AGAIN_S)
             try:
-                saved = self.client.pictures(each["job"])
+                saved = self.client.sounds(each["job"]) if sound else self.client.pictures(each["job"])
                 if not saved:
-                    self.not_had(each, "ComfyUI finished the job and saved no picture. The workflow needs a Save node.")
+                    self.not_had(each, f"ComfyUI finished the job and saved no {noun}. The workflow needs a {'SaveAudio' if sound else 'Save'} node.")
                     return
                 chosen = picture_to_keep(saved)
                 if len(saved) > 1 and not tried:
                     each["saved"] = len(saved)
-                    self.say(f"{each['item']}: the job saved {len(saved)} pictures; the one of {chosen.title!r} is kept and the others are not fetched")
+                    self.say(f"{each['item']}: the job saved {len(saved)} {noun}s; the one of {chosen.title!r} is kept and the others are not fetched")
                 inside.place(self.root, self.folder)
-                target = self.client.download(chosen, self.folder)
+                target = self.client.download_sound(chosen, self.folder) if sound else self.client.download(chosen, self.folder)
                 break
             except comfy.Unreachable:
                 if not self.answers():
@@ -1116,7 +1127,7 @@ class _Painter:
             except comfy.ComfyError as error:  # the job ended well and its picture cannot be had: that is the fate of this picture, not a reason to send the job again or to stop the others
                 why = re.sub(r"[;:] send the workflow again\.$", "", str(error)).rstrip(".")
         else:
-            self.not_had(each, f"the job ended well at the server, but its picture could not be had ({why}). The server may have it in its own output folder. Its job number is kept, so the same command again looks for it and does not draw it again.")
+            self.not_had(each, f"the job ended well at the server, but its {noun} could not be had ({why}). The server may have it in its own output folder. Its job number is kept, so the same command again looks for it and does not draw it again.")
             return
         each.update(state="done", file=target.relative_to(self.folder.resolve().parent).as_posix())
         for name in ("unsure", "reason", "job", "submitted", "taken_out"):
@@ -1784,6 +1795,7 @@ def run(
                 entry["origin"] = _origin(job, each, document["id"], extra["version"], {"compare": {**{name: job["compare"][name] for name in ("entry", "round", "item")}, "changed": told.get("changed", [])}})
             else:
                 entry["origin"] = _origin(job, each, document["id"], extra["version"])
+            entry.update(recipes.sound_fields(job, extra["version"]))
             out.append(entry)
         return out
 
@@ -1858,6 +1870,7 @@ def _again(root: Path, origin: dict, item: str) -> dict:
         "workflow": origin["workflow"],
         "recipe": origin["recipe"],
         "nodes": now[0]["nodes"],
+        **({"sound": origin["sound"]} if isinstance(origin.get("sound"), dict) else {}),
         **({"fingerprints": dict(origin["fingerprints"])} if isinstance(origin.get("fingerprints"), dict) else {}),
     }
 
@@ -2016,7 +2029,8 @@ def redo(
             if identifier in made:
                 job = next(job for job in one["jobs"] if job["item"] == identifier)
                 out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], **_files_of(made[identifier]),
-                            "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])})})
+                            "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])}),
+                            **recipes.sound_fields(job, extra["version"])})  # a sound drawn again says its new seed and words, not those of the one it replaces
             else:
                 out.append(_kept(root, base["folder"], old, kept_folder, document["family"]))
         return out

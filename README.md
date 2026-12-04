@@ -346,6 +346,101 @@ the same MP3 written twice, in two processes, was identical byte for byte here,
 but another libsndfile may encode other bytes for the same sound, so do not
 compare copies across machines.
 
+## Generating sounds with ComfyUI
+
+The recipes that draw pictures can ask ComfyUI for sounds too. A recipe is a
+recipe of sounds when its workflow saves sounds (the two below do). Only then
+are these fields read and checked, on the recipe or on one subject (the subject
+wins); on a recipe of pictures the same names are the project's own and are
+left alone. All of them are optional:
+
+| Field | What it says |
+|---|---|
+| `genre` | `music`, `effect`, `voice` or `ambience` |
+| `duration` | the length in seconds that is asked of the generator and expected of the sound (up to 1000) |
+| `loop` | true when the sound is made to loop |
+| `loudness` | the target in LUFS (from -70 to 0) |
+| `series` | a whole number N: the variants of a subject are then a series of N that are approved together (a game plays one of them at random), instead of alternatives of which one is approved. It is recorded now; approving and exporting series come later |
+
+A recipe on one of these workflows is written in version 2 of the recipe
+format. A recipe of pictures stays in version 1, and a recipe written before
+reads as ever. `series` needs the subject to have at least that many seeds, and
+a `duration` under one second is refused for music (ComfyUI makes at least one
+second; the effect workflow shapes a shorter sound with its timing node, and the
+file is then longer than asked, which the plan says). The words of a sound come from the recipe alone (its subject, and its
+style if it names one): the rules that add words to the prompts of pictures
+(such as "plain background") are not looked at for sounds.
+
+The workflows come with the plugin and are linked by the titles of their nodes,
+like the picture ones (see `plugin/keepcool/recipes.py`):
+
+- `music`: ACE-Step 1.5, with the native nodes of ComfyUI. It needs
+  `acestep_v1.5_xl_sft_bf16.safetensors` (the turbo one is
+  `acestep_v1.5_xl_turbo_bf16.safetensors`) in `models/diffusion_models`,
+  `ace_1.5_vae.safetensors` in `models/vae`, and
+  `qwen_0.6b_ace15.safetensors` and `qwen_4b_ace15.safetensors` in
+  `models/text_encoders`. Besides the fields above, its `parameters` are
+  `bpm`, `key` (one of the keys of the encoder, such as "D minor"), `time_signature` (2, 3, 4 or 6), `lyrics`
+  ("[Instrumental]" for none), `language`, `steps`, `cfg`, and `variant`:
+  `sft` (slow, the best) or `turbo` (8 steps, no guidance, unless the recipe
+  says its own). The prompt of the subject is what the music is asked for (its
+  "tags").
+- `sound-effect`: Stable Audio Open 1.0. It needs
+  `stable-audio-open-1.0.safetensors` in `models/checkpoints` and
+  `t5_base.safetensors` in `models/text_encoders`. Its licence has to be
+  accepted by you on the page of the model, so KeepCool does not download it:
+  it uses the model only if the server has it, and otherwise says which file is
+  missing and where it goes. Besides `steps`, `cfg`, `sampler` and
+  `scheduler`, `checkpoint` names the file.
+
+Music:
+
+```json
+{"format": "keepcool/recipe", "version": 2,
+ "family": "tunes", "workflow": "music", "genre": "music", "duration": 60, "loop": true, "loudness": -16,
+ "parameters": {"bpm": 96, "key": "A minor", "time_signature": 4, "lyrics": "[Instrumental]", "variant": "sft"},
+ "subjects": [{"name": "calm town", "prompt": "calm village theme, soft piano, strings"},
+              {"name": "fight", "prompt": "fast drums, tense strings", "duration": 45, "loop": false}],
+ "seeds": [11, 12, 13]}
+```
+
+Sound effects:
+
+```json
+{"format": "keepcool/recipe", "version": 2,
+ "family": "doors", "workflow": "sound-effect", "genre": "effect", "duration": 2, "loudness": -18, "series": 3,
+ "parameters": {"checkpoint": "stable-audio-open-1.0.safetensors", "steps": 50},
+ "subjects": [{"name": "wooden door", "prompt": "a wooden door closing", "negative": "music, voices"}],
+ "seeds": {"from": 1, "count": 3}}
+```
+
+Everything else is as for pictures: `recipe check`, `generate plan`, a yes for
+the number of sounds, `generate run`, `generate redo`. ComfyUI saves each sound
+as FLAC (lossless is what the measures read), KeepCool fetches the "audio" of
+the outputs of the job, with the same care as pictures (known extensions only:
+.flac, .wav, .ogg, .opus, .mp3; the content must be what the extension says;
+never over a file that is there; a size limit), and the round shows them on the
+page like any other sound.
+
+Each sound in `round.json` says what the recipe says of it, and where it came
+from:
+
+```json
+{"id": "calm-town-11", "type": "audio", "file": "images/calm-town-11.flac",
+ "sound": {"genre": "music", "duration": 60, "loop": true, "loudness": -16},
+ "provenance": {"version": 1, "generator": "comfyui", "workflow": {"name": "music", "sha256": "..."},
+                "models": [{"file": "acestep_v1.5_xl_sft_bf16.safetensors", "sha256": "..."}],
+                "parameters": {"bpm": 96, "key": "A minor", "duration": 60}, "seed": 11,
+                "prompt": "calm village theme, soft piano, strings", "comfyui": "0.4.2"},
+ "origin": {"...": "the seed, the words, the recipe and the workflow, as for a picture"}}
+```
+
+The seed of each variant is written (in the origin and the provenance), so a
+sound is made again the same way: `generate redo` takes the words and the seed
+from the origin. A project that writes its own sounds into a folder can say the
+same `sound` (and a `provenance`) on the items of its `sources.json`; they are
+checked and go into the round as they are.
+
 ## What is where
 
 | Place | What it holds | In git |

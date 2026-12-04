@@ -143,7 +143,7 @@ class Case(unittest.TestCase):
 class StarterWorkflows(Case):
     def test_they_come_with_the_plugin_and_are_listed_as_such(self) -> None:
         listed = recipes.listing(self.project)["workflows"]
-        self.assertEqual(sorted((each["name"], each["source"]) for each in listed), [("retouch", "plugin"), ("text-to-image", "plugin")])
+        self.assertEqual(sorted((each["name"], each["source"]) for each in listed), [("music", "plugin"), ("retouch", "plugin"), ("sound-effect", "plugin"), ("text-to-image", "plugin")])
 
     def test_each_node_is_a_class_of_comfyui_with_its_inputs_and_wires_of_the_right_type(self) -> None:
         for name in ("text-to-image", "retouch"):
@@ -295,7 +295,7 @@ class Jobs(Case):
         node(own, "sampler")["inputs"]["steps"] = 99
         path = self.workflow("text-to-image", own)
         self.assertEqual(self.plan()[0]["workflow"]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
-        self.assertEqual([(each["name"], each["source"]) for each in recipes.listing(self.project)["workflows"]], [("text-to-image", "project"), ("retouch", "plugin")])
+        self.assertEqual([(each["name"], each["source"]) for each in recipes.listing(self.project)["workflows"]], [("text-to-image", "project"), ("music", "plugin"), ("retouch", "plugin"), ("sound-effect", "plugin")])
 
     def test_seeds_may_be_a_range_and_a_subject_may_have_its_own(self) -> None:
         self.style()
@@ -871,7 +871,7 @@ class BadFiles(Case):
 
     def test_a_workflow_that_is_not_there_names_those_that_are(self) -> None:
         self.workflow("mine", bundled("text-to-image"))
-        with self.refused('no workflow called "nope"', "mine, retouch, text-to-image"):
+        with self.refused('no workflow called "nope"', "mine, music, retouch, sound-effect, text-to-image"):
             recipes.load_workflow(self.project, "nope")
 
     def test_a_workflow_file_that_cannot_be_used_is_told_in_words(self) -> None:
@@ -1093,7 +1093,7 @@ class CommandLine(Case):
     def test_the_door_knows_the_command(self) -> None:
         done = subprocess.run([sys.executable, str(DOOR), "recipe", "list", "--project", str(self.project)], capture_output=True, text=True, timeout=60, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([each["name"] for each in json.loads(done.stdout)["workflows"]], ["retouch", "text-to-image"])
+        self.assertEqual([each["name"] for each in json.loads(done.stdout)["workflows"]], ["music", "retouch", "sound-effect", "text-to-image"])
 
 
 class ItemIds(unittest.TestCase):

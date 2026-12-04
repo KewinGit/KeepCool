@@ -19,7 +19,7 @@ export class Sound {
       if (!response.ok) throw new Error(String(response.status));
       return response.arrayBuffer();
     }).then((bytes) => {
-      const kind = { wav: 'audio/wav', ogg: 'audio/ogg', mp3: 'audio/mpeg' }[this.item.file.split('.').pop().toLowerCase()];
+      const kind = { wav: 'audio/wav', flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/ogg', mp3: 'audio/mpeg' }[this.item.file.split('.').pop().toLowerCase()];
       this.audio.src = URL.createObjectURL(new Blob([bytes], { type: kind }));
       return bytes;
     }).catch((failure) => {

@@ -57,7 +57,7 @@ MOST_AFTER = 20000
 LONGEST_FRAME_MS = 60000
 
 PICTURES = frozenset({".png", ".gif", ".jpg", ".jpeg", ".webp"})
-SOUNDS = frozenset({".wav", ".ogg", ".mp3"})
+SOUNDS = frozenset({".wav", ".flac", ".ogg", ".opus", ".mp3"})
 
 _ID = re.compile(r"[rt]-[0-9]{3,}\Z")  # \Z and not $: $ would let a trailing newline through
 

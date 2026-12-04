@@ -130,7 +130,9 @@ TYPES = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".wav": "audio/wav",
+    ".flac": "audio/flac",
     ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
     ".mp3": "audio/mpeg",
 }
 

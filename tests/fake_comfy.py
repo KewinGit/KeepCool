@@ -20,10 +20,14 @@ It is made to be believed in what the client depends on, which was read from the
   with other content, and answers with the existing name if the content is the same. /queue and /history accept
   clear and delete, /free is recorded, /system_stats and /object_info have the real shape.
 - Preview nodes save their files with type "temp".
+- The saving nodes of sound (SaveAudio, SaveAudioMP3, SaveAudioOpus) write a file in the output folder and tell it under "audio" in the outputs
+  of the node, where the real /history has it, and not under "images". The loaders of sound models list the files of SOUND_MODELS (sound_models
+  on the instance); the checkpoints of Stable Audio are in models, which tests add the file to when they want the server to have it.
 
 Where it lies:
 
-- No node does real work: they are stubs, and what a Save node saves is a small picture. Only the node classes in NODES
+- No node does real work: they are stubs, and what a Save node saves is a small picture (a few bytes of a FLAC, an Opus or an MP3 file for sound, which
+  have their first bytes right and no audio in them). Only the node classes in NODES
   exist, with a smaller set of checks than the real validation (missing input, minimum, maximum, a value that is not in the
   list of choices, a link to a node that does not exist). Caching is by the node, its inputs and what feeds it.
 - No web socket, no /api/jobs, no partial execution, no limit to the history, no sensitive keys in the extra data, no
@@ -56,9 +60,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .pictures_for_tests import png
+from .pictures_for_tests import flac, opus, png
 
 MODELS = ["alpha.safetensors", "beta.safetensors"]
+
+#: The files of the models of sound that the fake has, by the kind of folder they are in, as the loaders of the real server list them.
+SOUND_MODELS = {
+    "diffusion_models": ["acestep_v1.5_xl_sft_bf16.safetensors", "acestep_v1.5_xl_turbo_bf16.safetensors"],
+    "vae": ["ace_1.5_vae.safetensors"],
+    "text_encoders": ["qwen_0.6b_ace15.safetensors", "qwen_4b_ace15.safetensors", "t5_base.safetensors"],
+}
+
+#: What the saving nodes of sound write: the extension, and the bytes that a file of that kind starts with.
+AUDIO_FILES = {"SaveAudio": ".flac", "SaveAudioMP3": ".mp3", "SaveAudioOpus": ".opus"}
 
 #: The node classes that exist: the inputs by name (a type, or "COMBO" with the name of the list of choices, with limits),
 #: the types of the outputs, and whether the node is an output node.
@@ -71,7 +85,37 @@ NODES: "dict[str, dict]" = {
     "SaveImage": {"required": {"images": ("IMAGE", {}), "filename_prefix": ("STRING", {})}, "outputs": [], "output_node": True, "category": "image"},
     "PreviewImage": {"required": {"images": ("IMAGE", {})}, "outputs": [], "output_node": True, "category": "image"},
     "Hold": {"required": {}, "outputs": [], "output_node": True, "category": "test"},
+    # The nodes of the workflows of sound, with the inputs that matter to KeepCool (the loaders, the numbers, the choices): the rest is as the real ones.
+    "UNETLoader": {"required": {"unet_name": ("COMBO", {"choices": "diffusion_models"}), "weight_dtype": ("COMBO", {"choices": ["default", "fp8_e4m3fn"]})}, "outputs": ["MODEL"], "output_node": False, "category": "advanced/loaders"},
+    "VAELoader": {"required": {"vae_name": ("COMBO", {"choices": "vae"})}, "outputs": ["VAE"], "output_node": False, "category": "loaders"},
+    "DualCLIPLoader": {"required": {"clip_name1": ("COMBO", {"choices": "text_encoders"}), "clip_name2": ("COMBO", {"choices": "text_encoders"}), "type": ("COMBO", {"choices": ["sdxl", "flux", "ace"]})}, "outputs": ["CLIP"], "output_node": False, "category": "advanced/loaders"},
+    "CLIPLoader": {"required": {"clip_name": ("COMBO", {"choices": "text_encoders"}), "type": ("COMBO", {"choices": ["stable_diffusion", "stable_audio", "ace"]})}, "outputs": ["CLIP"], "output_node": False, "category": "advanced/loaders"},
+    "CLIPTextEncode": {"required": {"text": ("STRING", {}), "clip": ("CLIP", {})}, "outputs": ["CONDITIONING"], "output_node": False, "category": "conditioning"},
+    "TextEncodeAceStepAudio1.5": {
+        "required": {"clip": ("CLIP", {}), "tags": ("STRING", {}), "lyrics": ("STRING", {}), "seed": ("INT", {"min": 0, "max": 2**64 - 1}), "bpm": ("INT", {"min": 10, "max": 300}), "duration": ("FLOAT", {"min": 0.0, "max": 2000.0}),
+                     "timesignature": ("COMBO", {"choices": ["2", "3", "4", "6"]}), "keyscale": ("COMBO", {"choices": [f"{root} {quality}" for quality in ("major", "minor") for root in ("C", "D", "E", "F", "G", "A", "B")]})},
+        "outputs": ["CONDITIONING"], "output_node": False, "category": "conditioning",
+    },
+    "ConditioningZeroOut": {"required": {"conditioning": ("CONDITIONING", {})}, "outputs": ["CONDITIONING"], "output_node": False, "category": "advanced/conditioning"},
+    "ConditioningStableAudio": {"required": {"positive": ("CONDITIONING", {}), "negative": ("CONDITIONING", {}), "seconds_start": ("FLOAT", {"min": 0.0, "max": 1000.0}), "seconds_total": ("FLOAT", {"min": 0.0, "max": 1000.0})}, "outputs": ["CONDITIONING", "CONDITIONING"], "output_node": False, "category": "conditioning"},
+    "EmptyAceStep1.5LatentAudio": {"required": {"seconds": ("FLOAT", {"min": 1.0, "max": 1000.0}), "batch_size": ("INT", {"min": 1, "max": 4096})}, "outputs": ["LATENT"], "output_node": False, "category": "latent/audio"},
+    "EmptyLatentAudio": {"required": {"seconds": ("FLOAT", {"min": 1.0, "max": 1000.0}), "batch_size": ("INT", {"min": 1, "max": 4096})}, "outputs": ["LATENT"], "output_node": False, "category": "latent/audio"},
+    "ModelSamplingAuraFlow": {"required": {"model": ("MODEL", {}), "shift": ("FLOAT", {"min": 0.0, "max": 100.0})}, "outputs": ["MODEL"], "output_node": False, "category": "advanced/model"},
+    "VAEDecodeAudio": {"required": {"samples": ("LATENT", {}), "vae": ("VAE", {})}, "outputs": ["AUDIO"], "output_node": False, "category": "latent/audio"},
+    "SaveAudio": {"required": {"audio": ("AUDIO", {}), "filename_prefix": ("STRING", {})}, "outputs": [], "output_node": True, "category": "audio"},
+    "SaveAudioMP3": {"required": {"audio": ("AUDIO", {}), "filename_prefix": ("STRING", {})}, "outputs": [], "output_node": True, "category": "audio"},
+    "SaveAudioOpus": {"required": {"audio": ("AUDIO", {}), "filename_prefix": ("STRING", {})}, "outputs": [], "output_node": True, "category": "audio"},
 }
+
+#: What the sampler takes besides what the first tests needed. Each is checked when it is in a workflow and left out of the answers otherwise, so that the workflows of
+#: the earlier tests, which do not have them, stay valid; the workflows of sound have all of them.
+KSAMPLER_CHOICES = {
+    "sampler_name": ("COMBO", {"choices": ["euler", "dpmpp_2m", "dpmpp_3m_sde_gpu"]}),
+    "scheduler": ("COMBO", {"choices": ["simple", "karras", "exponential", "normal"]}),
+    "cfg": ("FLOAT", {"min": 0.0, "max": 100.0}),
+    "denoise": ("FLOAT", {"min": 0.0, "max": 1.0}),
+}
+NODES["KSampler"]["optional"] = KSAMPLER_CHOICES
 
 OOM_TYPE = "torch.OutOfMemoryError"
 
@@ -105,6 +149,7 @@ class FakeComfy:
         self.combo_style = "list"
         self.gate = threading.Event()
         self.models = list(MODELS)
+        self.sound_models: "dict[str, list[str]]" = {name: list(files) for name, files in SOUND_MODELS.items()}
         self.files: "dict[tuple[str, str, str], bytes]" = {}
         self.requests: "list[tuple[str, str]]" = []
         self.interrupts: "list[Any]" = []
@@ -192,6 +237,8 @@ class FakeComfy:
             return list(self.models)
         if choices == "inputs":
             return sorted(name for (place, _, name) in self.files if place == "input")
+        if isinstance(choices, str):
+            return list(self.sound_models[choices])
         return list(choices)
 
     def _validate(self, prompt: Any) -> "tuple[bool, Any, list[str], dict]":
@@ -229,9 +276,10 @@ class FakeComfy:
             return checked[node_id]
         node = prompt[node_id]
         errors, valid = [], True
-        for name, (kind, spec) in NODES[node["class_type"]]["required"].items():
+        wanted = list(NODES[node["class_type"]]["required"].items()) + [(name, each) for name, each in NODES[node["class_type"]].get("optional", {}).items() if name in node["inputs"]]
+        for name, (kind, spec) in wanted:
             info = [kind, spec]
-            if name not in node["inputs"]:
+            if name not in node["inputs"]:  # only a required input can be missing: the optional ones are in wanted when they are there
                 errors.append({"type": "required_input_missing", "message": "Required input is missing", "details": name, "extra_info": {"input_name": name}})
                 continue
             value = node["inputs"][name]
@@ -385,6 +433,8 @@ class FakeComfy:
 
     def _run(self, kind: str, node: dict, job: str) -> "dict | None":
         """What a node does: the Save and Preview nodes put a small picture in the files and say so, as the real ones do."""
+        if kind in AUDIO_FILES:
+            return self._save_audio(kind, node)
         if kind not in ("SaveImage", "PreviewImage"):
             return None
         with self.lock:
@@ -397,6 +447,18 @@ class FakeComfy:
             self.files[(place, subfolder, name)] = png(bytes([(counter * 40) % 256, 80, 160, 255]))
             return {"images": [{"filename": name, "subfolder": subfolder, "type": place}]}
 
+    def _save_audio(self, kind: str, node: dict) -> dict:
+        """What a saving node of sound does: a file in the output folder, named from the prefix and a counter as the real one does, and its entry under
+        "audio" in the outputs of the node, which is where a sound is told in /history (a picture is under "images")."""
+        extension = AUDIO_FILES[kind]
+        with self.lock:
+            subfolder, base = posixpath.split(str(node["inputs"].get("filename_prefix", "ComfyUI")))
+            counter = len([name for (place, folder, name) in self.files if place == "output" and folder == subfolder and name.startswith(base + "_")]) + 1
+            name = f"{base}_{counter:05}_{extension}"
+            content = flac() if extension == ".flac" else opus() if extension == ".opus" else b"ID3\x04\0\0\0\0\0\0" + bytes(64)
+            self.files[("output", subfolder, name)] = content
+            return {"audio": [{"filename": name, "subfolder": subfolder, "type": "output"}]}
+
     # ---- the answers
 
     def _queue_body(self) -> dict:
@@ -405,14 +467,18 @@ class FakeComfy:
 
     def _node_info(self, name: str) -> dict:
         kind = NODES[name]
-        required = {}
-        for field_name, (type_name, spec) in kind["required"].items():
-            if type_name == "COMBO":
-                choices = self._choices(spec)
-                required[field_name] = [choices] if self.combo_style == "list" else ["COMBO", {"options": choices}]
-            else:
-                required[field_name] = [type_name, {k: v for k, v in spec.items()}]
-        return {"input": {"required": required}, "input_order": {"required": list(required)}, "is_input_list": False, "output": kind["outputs"], "output_is_list": [False] * len(kind["outputs"]),
+        sections: "dict[str, dict]" = {}
+        for section in ("required", "optional"):
+            found = {}
+            for field_name, (type_name, spec) in kind.get(section, {}).items():
+                if type_name == "COMBO":
+                    choices = self._choices(spec)
+                    found[field_name] = [choices] if self.combo_style == "list" else ["COMBO", {"options": choices}]
+                else:
+                    found[field_name] = [type_name, {k: v for k, v in spec.items()}]
+            if found or section == "required":
+                sections[section] = found
+        return {"input": sections, "input_order": {section: list(found) for section, found in sections.items()}, "is_input_list": False, "output": kind["outputs"], "output_is_list": [False] * len(kind["outputs"]),
                 "output_name": kind["outputs"], "name": name, "display_name": name, "description": "", "python_module": "nodes", "category": kind["category"], "output_node": kind["output_node"]}
 
     def _system_stats(self) -> dict:

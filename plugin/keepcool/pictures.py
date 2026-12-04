@@ -59,7 +59,7 @@ class Picture:
 
 
 def kind_of(start: bytes) -> "str | None":
-    """What a file is, from its first bytes: png, gif, jpeg, webp, svg, wav, ogg, mp3, or None.
+    """What a file is, from its first bytes: png, gif, jpeg, webp, svg, wav, flac, ogg (Vorbis, Opus), mp3, or None.
 
     Sixteen bytes tell everything but a drawing, which needs a look at the first 2100 or so."""
     if start.startswith(PNG):
@@ -72,6 +72,8 @@ def kind_of(start: bytes) -> "str | None":
         return "webp"
     if start[:4] == b"RIFF" and start[8:12] == b"WAVE":
         return "wav"
+    if start.startswith(b"fLaC"):
+        return "flac"
     if start.startswith(b"OggS"):
         return "ogg"
     if start.startswith(b"ID3") or _mp3_frame(start):

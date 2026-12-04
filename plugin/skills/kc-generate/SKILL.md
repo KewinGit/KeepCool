@@ -28,6 +28,10 @@ keepcool/recipes/potions.json
 
 The workflow `text-to-image` comes with the plugin; `retouch` too. Words in English draw best. Never invent the file name of a checkpoint: take it from `models list` (if that is empty, `models starter` and `models add --starter KEY` put a model in the list of the project, and it finds one that is on the disk already). The names of the subjects are what the person reads in the pages: write them in their language, and the prompts in English. A style or a subject may differ from the recipe (the narrowest wins), and the active rules of the project add their words to the prompts by themselves.
 
+## When the recipe makes sounds
+
+A recipe whose workflow saves sounds is a recipe of sounds, which may say what kind of sound it makes: `"genre"` (`music`, `effect`, `voice` or `ambience`), `"duration"` in seconds, `"loop"` (true or false), `"loudness"` in LUFS and `"series"` (a whole number: that many variants of a subject are approved together), on the recipe or on a subject (on a recipe of pictures those names are the project's own), in version 2 of the recipe format; a series needs at least that many seeds. Its workflow is `music` (ACE-Step 1.5; `parameters`: `bpm`, `key`, `time_signature`, `lyrics`, `language`, `variant` `sft` or `turbo`) or `sound-effect` (Stable Audio Open). The plan and the run are the same as for pictures; the rules that add words to prompts are not used for sounds. If `recipe check` says that a model file is missing, say which file and which folder of the models folder of ComfyUI it goes in; for Stable Audio Open the person accepts the licence on its page and puts the file there themselves, and nothing downloads it. The README, section "Generating sounds with ComfyUI", has the models and an example of each.
+
 ## Drawing
 
 1. Check the recipe: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" recipe check <recipe>`. Exit code 1 lists everything wrong; fix it (it is the files of the project) or tell the person, and do not go on with problems.

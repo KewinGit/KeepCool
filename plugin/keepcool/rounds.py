@@ -14,7 +14,9 @@ there is. One item:
     {"subject": "knight-walk", "sheet": {"file": "walk.png", "columns": 6, "rows": 1}, "ms": 80}
 
 with, if wanted, an "id", a "title" to show, "ms" (one number, or one per frame) for a sheet, and any
-field of the project's own, which is kept. Next to the items, "sequences" says which of them are also seen
+field of the project's own, which is kept. A sound may say what it is, `"sound": {"genre": "music", "duration": 30, "loop": true,
+"loudness": -16, "series": 3}` (only the fields that are known; see formats.sound_problems), and where it came from, under "provenance"
+(formats.provenance_problems); both are checked, and both go into round.json as they are. A sound made by a recipe has them from the recipe. Next to the items, "sequences" says which of them are also seen
 one after the other, named by their id:
 
     "sequences": [{"title": "Combo", "items": ["slash", "backslash", "uppercut"]}]
@@ -101,7 +103,9 @@ FILES = {
     ".webp": ("webp", "image"),
     ".svg": ("svg", "image"),
     ".wav": ("wav", "audio"),
+    ".flac": ("flac", "audio"),
     ".ogg": ("ogg", "audio"),
+    ".opus": ("ogg", "audio"),  # Opus lives in an Ogg container, and its first bytes say Ogg
     ".mp3": ("mp3", "audio"),
 }
 
@@ -314,6 +318,11 @@ def _entry(folder: Path, entry: dict) -> Item:
         item.sheet = _sheet(folder, entry["sheet"], entry.get("ms", DEFAULT_MS))
         first = item.sheet["file"]
     item.subject = (entry.get("subject") or _TRY.sub("", first.stem) or first.stem).strip()
+    for name, problems_of in (("sound", formats.sound_problems), ("provenance", formats.provenance_problems)):
+        if name in entry and item.type == "audio":  # what a sound says of itself, and where it came from: the rules read the first, so it is looked at here; on a picture it is the project's own field
+            found = problems_of(entry[name], f'"{name}"')
+            if found:
+                raise RoundError("; ".join(found))
     if "parts" in entry:
         if item.file is not None and item.file.suffix.lower() != ".gif":
             raise RoundError('"parts" goes with an animation, and this item is not an animation')

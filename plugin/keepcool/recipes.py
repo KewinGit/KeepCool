@@ -49,6 +49,22 @@ with SetLatentNoiseMask, rather than encoding with VAEEncodeForInpaint: that nod
 picture is left there and only a denoise of 1 makes sense, while a retouch wants denoise to say how far the part may move from what it
 was. The same reason is written in the workflow itself, in the note of the node (_meta.note, which ComfyUI ignores).
 
+Sounds: a recipe makes sounds when its workflow saves them (saves_sounds(): a SaveAudio, SaveAudioMP3 or SaveAudioOpus node), and only then are its
+"genre", "duration", "loop", "loudness" and "series" (on the recipe or on a subject, the subject winning; see formats.sound_problems) and its musical
+parameters read; on a recipe of pictures the same names are the project's own. The workflow is one of audio: "music" (ACE-Step 1.5) or "sound-effect"
+(Stable Audio Open), or one of the project's own. The roles are the same titles, with these differences:
+
+- prompt: the text (text, or tags, which is what the encoder of music takes) and, in the music workflow, the settings of that encoder: lyrics, bpm, key
+  (keyscale), time_signature (timesignature), language, the seed and the duration. The parameter "variant" ("sft" or "turbo") chooses the model file of
+  the node with an input unet_name, and the turbo one comes with the steps, the guidance and the top_p that it needs unless the recipe says its own.
+- negative: only if the workflow has such a node (the music workflow has none: its negative is the encoder zeroed out). With no node, an empty negative is fine.
+- latent: seconds, from the duration; and timing, if the workflow has such a node (Stable Audio), takes the duration as seconds_total.
+- The words of a sound come from the recipe and its subject (and the style, if the recipe names one) and from nothing else: the rules that add words to
+  prompts are written for pictures ("plain background"), and are not looked at for a sound, so none of them can end up in the tags of a piece of music.
+
+A job of a sound carries "sound" (what the recipe says), and provenance_of() says where the sound came from, in the shape that formats.provenance_problems
+checks; both go into the item of the round (generate.py).
+
 Standard library only.
 """
 
@@ -86,9 +102,51 @@ _TARGETS = {
     "mask": ("mask", ("image",)),
 }
 
+#: The musical parameters of a recipe of sounds (formats.SOUND_PARAMETERS), by the settings of the encoder of music, which is the node titled "prompt" in the
+#: workflow "music": its text is the "tags" the music is asked for. They are used only in a recipe whose workflow saves sounds, and when not linked under "nodes".
+_MUSIC_TARGETS = {
+    "bpm": ("prompt", ("bpm",)),
+    "key": ("prompt", ("keyscale",)),
+    "time_signature": ("prompt", ("timesignature",)),
+    "lyrics": ("prompt", ("lyrics",)),
+    "language": ("prompt", ("language",)),
+}
+
+#: The nodes that save a sound: a recipe whose workflow has one of them makes sounds, whatever else it says. The least a latent of sound may last, in seconds (ComfyUI refuses less).
+SAVES_SOUND = ("SaveAudio", "SaveAudioMP3", "SaveAudioOpus")
+LEAST_LATENT_SECONDS = 1.0
+
+
+def saves_sounds(workflow: dict) -> bool:
+    """Whether a workflow saves sounds: it has a node that saves audio. This, and not what the recipe says, decides whether a recipe makes sounds."""
+    return any(isinstance(node, dict) and node.get("class_type") in SAVES_SOUND for node in workflow.values())
+
+#: The model files of the two variants of the music model (the parameter "variant"), and what the fast one needs that the slow one does not: few
+#: steps, no guidance, and a narrower choice of the next sound. A recipe that says its own steps or cfg keeps them.
+VARIANT_FILES = {"sft": "acestep_v1.5_xl_sft_bf16.safetensors", "turbo": "acestep_v1.5_xl_turbo_bf16.safetensors"}
+TURBO_PARAMETERS = {"steps": 8, "cfg": 1.0}
+TURBO_TOP_P = 0.9
+
+#: Where a model file goes, inside the models folder of ComfyUI, by the node that loads it and the input that names it; said when the server lacks it.
+MODEL_FOLDERS = {
+    ("CheckpointLoaderSimple", "ckpt_name"): "checkpoints",
+    ("UNETLoader", "unet_name"): "diffusion_models",
+    ("VAELoader", "vae_name"): "vae",
+    ("DualCLIPLoader", "clip_name1"): "text_encoders",
+    ("DualCLIPLoader", "clip_name2"): "text_encoders",
+    ("CLIPLoader", "clip_name"): "text_encoders",
+    ("LoraLoader", "lora_name"): "loras",
+}
+
+#: Model files that the person has to get for themselves, because a licence must be accepted on the page of the model first: KeepCool never downloads them.
+ACCEPT_FIRST = {"stable-audio-open-1.0.safetensors": "Stable Audio Open 1.0, whose licence you accept on its page at Hugging Face before you download the file; KeepCool does not download it"}
+
 #: The inputs of a node that name a file of models, and the ones that name a sampler or a scheduler, for the server to confirm.
 _MODEL_INPUT = re.compile(r"(?:ckpt|lora|vae|unet|clip|control_net|style_model|gligen|unclip|diffusion_model|upscale_model)_name[0-9]*\Z")
 _CHOICE_INPUTS = ("sampler_name", "scheduler")
+
+#: The inputs that KeepCool fills with numbers, which the server is asked the limits of (see _server_problems).
+_FILLED_NUMBERS = ("seconds", "seconds_total", "duration", "bpm", "steps", "cfg", "width", "height", "denoise")
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 _SHOWN = 10
@@ -348,12 +406,41 @@ class _Setting:
     linked: bool = False
 
 
-def _settings(job: dict, titles: "dict[str, list[str]]") -> "list[_Setting]":
+def _holder(filled: dict, titles: "dict[str, list[str]]", title: str) -> "dict | None":
+    """The inputs of the one node with this title, or None if there is none or more than one (which fill() tells where it matters)."""
+    ids = titles.get(title, [])
+    return filled[ids[0]]["inputs"] if len(ids) == 1 else None
+
+
+def _settings(job: dict, titles: "dict[str, list[str]]", filled: "dict | None" = None) -> "list[_Setting]":
     nodes = job.get("nodes") or {}
     parameters = job["parameters"]
-    found = [_Setting("prompt", job["prompt"], "prompt", ("text", "text_g")), _Setting("negative", job["negative"], "negative", ("text", "text_g")), _Setting("seed", job["seed"], "sampler", ("seed", "noise_seed"))]
+    sound = job.get("sound") if isinstance(job.get("sound"), dict) else None  # {} is a sound with nothing said of it
+    found = [_Setting("prompt", job["prompt"], "prompt", ("text", "text_g"))]
+    if sound is None or "negative" in titles or job["negative"].strip():  # a workflow of sounds may have no negative text at all: it zeroes the conditioning out
+        found.append(_Setting("negative", job["negative"], "negative", ("text", "text_g")))
+    found.append(_Setting("seed", job["seed"], "sampler", ("seed", "noise_seed")))
     for name, value in parameters.items():
-        found.append(_Setting(name, value, *_TARGETS.get(name, (None, ()))))
+        if sound is not None and name not in nodes and name == "variant":
+            found.append(_Setting(name, VARIANT_FILES[value], None, ("unet_name",)))
+        elif sound is not None and name not in nodes and name == "time_signature":
+            found.append(_Setting(name, str(value), *_MUSIC_TARGETS[name]))  # the node takes it as a text
+        elif sound is not None and name not in nodes and name in _MUSIC_TARGETS:
+            found.append(_Setting(name, value, *_MUSIC_TARGETS[name]))
+        else:
+            found.append(_Setting(name, value, *_TARGETS.get(name, (None, ()))))
+    if sound is not None and filled is not None:
+        encoder = _holder(filled, titles, "prompt")
+        if "duration" in sound:
+            found.append(_Setting("duration", max(sound["duration"], LEAST_LATENT_SECONDS), "latent", ("seconds",)))  # the shaping (timing) gets the true length
+            for role, input_name in (("timing", "seconds_total"), ("prompt", "duration")):  # the places that must say the same length as the latent
+                holder = _holder(filled, titles, role)
+                if holder is not None and input_name in holder:
+                    found.append(_Setting(f"duration of {role}", sound["duration"], role, (input_name,)))
+        if encoder is not None and "seed" in encoder:  # the encoder of music has a seed of its own, for the codes it makes
+            found.append(_Setting("seed of prompt", job["seed"], "prompt", ("seed",)))
+        if parameters.get("variant") == "turbo" and "variant" not in nodes and encoder is not None and "top_p" in encoder and "top_p" not in nodes:
+            found.append(_Setting("top_p", TURBO_TOP_P, "prompt", ("top_p",)))
     if "width" in parameters or "height" in parameters or "latent" in titles:
         found.append(_Setting("batch_size", 1, "latent", ("batch_size",)))
     found.append(_Setting("filename_prefix", f"keepcool-{job['item']}", "save", ("filename_prefix",)))
@@ -373,7 +460,7 @@ def fill(workflow: dict, job: dict) -> dict:
     _check_job(job)
     filled = copy.deepcopy(workflow)
     titles = _titles(filled)
-    settings = _settings(job, titles)
+    settings = _settings(job, titles, filled)
     problems: "list[str]" = []
     for role in ("image", "mask"):
         if role in titles and role not in job["parameters"]:
@@ -393,13 +480,13 @@ def fill(workflow: dict, job: dict) -> dict:
 
 def _put(filled: dict, titles: "dict[str, list[str]]", setting: _Setting, needs: "dict[str, list[str]]") -> "str | None":
     """Puts one value where it goes; the problem, in words, if it cannot go."""
-    if setting.role is None and setting.name == "checkpoint":
-        ids = [node_id for node_id, node in filled.items() if "ckpt_name" in node["inputs"]]
+    if setting.role is None and setting.name in ("checkpoint", "variant"):
+        ids = [node_id for node_id, node in filled.items() if setting.inputs[0] in node["inputs"]]
         if len(ids) != 1:
             return (
-                "the workflow has no node with an input ckpt_name, so the checkpoint has no place; link another node under \"nodes\""
+                f'the workflow has no node with an input {setting.inputs[0]}, so the {setting.name} has no place; link another node under "nodes"'
                 if not ids
-                else f'the workflow has {len(ids)} nodes with an input ckpt_name ({", ".join(_describe(filled, each) for each in ids)}): say which one takes "checkpoint" under "nodes"'
+                else f'the workflow has {len(ids)} nodes with an input {setting.inputs[0]} ({", ".join(_describe(filled, each) for each in ids)}): say which one takes "{setting.name}" under "nodes"'
             )
         node_id = ids[0]
     elif setting.role is None:
@@ -413,8 +500,8 @@ def _put(filled: dict, titles: "dict[str, list[str]]", setting: _Setting, needs:
     inputs = filled[node_id]["inputs"]
     wanted = " or ".join(formats._show(name) for name in setting.inputs)
     if setting.name in ("prompt", "negative") and not setting.linked:
-        names = ["text"] if "text" in inputs else ["text_g", "text_l"] if "text_g" in inputs and "text_l" in inputs else []  # the SDXL encoder has two
-        wanted = '"text" or both "text_g" and "text_l"'
+        names = ["text"] if "text" in inputs else ["tags"] if "tags" in inputs else ["text_g", "text_l"] if "text_g" in inputs and "text_l" in inputs else []  # the SDXL encoder has two, the encoder of music has tags
+        wanted = '"text" or both "text_g" and "text_l" (or "tags", for music)'
     else:
         names = [name for name in setting.inputs if name in inputs][:1]  # the first of the names it may have: seed, or else noise_seed
     if not names:
@@ -612,6 +699,7 @@ def _differences(job: dict, origin: Any) -> "list[str]":
         ("workflow", job["workflow"]["sha256"], before.get("sha256") if isinstance(before, dict) else None),
         ("models", sorted(job["models"]), sorted(origin["models"]) if isinstance(origin.get("models"), list) else None),
         ("parameters", job["parameters"], origin.get("parameters")),
+        ("sound", job.get("sound"), origin.get("sound")),
     )
     return [name for name, now, then in pairs if now != then]
 
@@ -634,7 +722,11 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
         if found:
             raise RecipeError("; ".join(found) + ".")
         parameters.update(layer[1])
-    holding = rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"])
+    sound = _sound_of(work, subject, parameters, seeds) if work.workflow is not None and saves_sounds(work.workflow) else None  # decided by the workflow
+    if sound is not None and parameters.get("variant") == "turbo" and "variant" not in nodes:
+        for name, value in TURBO_PARAMETERS.items():
+            parameters.setdefault(name, value)
+    holding = [] if sound is not None else rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"])  # the rules are for pictures: see the top of this file
     prompt, given = build_words(style["prompt"] if style else None, subject["prompt"], holding, "prompt")
     negative, given_negative = build_words(style.get("negative") if style else None, subject.get("negative", ""), holding, "negative")
     by_rule: "dict[str, dict]" = {}
@@ -661,6 +753,7 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
                 "workflow": {"name": work.workflow_info["name"], "sha256": work.workflow_info["sha256"]} if work.workflow_info else None,
                 "recipe": {"name": work.name, "sha256": work.sha},
                 "nodes": copy.deepcopy(nodes),
+                **({"sound": copy.deepcopy(sound)} if sound is not None else {}),
             }
         )
     if work.workflow is not None:
@@ -672,6 +765,29 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
         for job in jobs:
             job["models"] = list(models)
     return jobs
+
+
+def _sound_of(work: "_Work", subject: dict, parameters: dict, seeds: "list[int]") -> dict:
+    """What a subject of a recipe of sounds says of its sound (the subject over the recipe), checked; RecipeError for what cannot be made.
+
+    The fields are read only here, because on a recipe of pictures the same names are the project's own."""
+    document = work.document
+    sound = {name: value for source in (document, subject) for name, value in formats._sound_fields(source).items()}
+    nodes = document.get("nodes", {})
+    problems = formats.sound_problems(sound, "the sound") + formats.sound_parameter_problems(parameters, nodes, "parameters")
+    if not problems:
+        if "series" in sound and len(seeds) < sound["series"]:
+            problems.append(f'"series" is {sound["series"]} and the subject has {len(seeds)} variant{"" if len(seeds) == 1 else "s"} (seeds): a series needs at least as many variants as it says, so give the subject more seeds')
+        short = "duration" in sound and sound["duration"] < LEAST_LATENT_SECONDS
+        if short and not any(node.get("_meta", {}).get("title") == "timing" for node in work.workflow.values() if isinstance(node, dict) and isinstance(node.get("_meta"), dict)):
+            problems.append(f'"duration" is {sound["duration"]} s, and this workflow cannot make a sound shorter than {LEAST_LATENT_SECONDS:g} s (the workflow sound-effect shapes a short one, with its timing node)')
+        elif short:
+            note = f'subject "{subject["name"]}": ComfyUI makes at least {LEAST_LATENT_SECONDS:g} s, so the file will be longer than the {sound["duration"]} s asked; the sound is shaped to {sound["duration"]} s'
+            if note not in work.notes:
+                work.notes.append(note)
+    if problems:
+        raise RecipeError("; ".join(problems) + ".")
+    return sound
 
 
 def _more_pictures(filled: dict, name: str) -> "list[str]":
@@ -811,9 +927,41 @@ def origin_of(job: dict) -> dict:
     if job["style"]:
         origin["style"] = job["style"]
     origin.update(prompt=job["prompt"], negative=job["negative"], rules=job["rules"], parameters=job["parameters"], models=job["models"], workflow=job["workflow"], recipe=job["recipe"])
+    if isinstance(job.get("sound"), dict):
+        origin["sound"] = copy.deepcopy(job["sound"])  # a sound drawn again is the same kind of sound
     if job.get("fingerprints"):
         origin["fingerprints"] = dict(job["fingerprints"])  # the SHA-256 of each model file that was used, for those whose file was known
     return origin
+
+
+def provenance_of(job: dict, version: "str | None" = None) -> dict:
+    """Where a sound that a job made came from, in the shape of formats.provenance_problems: the generator, the workflow, the model files it loaded (each with
+    its SHA-256 where it was known), the parameters it was given (the duration included), the seed, and the words. version is that of ComfyUI, if known."""
+    prints = job.get("fingerprints") or {}
+    parameters = copy.deepcopy(job["parameters"])
+    if isinstance(job.get("sound"), dict) and "duration" in job["sound"]:
+        parameters["duration"] = job["sound"]["duration"]
+    provenance: dict = {
+        "version": formats.PROVENANCE_VERSION,
+        "generator": "comfyui",
+        "workflow": dict(job["workflow"]),
+        "models": [{"file": name, **({"sha256": prints[name]} if isinstance(prints.get(name), str) else {})} for name in job["models"]],
+        "parameters": parameters,
+        "seed": job["seed"],
+        "prompt": job["prompt"],
+    }
+    if job["negative"]:
+        provenance["negative"] = job["negative"]
+    if version:
+        provenance["comfyui"] = version
+    return provenance
+
+
+def sound_fields(job: dict, version: "str | None" = None) -> dict:
+    """What the item of a round says of a sound that a job made, besides its origin: {"sound", "provenance"}; nothing for a job of pictures."""
+    if not isinstance(job.get("sound"), dict):
+        return {}
+    return {"sound": copy.deepcopy(job["sound"]), "provenance": provenance_of(job, version)}
 
 
 def again_jobs(project: "str | Path", recipe: str, origins: "list[dict]") -> "list[tuple[dict | None, str | None]]":
@@ -846,6 +994,8 @@ def again_jobs(project: "str | Path", recipe: str, origins: "list[dict]") -> "li
             answers.append((None, f'the style "{origin["style"]}" is not there any more'))
             continue
         job = copy.deepcopy(next((each for each in jobs if each["seed"] == seed), jobs[0]))
+        if isinstance(origin.get("sound"), dict):
+            job["sound"] = copy.deepcopy(origin["sound"])
         parameters = copy.deepcopy(origin["parameters"])
         if "checkpoint" in job["parameters"]:
             parameters["checkpoint"] = job["parameters"]["checkpoint"]
@@ -892,8 +1042,32 @@ def _server_problems(address: str, filled: "list[dict]") -> "list[str]":
             have = offered[(kind, name)]
             if have is not None and value not in have:
                 problem = f'ComfyUI at {address} has no {formats._show(value)} for "{name}" of {kind}; it has: {", ".join(have[:_SHOWN])}' + (f" and {len(have) - _SHOWN} more" if len(have) > _SHOWN else "")
+                if (kind, name) in MODEL_FOLDERS:
+                    problem += f'. The file goes in the folder "{MODEL_FOLDERS[(kind, name)]}" of the models folder of ComfyUI'
+                    if value in ACCEPT_FIRST:
+                        problem += f". This is {ACCEPT_FIRST[value]}"
                 if problem not in problems:
                     problems.append(problem)
+    declared: "dict[tuple[str, str], tuple[float | None, float | None]]" = {}
+    for workflow in filled:  # the numbers that KeepCool puts in, against the least and the most that the server declares for them
+        for node in workflow.values():
+            for name in _FILLED_NUMBERS:
+                value = node["inputs"].get(name)
+                if type(value) not in (int, float):
+                    continue
+                key = (node["class_type"], name)
+                if key not in declared:
+                    try:
+                        declared[key] = server.limits(*key)
+                    except comfy.Unreachable as error:
+                        return [*problems, str(error)]
+                    except comfy.ComfyError:
+                        declared[key] = (None, None)  # the server does not say, or has not the node: nothing to compare with
+                least, most = declared[key]
+                if (least is not None and value < least) or (most is not None and value > most):
+                    problem = f'ComfyUI at {address} accepts {name} of {node["class_type"]} from {"no least" if least is None else f"{least:g}"} to {"no most" if most is None else f"{most:g}"}, and the workflow has {value:g}'
+                    if problem not in problems:
+                        problems.append(problem)
     return problems
 
 
