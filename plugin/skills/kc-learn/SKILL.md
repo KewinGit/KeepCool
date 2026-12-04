@@ -12,7 +12,7 @@ Speak with the person in their own language. Every command prints JSON for you t
 Do this by yourself, without asking anything: it changes nothing that the person sees.
 
 1. `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn show --round <round>` gives the note, what was rejected with its thumbnails, what was liked, and the rules that hold.
-2. Look at the thumbnails of the rejects, one by one. Group them by defect: one short name for each ("two objects"), the same name that earlier rounds and the rules use for the same thing.
+2. Look at the thumbnails of the rejects, one by one. Group them by defect: one short name for each ("two objects"), the same name that earlier rounds and the rules use for the same thing. When the person chose a reason in the page ("reasons": a word such as "colours" or "shadow"), that word is the name: another name for the same defect would be counted apart.
 3. Sort the note. Each part is a list of short texts, and a part with nothing in it is left out: "verdict" (what they think of the round), "reasons" (why some were rejected: `{"items": [ids], "text": ...}`), "rules" (a rule the note dictates: `{"text": ..., "defect": ...}`), "taste" (a direction, such as "more colourful"), "other" (a decision that is not about the pictures: do it or pass it on as it is), "page" (a wish about the page).
 4. Write down both: `python "${CLAUDE_PLUGIN_ROOT}/kc.py" learn record --round <round> --file <document>` with
 

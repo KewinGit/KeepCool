@@ -142,7 +142,8 @@ def _file_in(project: Path, name: Any) -> Path:
 def store(project: "str | Path", round_name: str) -> dict:
     """Keeps the items approved in a voted round and says what was done.
 
-    The answer is {"round", "stored": [ids], "kept": [ids that were stored before], "problems": [{"item", "problem"}]}.
+    The answer is {"round", "stored": [ids], "kept": [ids that were stored before], "problems": [{"item", "problem"}]}, and
+    "earlier" if something stored now is of a subject that had approved pictures already: {new id: [ids that stay]}.
     An item that cannot be kept (a file gone, a path that leaves the round) is told in "problems" and the others go
     on. ApprovalError if the round cannot be kept at all: it was not voted, or it has been cleaned away.
     """
@@ -203,6 +204,9 @@ def store(project: "str | Path", round_name: str) -> dict:
                 _forget(leftover)
             raise
     answer["stored"] = [entry["id"] for entry in new]
+    earlier = {entry["id"]: [old["id"] for old in found["approved"] if (old["family"], old["subject"]) == (entry["family"], entry["subject"])] for entry in new}
+    if any(earlier.values()):
+        answer["earlier"] = {name: ids for name, ids in earlier.items() if ids}
     return answer
 
 

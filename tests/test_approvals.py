@@ -899,7 +899,7 @@ class FromTheCommandLine(Hooked):
         self.vote(other, "potion-1")
         code, out, err = self.run_main("store", "--round", other.name)
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(json.loads(out), {"round": "potions-02", "stored": ["potions/potion-1-2"], "kept": [], "problems": []})
+        self.assertEqual(json.loads(out), {"round": "potions-02", "stored": ["potions/potion-1-2"], "kept": [], "problems": [], "earlier": {"potions/potion-1-2": ["potions/potion-1", "potions/potion-2"]}})
         code, out, err = self.run_main("store", "--round", other.name)
         self.assertEqual((code, json.loads(out)["kept"]), (0, ["potions/potion-1-2"]))
 

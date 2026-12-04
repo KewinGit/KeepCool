@@ -113,10 +113,12 @@ function head(page) {
     [words.prompt, all('prompt').slice(0, 1).join('')],
     [words.comfyui, all('comfyui').join(', ')],
   ].filter(([, value]) => value);
+  const how = { choose: words.leadChoose, explore: words.leadExplore, verdict: words.leadVerdict }[round.kind]; // what a touch does is said even under a lead of its own
   return h('header', {},
     h('p', { class: 'kline' }, ['KeepCool', data.project, round.round].filter(Boolean).join(' · ')),
     h('h1', {}, data.title),
-    h('p', { class: 'lead' }, data.lead || { choose: words.leadChoose, explore: words.leadExplore, verdict: words.leadVerdict }[round.kind]),
+    h('p', { class: 'lead' }, data.lead || how),
+    data.lead ? h('p', { class: 'mut small how' }, how) : '',
     (round.uncommitted || []).length ? h('p', { class: 'uncommitted' }, icon('warn'), words.uncommittedLine) : '',
     h('details', { class: 'det' }, h('summary', {}, words.roundDetails),
       h('dl', {}, rows.map(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])),

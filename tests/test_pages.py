@@ -254,6 +254,12 @@ class Choose(Case):
         self.problems.clear()
         self.assertEqual(page.locator(".pic").count(), 0)
 
+    def test_what_a_touch_does_is_said_even_under_a_lead_of_its_own(self) -> None:
+        self.assertEqual(self.open().locator(".lead, .how").all_text_contents(), ["Tap: like, reject, nothing. Hold to enlarge."])
+        document = formats.read(self.folder / "data.json", "view")
+        formats.write(self.folder / "data.json", "view", {**document, "lead": "Which flower for the vase?"})
+        self.assertEqual(self.open().locator(".lead, .how").all_text_contents(), ["Which flower for the vase?", "Tap: like, reject, nothing. Hold to enlarge."])
+
     def test_the_large_view_goes_through_the_tries_and_judges(self) -> None:
         page = self.open()
         page.locator(".exp").first.click()
