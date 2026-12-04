@@ -570,14 +570,17 @@ def run_command(command: dict, project: "str | Path", out: Path, allowed: "Calla
         except (OSError, ValueError) as error:
             raise RoundError(f"the command could not start: {error}") from None
         job = None
+        stopped = False  # _stop() has done all it could: it is not done again
         try:
             job = _Job(process) if _ON_WINDOWS else None
             code = _outcome(process, told_to_end)
             if code is None:
-                _stop(process, job)
-                raise RoundError("the command was stopped, because this program was asked to end" if told_to_end else f"the command was still running after {COMMAND_TIMEOUT_S} seconds and was stopped")
+                gone = _stop(process, job)
+                stopped = True
+                why = "the command was stopped, because this program was asked to end" if told_to_end else f"the command was still running after {COMMAND_TIMEOUT_S} seconds and was stopped"
+                raise RoundError(why if gone else f"{why}, but its process ({process.pid}) had not ended {_GONE_S:g} seconds later and may still be running")
         except BaseException:
-            if process.poll() is None:
+            if not stopped and process.poll() is None:
                 _stop(process, job)
             raise
         finally:
@@ -635,8 +638,11 @@ def _told_to_end() -> "Iterator[list[int]]":
             signal.raise_signal(told[0])
 
 
-#: How long to wait, after a job was ended, for the processes in it to be gone.
-_JOB_GONE_S = 5.0
+#: How long to wait, after a command was stopped, for its processes to be gone: milliseconds, unless the machine is very busy.
+_GONE_S = 5.0
+
+#: The rights on a process that are enough to wait for its end and to ask which job it is in (SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION).
+_WAIT_RIGHTS = 0x00100000 | 0x1000
 
 
 class _Job:
@@ -650,7 +656,7 @@ class _Job:
         import ctypes  # only Windows comes here
 
         self._kernel = ctypes.WinDLL("kernel32")
-        self._kernel.CreateJobObjectW.restype = ctypes.c_void_p  # a handle is as long as a pointer
+        self._kernel.CreateJobObjectW.restype = self._kernel.OpenProcess.restype = ctypes.c_void_p  # a handle is as long as a pointer
         handle = ctypes.c_void_p(int(process._handle))  # type: ignore[attr-defined]
         self._job = ctypes.c_void_p(self._kernel.CreateJobObjectW(None, None))
         self.holds = bool(self._job and self._kernel.AssignProcessToJobObject(self._job, handle))
@@ -659,14 +665,56 @@ class _Job:
             raise RoundError("the command could not start: Windows did not let it go on")
 
     def stop(self) -> None:
-        """Ends everything in the job, and waits (a few seconds at most) until Windows says that none of it is left: TerminateJobObject returns before the processes are gone, and one that is still going down holds the folder it runs in."""
-        self._kernel.TerminateJobObject(self._job, 1)
+        """Ends everything in the job, and returns once all of it is gone, or after _GONE_S seconds at most.
+
+        Gone means that Windows has signalled the process. A process that is going down closes its handles, among them the
+        one of the folder it runs in, at its very end: after the job has stopped counting it as active, and after it has an
+        exit code. Neither says that the folder is free, so each process is opened before the job is ended and waited for;
+        one that the job starts meanwhile is looked for again until the job counts none.
+        """
         import ctypes
 
-        accounting = ctypes.create_string_buffer(48)  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: four 8-byte times, then four 4-byte counts, the third of which is ActiveProcesses
-        deadline = time.monotonic() + _JOB_GONE_S
-        while time.monotonic() < deadline and self._kernel.QueryInformationJobObject(self._job, 1, accounting, len(accounting), None) and int.from_bytes(accounting.raw[40:44], "little"):
-            time.sleep(0.01)
+        deadline = time.monotonic() + _GONE_S
+        handles: "dict[int, Any]" = {}
+        try:
+            try:
+                self._open(handles)
+            finally:  # ended even if its processes could not be listed: they are then only not waited for
+                self._kernel.TerminateJobObject(self._job, 1)
+            accounting = ctypes.create_string_buffer(48)  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: four 8-byte times, then four 4-byte counts, the third of which is ActiveProcesses
+            while time.monotonic() < deadline and self._kernel.QueryInformationJobObject(self._job, 1, accounting, len(accounting), None) and int.from_bytes(accounting.raw[40:44], "little"):
+                self._open(handles)
+                time.sleep(0.01)
+            for handle in handles.values():
+                self._kernel.WaitForSingleObject(handle, max(0, int((deadline - time.monotonic()) * 1000)))
+        finally:  # also when the wait is interrupted (a Ctrl+C): a handle left open would keep its process until this program ends
+            for handle in handles.values():
+                self._kernel.CloseHandle(handle)
+
+    def _open(self, handles: "dict[int, Any]") -> None:
+        """Opens each process that is in the job now and not yet in handles, which maps a process id to a handle to wait on."""
+        import ctypes
+
+        room = 64
+        while True:
+
+            class Listed(ctypes.Structure):  # JOBOBJECT_BASIC_PROCESS_ID_LIST with room for this many ids
+                _fields_ = [("assigned", ctypes.c_uint32), ("listed", ctypes.c_uint32), ("ids", ctypes.c_size_t * room)]
+
+            found = Listed()
+            if self._kernel.QueryInformationJobObject(self._job, 3, ctypes.byref(found), ctypes.sizeof(found), None) or found.assigned <= room or room > 4096:
+                break
+            room = found.assigned * 2  # the job grew while it was read
+        for identifier in found.ids[: min(found.listed, room)]:
+            if identifier in handles:
+                continue
+            handle = ctypes.c_void_p(self._kernel.OpenProcess(_WAIT_RIGHTS, False, identifier))
+            if not handle.value:
+                continue
+            handles[identifier] = handle  # at once: stop() closes what is in there, whatever happens next
+            inside = ctypes.c_int(0)
+            if not (self._kernel.IsProcessInJob(handle, self._job, ctypes.byref(inside)) and inside.value):  # the id was given meanwhile to another process
+                self._kernel.CloseHandle(handles.pop(identifier))
 
     def close(self) -> None:
         if self._job:
@@ -674,26 +722,42 @@ class _Job:
             self._job.value = None
 
 
-def _stop(process: "subprocess.Popen[bytes]", job: "_Job | None") -> None:
-    """Stops a command and everything it started: the whole job on Windows, the whole process group elsewhere."""
+def _stop(process: "subprocess.Popen[bytes]", job: "_Job | None") -> bool:
+    """Stops a command and everything it started: the whole job on Windows, the whole process group elsewhere. Says whether the command's own process is gone.
+
+    Returns once the folder the command ran in can be removed, or after a few seconds at most. On Windows a process holds
+    that folder until it is quite gone, which the job waits for (see _Job.stop); the command's own process is waited for
+    before kill(), since Popen.kill() takes the exit code of a process that is still going down for its end, and then
+    Popen.wait() does not wait. Elsewhere a folder can be removed while a process still runs in it. A process that cannot
+    be ended (one stuck in the system, which Windows says is still active and refuses to end) is not waited for longer:
+    then the answer is False.
+    """
+    ended = True  # what was done ends the command's own process, which is then waited for before kill()
     if job is not None and job.holds:
         job.stop()
     elif _ON_WINDOWS:  # the next best: what has lost the one that started it is not found
         taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
         try:
-            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            ended = subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            ended = False
     else:
         try:
             os.killpg(process.pid, signal.SIGKILL)  # it leads a session of its own (see run_command)
         except OSError:
             pass
+    if _ON_WINDOWS and ended:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=_GONE_S)
     try:
         process.kill()
-    except OSError:
+    except OSError:  # on Windows also the refusal to end a process that is stuck: it is waited for a limited time below
         pass
-    process.wait()
+    try:
+        process.wait(timeout=_GONE_S)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def check_command(command: Any) -> None:

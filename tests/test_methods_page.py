@@ -300,9 +300,12 @@ class Scenarios:
 
     def test_the_page_that_was_answered_elsewhere_says_so(self: Any) -> None:
         page = self.open()
+        self.pick(page, "average")
+        # The choice reaches the server as a draft before the answer from elsewhere comes: a draft that came after it would be the first
+        # to find the page closed, and the page would close the sheet before the answer below is sent from it.
+        page.locator(".bar-status", has_text="Draft saved").wait_for()
         code = json.loads(page.evaluate("fetch('api/state').then((r) => r.text())"))["code"]
         page.evaluate("(code) => fetch('api/submit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code, answers: {decision: 'none'}})})", code)
-        self.pick(page, "average")
         page.locator("#go").click()
         page.locator(".sheet .primary").click()
         page.wait_for_selector(".sentbanner")
@@ -445,7 +448,9 @@ class InTheirPlace(Case):
     scene = True
 
     def test_a_scene_of_the_family_adds_the_tab_and_puts_the_picture_in_it(self) -> None:
-        for size in (PHONE, DESK):
+        # The page of the second size starts from the draft that the first one has saved by then, or from none if it has not arrived
+        # yet: it touches another method, which is then the one chosen whichever it started from.
+        for size, method in ((PHONE, "dominant"), (DESK, "average")):
             with self.subTest(size["viewport"]["width"]):
                 self.size = size
                 page = self.open()
@@ -454,7 +459,7 @@ class InTheirPlace(Case):
                 self.settled(page)
                 first = page.locator('.mt[data-m="average"] canvas').first
                 self.assertEqual(first.evaluate("(c) => c.width"), 32 + 4 + 17 + 4 + 32)  # the picture stands in a row with the two that exist already
-                self.pick(page, "dominant")
+                self.pick(page, method)
                 self.assertEqual(page.locator(".mt.sel").count(), 4)
                 self.no_sideways_scroll(page)
 

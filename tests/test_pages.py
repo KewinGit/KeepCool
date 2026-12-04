@@ -583,10 +583,13 @@ class InPlace(Case):
         places["red-flower-3"] = {"type": "drawn", "file": "drawn.png"}
         pages.build(self.project, self.folder, title="Garden plants", places=places)
 
+    def drawn(self, page: Any) -> None:
+        """Waits until the large view has drawn the scene, which it loads by itself: until then its canvas is one pixel wide, and it is drawn as it is sized."""
+        page.locator(".stage canvas.screen:not([width='1'])").wait_for()
+
     def colours(self, page: Any) -> "list[str]":
         """The colours along the middle of what the large view shows, one after the other."""
-        page.locator(".stage canvas.px").wait_for()
-        page.wait_for_timeout(100)
+        self.drawn(page)
         return page.locator(".stage .screen").evaluate(
             """e => { const row = e.getContext('2d').getImageData(0, e.height - 4, e.width, 1).data, seen = [];
                 for (let i = 0; i < row.length; i += 4) { const c = row.slice(i, i + 4).join(); if (seen[seen.length - 1] !== c) seen.push(c); }
@@ -601,6 +604,7 @@ class InPlace(Case):
                 page.locator('.tile[data-id="red-flower-1"] .exp').click()
                 page.locator(".tabs button", has_text="In its place").click()
                 page.locator(".ctrls", has_text="as large as it really is").wait_for()
+                self.drawn(page)
                 width, height, shown = page.locator(".stage .screen").evaluate("e => [e.width, e.height, e.offsetWidth]")
                 self.assertLess(max(width - size["viewport"]["width"], height - size["viewport"]["height"]), 0)
                 self.assertEqual(width, shown, "as large as it really is: a part of the scene, not the whole made small")
@@ -613,6 +617,7 @@ class InPlace(Case):
                 page.keyboard.press("Escape")
                 page.locator('.tile[data-id="sway"] .exp').click()
                 page.locator(".tabs button", has_text="In its place").click()
+                self.drawn(page)
                 page.locator(".pb .btn").nth(1).click()
                 seen = set()
                 for _ in range(3):

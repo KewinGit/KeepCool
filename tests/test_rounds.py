@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from keepcool import formats, pictures, rounds
@@ -906,6 +907,34 @@ class WindowsScripts(Case):
                     self.assertEqual((base / "said.txt").read_text().strip(), said)
 
 
+class Process:
+    """What _stop() uses of the Popen of a command that runs, as Popen behaves: wait(timeout) gives up after timeout while it runs, and
+    kill() ends it or, for one stuck in the system, raises PermissionError, as Popen.kill() does on Windows for a process still active."""
+
+    pid = 4321
+
+    def __init__(self, stuck: bool = False) -> None:
+        self.stuck, self.ended, self.calls = stuck, False, []
+
+    def poll(self) -> "int | None":
+        return 1 if self.ended else None
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        if self.stuck:
+            raise PermissionError(5, "Access is denied")
+        self.ended = True
+
+    def wait(self, timeout: "float | None" = None) -> int:
+        self.calls.append(f"wait {timeout}")
+        if not self.ended:
+            if timeout is None:
+                raise AssertionError("a process that does not end was waited for with no limit")
+            time.sleep(timeout)
+            raise subprocess.TimeoutExpired("command", timeout)
+        return 1
+
+
 class Stopped(Case):
     """A command is stopped with everything it started, also when the program that runs it is told to end."""
 
@@ -1009,6 +1038,92 @@ class Stopped(Case):
         thread.start()
         thread.join(20)
         self.assertEqual((failed, signal.getsignal(signal.SIGTERM)), ([], before))
+
+    def test_a_process_that_cannot_be_ended_is_waited_for_a_limited_time(self) -> None:
+        process, job = Process(stuck=True), mock.Mock(holds=True)
+        with mock.patch.object(rounds, "_GONE_S", 0.05):
+            self.assertFalse(rounds._stop(process, job))
+        job.stop.assert_called_once_with()
+        self.assertEqual(process.calls[-2:], ["kill", "wait 0.05"])
+
+    def test_a_command_whose_process_does_not_end_is_told_so_and_not_stopped_twice(self) -> None:
+        really = rounds._stop
+        with mock.patch.object(rounds, "COMMAND_TIMEOUT_S", 0.5), mock.patch.object(rounds, "_stop", side_effect=lambda process, job: really(process, job) and False) as stop:
+            with self.assertRaisesRegex(RoundError, "still running after 0.5 seconds and was stopped, but its process .* may still be running"):
+                self.run_it("import time; time.sleep(30)")
+        self.assertEqual(stop.call_count, 1)
+
+    def test_when_taskkill_cannot_stop_a_command_its_process_is_ended_at_once(self) -> None:
+        for code, calls in ((1, ["kill", "wait 0.05"]), (0, ["wait 0.05", "kill", "wait 0.05"])):
+            with self.subTest(taskkill=code):
+                process = Process()
+
+                def taskkill(arguments: list, **options: object) -> subprocess.CompletedProcess:
+                    process.ended = code == 0
+                    return subprocess.CompletedProcess(arguments, code)
+
+                with mock.patch.object(rounds, "_ON_WINDOWS", True), mock.patch.object(rounds, "_GONE_S", 0.05), mock.patch.object(rounds.subprocess, "run", side_effect=taskkill):
+                    self.assertTrue(rounds._stop(process, None))
+                self.assertEqual(process.calls, calls)
+
+    def noted_jobs(self, kernel: "type | None" = None) -> list:
+        """While the test runs, the process of each job is noted; kernel, if given, stands in front of the job's kernel32."""
+        noted: list = []
+        test = self
+
+        class Noted(rounds._Job):
+            def __init__(self, process: subprocess.Popen) -> None:
+                super().__init__(process)
+                noted.append(process)
+                test.addCleanup(process.kill)  # if the test fails, what it started does not outlive it
+                if kernel is not None:
+                    self._kernel = kernel(self._kernel)
+
+        patcher = mock.patch.object(rounds, "_Job", Noted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return noted
+
+    @unittest.skipUnless(os.name == "nt", "a job is how Windows stops a command")
+    def test_a_command_is_ended_even_if_the_processes_of_its_job_cannot_be_listed(self) -> None:
+        noted = self.noted_jobs()
+        with mock.patch.object(rounds._Job, "_open", side_effect=KeyboardInterrupt), mock.patch.object(rounds, "_outcome", return_value=None), self.assertRaises(KeyboardInterrupt):
+            self.run_it("import time; time.sleep(30)")
+        self.assertEqual(noted[0].wait(10), 1, "the job was not ended")
+
+    @unittest.skipUnless(os.name == "nt", "a job is how Windows stops a command")
+    def test_an_interrupted_stop_still_ends_the_command_and_closes_every_process_it_opened(self) -> None:
+        opened: list = []
+        closed: list = []
+
+        class Kernel:
+            """The kernel32 of a job, which notes the processes opened and the handles closed, and is interrupted, as by a Ctrl+C, while it waits for a process to be gone."""
+
+            def __init__(self, real: Any) -> None:
+                self.real = real
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self.real, name)
+
+            def OpenProcess(self, *arguments: Any) -> Any:
+                handle = self.real.OpenProcess(*arguments)
+                if handle:
+                    opened.append(handle)
+                return handle
+
+            def CloseHandle(self, handle: Any) -> Any:
+                closed.append(getattr(handle, "value", handle))
+                return self.real.CloseHandle(handle)
+
+            def WaitForSingleObject(self, handle: Any, milliseconds: int) -> int:
+                raise KeyboardInterrupt
+
+        noted = self.noted_jobs(Kernel)
+        with mock.patch.object(rounds, "_outcome", return_value=None), self.assertRaises(KeyboardInterrupt):
+            self.run_it("import time; time.sleep(30)")
+        self.assertTrue(opened, "the test did not open what it means to see closed")
+        self.assertEqual(set(opened) - set(closed), set(), "a process opened to be waited for was left open")
+        self.assertEqual(noted[0].wait(10), 1, "the job was not ended")
 
     @unittest.skipIf(os.name == "nt", "a program cannot be sent these signals on Windows")
     def test_a_real_signal_to_a_real_program_stops_the_command(self) -> None:
