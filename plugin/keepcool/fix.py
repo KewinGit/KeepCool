@@ -60,7 +60,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable
 
-from . import approvals, comfy, formats, generate, inside, pictures, pixel, recipes, remote, review, rounds, server, trust
+from . import approvals, comfy, formats, generate, inside, pictures, pixel, recipes, remote, review, rounds, servers, server, trust
 from . import votes as votes_module
 
 #: How many pictures a correction draws, at most, whatever is asked.
@@ -1219,8 +1219,13 @@ def retouch(
         filled = recipes.fill(workflow, _job(origin, item_id, seeds[0], words, bad, denoise, "image.png", "mask.png", found))
     except recipes.RecipeError as error:
         raise FixError(f"cannot retouch with the origin of this picture: {error}") from None
+    started_name: "str | None" = None
     try:
-        client, started = (remote.ensure if remote.in_use(home) else server.ensure)(home)
+        if servers.configured(home):  # the first server of the list that can take it: this correction has no recipe, so only its answer, its queue and its card count
+            client, started_name, _ = servers.ensure_first(home, say)
+            started = started_name is not None
+        else:
+            client, started = (remote.ensure if remote.in_use(home) else server.ensure)(home)
     except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError) as error:
         raise FixError(f"ComfyUI cannot be reached or started: {error}") from None
     say("ComfyUI was not running: it was started for this correction" if started else "ComfyUI is running already: it is used as it is")
@@ -1229,7 +1234,7 @@ def retouch(
             return _draw(root, folder, round_name, document, item, origin, marks, original, mask, flat, flat_mask, seeds, words, bad, denoise, grow, feather, found, filled, client, started, keep_server, home, say, job, colour, warnings, small)
     finally:
         if started and keep_server is False:
-            ended = generate._end_server(home, {"server": {"started": True}}, False, say)
+            ended = generate._end_server(home, {"servers": {started_name: {"started": True}}} if started_name else {"server": {"started": True}}, False, say)
             if not ended["stopped"]:
                 say(f"ComfyUI could not be stopped: {ended['why']}")
 
@@ -1239,7 +1244,7 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
     problems = recipes._server_problems(client.address, [filled])
     if problems:
         raise FixError(f"ComfyUI at {client.address} cannot do this retouch: " + " | ".join(problems))
-    if not remote.in_use(home):  # the card that wait_until_free() looks at is the one of this machine, and not the one that draws
+    if not remote.in_use(home) and not servers.configured(home):  # the card that wait_until_free() looks at is the one of this machine, and not the one that draws (with a list, it was looked at when the server was chosen)
         done = server.wait_until_free(home, say=say)
         if not done["free"]:
             raise FixError(f"the graphics card stayed busy for {done['waited_s']:g} seconds: {done['why']}")

@@ -6,7 +6,9 @@ started it and nobody is using it, and waits while another program keeps the car
 Which server. The address is in the machine config (config.json in the .keepcool folder of the user), http://127.0.0.1:8188
 if it says nothing. If a server answers there, it is used, and a second one is never started: not when the first was started
 by somebody else, and not when two sessions ask at the same moment. "Answers" means that comfy.Comfy.version() accepts what
-it says, so another program on the port is not taken for ComfyUI.
+it says, so another program on the port is not taken for ComfyUI. This is the server of a config that names one. A config may
+also list several servers in an order of priority (servers.py); then each of them is started, asked and stopped by the functions
+of this module, given as a Settings that has its own record and log files, and the rules below hold for each of them on its own.
 
 How it is started, in this order:
 
@@ -49,7 +51,7 @@ terminal of the session that started it does not end it. Either way the server i
 Its output goes to comfyui.log in the .keepcool folder, replaced at each start (the one before is kept as comfyui.log.1).
 KeepCool does not make it grow: only what ComfyUI itself writes while it runs does.
 
-What was started is remembered in server.json of that folder: the pid, what the system says of the moment the process began,
+What was started is remembered in server.json of that folder (server-NAME.json for the server of a list): the pid, what the system says of the moment the process began,
 the address, the log and the command. A process counts as the one started only if both the pid and that moment are the same,
 so a number that another program came to have is never taken for it and never stopped. Stopping takes the process and its
 children, and only with an empty queue, ours or anybody's: a server that has the jobs of somebody else is never stopped,
@@ -137,6 +139,10 @@ class Settings:
     wait_above_gpu_percent: float = DEFAULT_LIMITS["wait_above_gpu_percent"]
     wait_below_free_vram_mb: float = DEFAULT_LIMITS["wait_below_free_vram_mb"]
     models_folder: "str | None" = None
+    #: The files in the .keepcool folder that remember what was started for this server and where its output goes: one pair for the server of a config
+    #: that names one, and one pair for each server of the list "servers" (see servers.py), so that two of them never write into the same file.
+    record: str = RECORD
+    log: str = LOG
 
     def as_dict(self) -> dict:
         return {"address": self.address, "start_command": self.start_command, "models_folder": self.models_folder, "wait_above_gpu_percent": self.wait_above_gpu_percent, "wait_below_free_vram_mb": self.wait_below_free_vram_mb}
@@ -398,9 +404,10 @@ def _kill_tree(pid: int) -> None:
 # The record of what was started
 
 
-def read_record(home: Path) -> "dict | None":
+def read_record(home: Path, name: str = RECORD) -> "dict | None":
+    """The record of what KeepCool started, in the file of that name of the .keepcool folder (the one of the server of a config that names one, by default)."""
     try:
-        return formats.read(home / RECORD, "server")
+        return formats.read(home / name, "server")
     except FileNotFoundError:
         return None
 
@@ -410,13 +417,13 @@ def is_alive(record: dict) -> bool:
     return bool(record["began"]) and process_began(record["pid"]) == record["began"]
 
 
-def _forget(home: Path, pid: int) -> None:
+def _forget(home: Path, pid: int, name: str = RECORD) -> None:
     """Takes the record away if it is still the one of this process."""
     with contextlib.suppress(FileNotFoundError, formats.FormatError, TimeoutError):
-        with locks.alone(home / RECORD):
-            record = read_record(home)
+        with locks.alone(home / name):
+            record = read_record(home, name)
             if record is not None and record["pid"] == pid:
-                (home / RECORD).unlink()
+                (home / name).unlink()
 
 
 # Asking the server
@@ -461,26 +468,29 @@ def _queue_counts(comfy: Comfy) -> dict:
     return {"running": len(queue.running), "pending": len(queue.pending), "keepcool": sum(1 for job in jobs if job.round), "others": sum(1 for job in jobs if not job.round)}
 
 
-def status(home: "str | Path | None" = None) -> dict:
-    """What is known of ComfyUI: the address, whether it answers, whether KeepCool started it, the queue and the load of the card."""
+def status(home: "str | Path | None" = None, config: "Settings | None" = None) -> dict:
+    """What is known of ComfyUI: the address, whether it answers, whether KeepCool started it, the queue and the load of the card.
+
+    config is the server asked about, if it is not the one of the machine config that names one (servers.py gives the servers of the list).
+    """
     home = _home(home)
-    config = settings(home)
+    config = config or settings(home)
     comfy = _comfy(config.address)
-    record = read_record(home)
+    record = read_record(home, config.record)
     ours = bool(record) and record["address"] == config.address and is_alive(record)
     result: dict = {"address": config.address, "running": False, "started_by_keepcool": ours, "pid": record["pid"] if ours else None, "log": record["log"] if ours else None}
     try:
         info = _answering(comfy)
     except ServerError as error:
-        return {**result, "other_program": True, "problem": str(error), "queue": None, "load": load(home).as_dict()}
+        return {**result, "other_program": True, "problem": str(error), "queue": None, "load": load(home, config).as_dict()}
     if info is None:
-        return {**result, "queue": None, "load": load(home).as_dict()}
+        return {**result, "queue": None, "load": load(home, config).as_dict()}
     result.update(running=True, version=info.version, device=info.device)
     try:
         result["queue"] = _queue_counts(comfy)
     except ComfyError as error:
         result.update(queue=None, queue_problem=str(error))
-    result["load"] = load(home).as_dict()
+    result["load"] = load(home, config).as_dict()
     return result
 
 
@@ -1095,12 +1105,12 @@ def _reap() -> None:
     _children[:] = [child for child in _children if child.poll() is None]
 
 
-def _spawn(home: Path, arguments: "list[str]", folder: Path) -> "subprocess.Popen[bytes]":
+def _spawn(home: Path, arguments: "list[str]", folder: Path, name: str = LOG) -> "subprocess.Popen[bytes]":
     """Starts the process with its output in the log, which is replaced: the one before becomes comfyui.log.1."""
-    log = home / LOG
+    log = home / name
     if log.exists():
         try:
-            os.replace(log, home / (LOG + ".1"))
+            os.replace(log, home / (name + ".1"))
         except OSError:
             pass  # the log is opened empty below anyway
     group: "dict[str, Any]" = {"creationflags": _NO_WINDOW} if _ON_WINDOWS else {"start_new_session": True}
@@ -1125,7 +1135,7 @@ def _log_tail(path: "str | Path") -> str:
     return text or "nothing."
 
 
-def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, poll_s: float = START_POLL_S) -> dict:
+def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, poll_s: float = START_POLL_S, config: "Settings | None" = None) -> dict:
     """Makes sure a server answers at the address of this machine, and says what was done.
 
     If one answers already it is used. If KeepCool started one that has not answered yet (another session a moment ago), it is
@@ -1135,9 +1145,12 @@ def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, pol
 
     Two sessions that start at once make one server: the check and the start are done with the lock of the record held, and
     only that (the waiting is not, because a lock held that long would count as left behind by a crash).
+
+    config is the server to start, if it is not the one of the machine config that names one (servers.py gives the servers of the list): it has its own
+    record and its own log, so that servers of the list never write into each other's files.
     """
     home = _home(home)
-    config = settings(home)
+    config = config or settings(home)
     comfy = _comfy(config.address)
     found = _answering(comfy)
     if found is not None:
@@ -1147,18 +1160,18 @@ def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, pol
     checking = False
     plan_warnings: "list[str]" = []
     try:
-        with locks.alone(home / RECORD):  # a session that was first has recorded its server by now, and that is found below
-            record = read_record(home)
+        with locks.alone(home / config.record):  # a session that was first has recorded its server by now, and that is found below
+            record = read_record(home, config.record)
             if record is not None and is_alive(record):
                 if record["address"] != config.address:
                     raise ServerError(f"KeepCool started a server earlier (process {record['pid']}), which was to answer at {record['address']} and does not answer there now, and the machine config says {config.address}. Stop it with the stop command, or put that address back.")
                 how, pid, began, log = "waited for the server that another session started", record["pid"], record["began"], record["log"]
             else:
                 how, arguments, folder, checking, plan_warnings = _plan(config)
-                process = _spawn(home, arguments, folder)
-                pid, log = process.pid, str(home / LOG)
+                process = _spawn(home, arguments, folder, config.log)
+                pid, log = process.pid, str(home / config.log)
                 began = process_began(pid) or ""
-                formats.write(home / RECORD, "server", {"pid": pid, "began": began, "started": formats.timestamp(), "address": config.address, "log": log, "command": arguments})
+                formats.write(home / config.record, "server", {"pid": pid, "began": began, "started": formats.timestamp(), "address": config.address, "log": log, "command": arguments})
     except TimeoutError as error:
         raise ServerError(str(error)) from None
     warnings = list(plan_warnings) + ([] if began else ["The system would not say when the server began, so KeepCool cannot tell it from another process later: the stop command will not stop it."])
@@ -1170,7 +1183,7 @@ def start(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, pol
             break
         ended = process.poll() is not None if process is not None else (bool(began) and process_began(pid) != began)
         if ended:
-            _forget(home, pid)
+            _forget(home, pid, config.record)
             code = f" with the code {process.returncode}" if process is not None else ""
             raise ServerError(f"ComfyUI ended{code} before it answered. Its log ({log}) says:\n{_log_tail(log)}")
         if time.monotonic() > end:
@@ -1202,22 +1215,22 @@ def _checkpoint_warnings(comfy: Comfy) -> "list[str]":
 
 
 def _already(home: Path, config: Settings, info: Any) -> dict:
-    record = read_record(home)
+    record = read_record(home, config.record)
     ours = bool(record) and record["address"] == config.address and is_alive(record)
     return {"started": False, "how": "already running" + (" (started by KeepCool)" if ours else ""), "address": config.address, "version": info.version, "pid": record["pid"] if ours else None, "log": record["log"] if ours else None, "waited_s": 0.0, "warnings": []}
 
 
-def ensure(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, poll_s: float = START_POLL_S, start_it: bool = True) -> "tuple[Comfy, bool]":
+def ensure(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, poll_s: float = START_POLL_S, start_it: bool = True, config: "Settings | None" = None) -> "tuple[Comfy, bool]":
     """A client of the server of this machine, started if there was none, and whether this call started it.
 
     With start_it false a server that is not running is a ServerError, and nothing is started.
     """
     if not start_it:
-        comfy = _comfy(settings(_home(home)).address)
+        comfy = _comfy((config or settings(_home(home))).address)
         if _answering(comfy) is None:
             raise ServerError(f"ComfyUI is not running at {comfy.address}.")
         return Comfy(comfy.address), False
-    result = start(home, wait_s=wait_s, poll_s=poll_s)
+    result = start(home, wait_s=wait_s, poll_s=poll_s, config=config)
     return Comfy(result["address"]), result["started"]
 
 
@@ -1272,18 +1285,20 @@ def refuse_if_drawing(home: "str | Path | None" = None) -> None:
         raise ServerError(f"Another run of KeepCool is drawing (process {', '.join(map(str, others))}), so the server is not stopped. Wait for it, or stop that run first.")
 
 
-def stop(home: "str | Path | None" = None) -> dict:
+def stop(home: "str | Path | None" = None, config: "Settings | None" = None) -> dict:
     """Stops the server that KeepCool started, and only that one: same pid and same beginning, with its children.
 
     Not stopped when another run of this machine is drawing (see drawing(); a run that draws from another machine is not known here), when the queue has anything in it, whoever sent it, or when the queue
     cannot be read: a server that cannot be asked may be busy. A record of a process that is gone, or of a number that another program has now, is only removed.
+    config is the server of the list to stop, if it is not the one of the machine config that names one.
     """
     home = _home(home)
-    record = read_record(home)
+    name = config.record if config is not None else RECORD
+    record = read_record(home, name)
     if record is None:
         raise ServerError("KeepCool has not started a server on this machine (nothing is recorded), so it stops none. A server that somebody else started is theirs to stop.")
     if not is_alive(record):
-        _forget(home, record["pid"])
+        _forget(home, record["pid"], name)
         same = process_began(record["pid"]) is not None
         return {"stopped": False, "reason": "the process that KeepCool started is gone" + (f"; process {record['pid']} now is another program, and was left alone" if same else ""), "pid": record["pid"]}
     refuse_if_drawing(home)
@@ -1302,13 +1317,13 @@ def stop(home: "str | Path | None" = None) -> dict:
         raise ServerError(f"The server (process {record['pid']}) is still there {STOP_WAIT_S:g} seconds after it was told to end.")
     while _listening(comfy) and time.monotonic() < end:  # its last threads may hold the port a moment longer, and a start right after would take it for a server that answers
         time.sleep(0.1)
-    _forget(home, record["pid"])
+    _forget(home, record["pid"], name)
     return {"stopped": True, "pid": record["pid"], "address": record["address"]}
 
 
-def free(home: "str | Path | None" = None) -> dict:
+def free(home: "str | Path | None" = None, config: "Settings | None" = None) -> dict:
     """Unloads the models and frees the video memory, only when the queue is empty."""
-    config = settings(home)
+    config = config or settings(home)
     comfy = _comfy(config.address)
     if _answering(comfy) is None:
         raise ServerError(f"Nobody answers at {config.address}, so there is nothing to free.")
@@ -1368,6 +1383,21 @@ class Load:
         who = ", ".join(f"{program.name} (process {program.pid}{'' if program.memory_mb is None else f', {program.memory_mb} MiB'})" for program in self.programs)
         return "; ".join(reasons) + (f". Programs on the card: {who}" if who else ". nvidia-smi names no program using the card")
 
+    @classmethod
+    def from_dict(cls, told: dict) -> "Load":
+        """A load as another KeepCool told it with as_dict (over ssh): what is not a number there is not believed, and the load is then not known."""
+        def number(name: str) -> "float | None":
+            value = told.get(name)
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
+
+        if told.get("known") is not True:
+            return cls(False, str(told.get("why_unknown") or "the load of the card is not known there"))
+        held = number("held_by_comfyui_mb")
+        total, used = number("total_mb"), number("used_mb")
+        if total is None or used is None:
+            return cls(False, "what was told of the card there is not a load")
+        return cls(True, None, number("gpu_percent"), total, used, held or 0.0, told.get("comfyui_has_jobs") is True, [])
+
     def as_dict(self) -> dict:
         return {
             "known": self.known,
@@ -1425,8 +1455,11 @@ def read_card(program: str) -> "tuple[float, float, float, list[Program]]":
     return card[0], card[1], card[2], programs
 
 
-def load(home: "str | Path | None" = None) -> Load:
-    """How busy the card is now. Not known without nvidia-smi, or when it says something that cannot be believed."""
+def load(home: "str | Path | None" = None, config: "Settings | None" = None) -> Load:
+    """How busy the card is now. Not known without nvidia-smi, or when it says something that cannot be believed.
+
+    config is the server whose share of the card is not counted against it, if it is not the one of the machine config that names one.
+    """
     home = _home(home)
     program = rounds.find_program("nvidia-smi", Path.home())
     if program is None:
@@ -1435,15 +1468,15 @@ def load(home: "str | Path | None" = None) -> Load:
         percent, used, total, programs = read_card(program)
     except ServerError as error:
         return Load(False, str(error))
-    held, has_jobs, server_pids = _comfyui_share(home)
+    held, has_jobs, server_pids = _comfyui_share(home, config)
     return Load(True, None, percent, total, used, min(held, used), has_jobs, [one for one in programs if one.pid not in server_pids])
 
 
-def _comfyui_share(home: Path) -> "tuple[float, bool, set[int]]":
+def _comfyui_share(home: Path, config: "Settings | None" = None) -> "tuple[float, bool, set[int]]":
     """What the server at the address holds on the card in MiB, whether it has jobs, and the processes of the server KeepCool started."""
-    config = settings(home)
+    config = config or settings(home)
     pids: "set[int]" = set()
-    record = read_record(home)
+    record = read_record(home, config.record)
     if record is not None and is_alive(record):
         pids = {record["pid"], *descendants(parent_table(), record["pid"])}
     comfy = _comfy(config.address)
@@ -1461,6 +1494,30 @@ def _comfyui_share(home: Path) -> "tuple[float, bool, set[int]]":
         return 0.0, False, pids
 
 
+def free_for_comfyui_mb(comfy: Comfy) -> "tuple[float, float] | None":
+    """The video memory in all, and the video memory that is free for ComfyUI, in MiB, as the server says them in /system_stats; None if it does not say.
+
+    What ComfyUI itself holds counts as free for it, as it does in Load.free_for_comfyui_mb: the models that it keeps loaded are given up for the next job
+    when it needs the room. Its vram_free is the free memory of the card plus what torch has reserved and does not use (torch_vram_free), so what is free for
+    ComfyUI is vram_free - torch_vram_free + torch_vram_total: the reserved part is counted once. Used where nvidia-smi is not there to look at the card.
+    """
+    try:
+        device = (comfy._get("/system_stats").get("devices") or [{}])[0]
+        total, free, held, unused = device.get("vram_total"), device.get("vram_free"), device.get("torch_vram_total"), device.get("torch_vram_free")
+    except (ComfyError, AttributeError, IndexError, TypeError):
+        return None
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 for value in (total, free)) or total <= 0:
+        return None
+    used = max(0.0, total - free)
+    def is_size(value: object) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+    if is_size(held):
+        free = free - (unused if is_size(unused) and unused <= free else 0)  # the part that torch reserved and does not use is in vram_free already
+        return total / _MIB, min(total, free + held) / _MIB
+    return total / _MIB, (free + used) / _MIB  # an older ComfyUI does not say what it holds: everything that is not free counts as free for it
+
+
 def wait_until_free(
     home: "str | Path | None" = None,
     *,
@@ -1469,6 +1526,7 @@ def wait_until_free(
     say: "Callable[[str], None] | None" = None,
     sleep: "Callable[[float], None]" = time.sleep,
     clock: "Callable[[], float]" = time.monotonic,
+    config: "Settings | None" = None,
 ) -> dict:
     """Waits while the card is busy by the limits of the machine config, at most at_most_s seconds.
 
@@ -1477,13 +1535,13 @@ def wait_until_free(
     is asked of the card at all.
     """
     home = _home(home)
-    config = settings(home)
+    config = config or settings(home)
     if not config.wait_above_gpu_percent and not config.wait_below_free_vram_mb:
         return {"free": True, "known": None, "waited_s": 0.0, "why": "both limits are switched off", "load": None}
     began = clock()
     told = False
     while True:
-        now = load(home)
+        now = load(home, config)
         if not now.known:
             return {"free": True, "known": False, "waited_s": round(clock() - began, 1), "why": now.why_unknown, "load": now.as_dict()}
         busy = now.busy_because(config)
@@ -1550,7 +1608,9 @@ def _act(options: argparse.Namespace) -> int:
     try:
         code = 0
         if options.action == "status":
-            result: Any = status(options.home)
+            from . import servers  # only here: that module needs this one
+
+            result: Any = servers.status(options.home) if servers.configured(options.home) else status(options.home)  # with a list of servers, every one of them in order
         elif options.action == "start":
             if options.as_task:
                 from . import remote  # only here: the module needs this one

@@ -1072,6 +1072,78 @@ def remote_problems(remote: dict) -> list[str]:
     return problems
 
 
+#: The name of a server in the list "servers" of the machine config: it is part of the names of the files that remember what was started.
+SERVER_NAME = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
+#: What an entry of that list may have: a server on this machine has "url" (and may have "start_command"), one on another machine has "remote".
+SERVER_FIELDS = ("name", "url", "start_command", "remote", "load", "before")
+
+
+def server_port(entry: dict) -> "int | None":
+    """The port that a server of the list uses on this machine: its own for one on this machine, the end of its tunnel for one on another. None if it cannot be told."""
+    if isinstance(entry.get("remote"), dict):
+        port = entry["remote"].get("local_port", 8188)
+        return port if type(port) is int else None
+    try:
+        return urlsplit(entry["url"].strip()).port or 80
+    except (KeyError, AttributeError, ValueError):
+        return None
+
+
+def servers_problems(servers: list) -> list[str]:
+    """What is wrong with the list "servers" of the machine config: ComfyUI servers in an order of priority, each on this machine or on another.
+
+    Each has a name (letters, digits, - and _; no name twice, whatever the case), is either on this machine ("url", and perhaps "start_command") or on
+    another ("remote", with what the "remote" of the config says, and its own port for the tunnel), and may have its own "load" limits. Two servers may not
+    use the same port of this machine, because the one that answers there would be taken for both.
+    """
+    problems: list[str] = []
+    names: "dict[str, int]" = {}
+    ports: "dict[int, str]" = {}
+    if sum(1 for entry in servers if isinstance(entry, dict) and entry.get("before") is True) > 1:
+        problems.append('"before" is on more than one server of "servers": only one was the server of the config before the list')
+    for position, entry in enumerate(servers):
+        if not isinstance(entry, dict):
+            problems.append(f'"servers"[{position}] must be an object, found {_spell(entry)}')
+            continue
+        name = entry.get("name")
+        where = f'"servers"[{position}]' + (f" ({name})" if isinstance(name, str) else "")
+        if not isinstance(name, str) or not SERVER_NAME.match(name):
+            problems.append(f'{where}: "name" must be 1 to 32 letters, digits, - and _, found {_show(name)}')
+        else:
+            if name.casefold() in names:
+                problems.append(f'{where}: the name "{name}" is used twice (names are the same whatever their case)')
+            names[name.casefold()] = position
+        problems += [f'{where}: field "{field_name}" is not one of {", ".join(SERVER_FIELDS)}' for field_name in entry if field_name not in SERVER_FIELDS]
+        if ("url" in entry) == ("remote" in entry):
+            problems.append(f'{where}: a server is on this machine ("url") or on another ("remote"), and has exactly one of the two')
+        elif "url" in entry:
+            if not _has_text(entry["url"]):
+                problems.append(f'{where}: "url" must be the address of ComfyUI, like http://127.0.0.1:8188, found {_show(entry["url"])}')
+            if entry.get("start_command") is not None:
+                problems += _command_problems(f'{where}: "start_command"', entry["start_command"])
+        else:
+            if not isinstance(entry["remote"], dict):
+                problems.append(f'{where}: "remote" must be an object, found {_spell(entry["remote"])}')
+            else:
+                problems += [f"{where}: {problem}" for problem in remote_problems(entry["remote"])]
+            if "start_command" in entry:
+                problems.append(f'{where}: a server on another machine has no "start_command" here: KeepCool over there starts it')
+        if "before" in entry and entry["before"] is not True:
+            problems.append(f'{where}: "before" is true when this is the server that the config named before it had a list, and is left out otherwise, found {_show(entry["before"])}')
+        if "load" in entry:
+            if isinstance(entry["load"], dict):
+                problems += [f"{where}: {problem}" for problem in _limit_problems(entry["load"])]
+            else:
+                problems.append(f'{where}: "load" must be an object, found {_spell(entry["load"])}')
+        port = server_port(entry)
+        if port is not None:
+            if port in ports:
+                problems.append(f"{where}: port {port} of this machine is the one of {ports[port]} as well, and two servers cannot share it (give the tunnel of one of them another local port)")
+            else:
+                ports[port] = name if isinstance(name, str) else where
+    return problems
+
+
 def _machine_problem(document: dict) -> "str | None":
     """What the machine config says of ComfyUI and of the load limits. Other fields, and other keys inside these, are left alone."""
     problems = []
@@ -1085,6 +1157,8 @@ def _machine_problem(document: dict) -> "str | None":
         problems += _limit_problems(document["load"])
     if isinstance(document.get("remote"), dict):
         problems += remote_problems(document["remote"])
+    if isinstance(document.get("servers"), list):
+        problems += servers_problems(document["servers"])
     pixel = document.get("pixel")
     if isinstance(pixel, dict) and pixel.get("python") is not None and (not _has_text(pixel["python"]) or "\0" in pixel["python"]):
         problems.append(f'"pixel" field "python" must be the path of a Python, found {_show(pixel["python"])}')
@@ -1204,6 +1278,8 @@ SOUND_KEYS = ("genre", "duration", "loop", "loudness", "series")
 MOST_SOUND_SECONDS = 1000
 LOUDNESS_RANGE = (-70.0, 0.0)
 MOST_SERIES = 64
+#: The most video memory that a recipe may say it needs ("vram_gb"), in GiB: far above any card, so a typo (a number of MiB) is refused.
+MOST_VRAM_GB = 1024
 SMALLEST_SIDE, LARGEST_SIDE, SIDE_MULTIPLE = 64, 8192, 8
 MOST_STEPS = 10_000
 MOST_CFG = 100
@@ -1524,6 +1600,8 @@ def recipe_problem(document: dict) -> "str | None":
         problems += pixel_problems(document["pixel"])
     if "models" in document and not all(_has_text(name) for name in document["models"]):
         problems.append(f'field "models" must be a list of file names, found {_show(document["models"])}')
+    if "vram_gb" in document and not (_number(document["vram_gb"]) and 0 < document["vram_gb"] <= MOST_VRAM_GB):
+        problems.append(f'field "vram_gb" must be a number of GiB of video memory, more than 0 and at most {MOST_VRAM_GB}, found {_show(document["vram_gb"])}')
     if not document["subjects"]:
         problems.append('field "subjects" needs at least one subject')
     names: "dict[Any, list[int]]" = {}
@@ -1594,6 +1672,8 @@ def _pass_problems(position: int, one: dict) -> list[str]:
     for name in ("label", "round", "started", "finished", "digest", "of"):
         if name in one and not isinstance(one[name], str):
             problems.append(f'{where}: "{name}" must be a text, found {_show(one[name])}')
+    if "servers" in one and not (isinstance(one["servers"], dict) and all(_has_text(name) and isinstance(each, dict) for name, each in one["servers"].items())):
+        problems.append(f'{where}: "servers" must be an object that has, for each server that this run started, an object, found {_show(one["servers"])}')
     jobs = one.get("jobs")
     if not isinstance(jobs, list) or not all(isinstance(each, dict) and _has_text(each.get("item")) for each in jobs):
         problems.append(f'{where}: "jobs" must be a list of jobs, each an object with an "item" that is a text' + (f", found {_show(jobs)}" if not isinstance(jobs, list) else ""))
@@ -1614,6 +1694,9 @@ def _pass_problems(position: int, one: dict) -> list[str]:
                 problems.append(f'{there}: "{name}" must be a text, found {_show(each[name])}')
         if "seed" in each and type(each["seed"]) is not int:
             problems.append(f'{there}: "seed" must be a whole number, found {_show(each["seed"])}')
+        for name in ("server", "version"):  # the server of the list that took the job, and the version of ComfyUI that drew the picture
+            if name in each and not _has_text(each[name]):
+                problems.append(f'{there}: "{name}" must be a text with something in it, found {_show(each[name])}')
         if each.get("state") == "done" and "file" not in each:
             problems.append(f'{there}: an item that is done says its "file"')
     return problems
@@ -1632,8 +1715,8 @@ def run_problem(document: dict) -> "str | None":
     for position, one in enumerate(document["passes"]):
         problems += _pass_problems(position, one)
     for position, entry in enumerate(document.get("sent", [])):
-        if type(entry.get("pass")) is not int or entry["pass"] < 1 or not _has_text(entry.get("item")) or not isinstance(entry.get("job"), str) or not isinstance(entry.get("out", ""), str):
-            problems.append(f'"sent"[{position}] must say the "pass" (a whole number from 1), the "item" and the "job" that was sent (texts), and may say in "out" (a text) why it surely made nothing')
+        if type(entry.get("pass")) is not int or entry["pass"] < 1 or not _has_text(entry.get("item")) or not isinstance(entry.get("job"), str) or not isinstance(entry.get("out", ""), str) or not isinstance(entry.get("server", ""), str):
+            problems.append(f'"sent"[{position}] must say the "pass" (a whole number from 1), the "item" and the "job" that was sent (texts), and may say in "out" (a text) why it surely made nothing and in "server" (a text) which server of the list it was sent to')
     return "; ".join(problems) or None
 
 
@@ -1959,8 +2042,9 @@ KINDS: dict[str, Kind] = {
             },
             check=_config_problem,
         ),
-        # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
-        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string", "pixel": "object", "audio": "object", "remote": "object"}, object_lists=("projects",), check=_machine_problem),
+        # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects. "servers" is a list of ComfyUI
+        # servers in an order of priority (see servers.py): a config without it names exactly one server, with "comfyui" or with "remote", and reads as before.
+        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string", "pixel": "object", "audio": "object", "remote": "object", "servers": "array"}, object_lists=("projects", "servers"), check=_machine_problem),
         # server.json in the user's .keepcool folder: the ComfyUI that KeepCool started. "began" is what the system says of the
         # moment the process began, kept as a text that is only compared (it is empty if the system would not say).
         Kind(
@@ -2114,7 +2198,7 @@ KINDS: dict[str, Kind] = {
             "recipe",
             2,
             required={"family": "string", "subjects": "array"},
-            optional={"workflow": "string", "generator": "object", "style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array", "pixel": "object"},
+            optional={"workflow": "string", "generator": "object", "style": "string", "seeds": "array or object", "parameters": "object", "nodes": "object", "models": "array", "pixel": "object", "vram_gb": "number"},
             object_lists=("subjects",),
             check=recipe_problem,
             upgrades={1: lambda document: document},
@@ -2140,7 +2224,7 @@ KINDS: dict[str, Kind] = {
                 "estimate": "object",
                 "models": "object",
             },
-            optional={"label": "string", "rules": "array", "changes": "object", "missing": "object", "notes": "array", "compare": "object"},
+            optional={"label": "string", "rules": "array", "changes": "object", "missing": "object", "notes": "array", "compare": "object", "servers": "object"},
             choices={"kind": ROUND_KINDS},
             object_lists=("jobs", "rules"),
             check=plan_problem,

@@ -2,7 +2,8 @@
 
 Three commands, all printing JSON (progress goes to stderr, one line for each picture):
 
-- plan: says what a recipe would draw now and writes it as keepcool/generated/<plan id>/plan.json. Nothing is asked of a server.
+- plan: says what a recipe would draw now and writes it as keepcool/generated/<plan id>/plan.json. Nothing is started, and a server is asked
+  only its version, if one is running; with a list of servers (servers.py) each is asked how it is, and the plan says which would take each job now.
   The plan has the subjects that have no approved picture yet (or those named, or all of them), what changed since the last round
   of the family, how many pictures that is ("images"), how many at most with the redoing ("at_most": the first drawing and two
   passes of redoing for each subject, so three times the pictures), how long it takes (from the seconds that each picture took in
@@ -29,6 +30,14 @@ Three commands, all printing JSON (progress goes to stderr, one line for each pi
 A job that fails is told with its reason and the others go on; the round has the pictures that were made, and the result says
 what failed. A job that ran out of video memory gets the memory freed once and is tried again, then told. A server that stops
 answering ends the run, with the state kept.
+
+Several servers. When the machine config lists servers (servers.py) the server is not one for the whole run: each job is given, when it is sent, to the first server
+of the list that can take it (it answers or can be started, is not busy, has the models, has the video memory), and the run starts the servers it needs, one by one.
+The item of the state says which server took it ("server", and the "version" of ComfyUI there), and so does each entry of "sent". A server that stops answering in the
+middle of the round is given up for the rest of the run, and a job of it that was sent and not had is given up with the reason ("out" of its entry in "sent") and sent
+again, with the same seed and workflow, to the next server that can take it; the run stops only when none can. A server whose tunnel was lost while the other machine says that ComfyUI goes on running there is not given up: the tunnel is opened
+again, and if it cannot be, the run stops with the job kept, never sending it again. Each server that this run started is ended by the rules
+below, on its own. A config that names one server is run as it always was: the code for the list is not touched.
 
 What a yes covers holds by one rule, in one place (reserve, the only way to send): before a job is sent, its number (chosen here, and sent with it) and that it
 was sent are written in the state, under its lock, in a list that only grows. A job is not sent if the list has as many as the "at_most" of the plan, whatever became
@@ -67,7 +76,7 @@ that nobody approved, an environment that is not set up: the round is made all t
 "pixel" ({"made", "refused": [{"item", "why"}], "warnings"}) says what happened. The plan has a fingerprint of these settings ("pixel"), and notes
 it if the environment is not there. A plan made before this existed has none, and holds as long as the chain is off.
 
-The server is stopped at the end only if this run started it, its queue is empty, and keep_server is not true. The default is to
+The server is stopped at the end only if this run started it, its queue is empty, and keep_server is not true (with a list of servers, this holds for each server of it). The default is to
 keep it when the round will probably be drawn again: always after a run, and after a redo while a redone subject has a pass left.
 The skill stops it with "comfy stop" when the round is done.
 
@@ -105,7 +114,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import beforeafter, comfy, formats, inside, locks, models, pixel, recipes, remote, rounds, rules, server, soundcommand, trust, votes
+from . import beforeafter, comfy, formats, inside, locks, models, pixel, recipes, remote, rounds, rules, servers, server, soundcommand, trust, votes
 
 #: The folder of the plans, in the keepcool folder of the project. It is kept out of git (see setup.py).
 FOLDER = "generated"
@@ -116,6 +125,10 @@ PASSES_ALLOWED = 1 + rounds.MOST_PASSES
 #: How many of our jobs may wait in the queue of the server, and how often a full queue is looked at again.
 MOST_WAITING = 2
 ROOM_POLL_S = 2.0
+
+#: How many times a tunnel that was lost is opened again for one server in a run, and how long it is waited for.
+MOST_REOPENS = 3
+REOPEN_WAIT_S = 30.0
 
 #: A job that cannot be followed (the server answered badly) is looked at again this often, this many times, before it is taken out of the queue and called failed.
 LOOK_AGAIN_S = 2.0
@@ -140,6 +153,10 @@ class GenerateError(ValueError):
 
 class _Stopped(Exception):
     """The run cannot go on and keeps what it has: the server is gone, or the card stays busy. The message says why."""
+
+
+class _Gone(_Stopped):
+    """The server that a job was to go to, or went to, does not answer. With a list of servers the job is sent again to the next one that can take it; otherwise the run stops."""
 
 
 def _say(text: str) -> None:
@@ -308,7 +325,7 @@ def _models_info(root: Path, jobs: "list[dict]", home: "str | Path | None", mode
     info: dict = {"needed": needed, "missing": [], "unlisted": [], "notes": []}
     if not needed:
         return info
-    if models_folder is None and remote.in_use(home):
+    if models_folder is None and servers.models_elsewhere(home):
         info["notes"].append("The models are on the other machine, and were not looked at for this plan: python kc.py remote models list says which are there.")
         return info
     try:
@@ -325,6 +342,19 @@ def _models_info(root: Path, jobs: "list[dict]", home: "str | Path | None", mode
             info["missing"].append({"file": name, "state": entry["state"], "bytes": entry.get("bytes"), "to_download": entry.get("to_download"), "can_download": entry.get("can_download")})
     info["notes"] += report.get("notes", [])
     return info
+
+
+def _which_servers(root: Path, recipe: str, jobs: "list[dict]", home: "str | Path | None", models_folder: "str | Path | None") -> "dict | None":
+    """For a config that lists servers: which server would take each job now, and why the others would not (servers.describe). None for a config that names one server, whose plan says nothing of it.
+
+    It is what the run would do if it started now, not a promise: the run looks again at every job, and a server that is busy now may not be then. Nothing is started.
+    """
+    if not servers.configured(home):
+        return None
+    try:
+        return servers.describe(home, root, recipe, jobs, models_folder)
+    except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError) as error:
+        return {"order": [], "each": [], "unplaced": [], "memory": [], "notes": [f"The servers could not be looked at: {error}"]}
 
 
 def _rules_adding_words(jobs: "list[dict]") -> "list[dict]":
@@ -386,6 +416,7 @@ def plan(
     info = _models_info(root, jobs, home, models_folder)
     if models_folder is not None:
         info["models_folder"] = str(models_folder)  # the run looks at the model files again, where the plan did
+    which = None if by_command else _which_servers(root, recipe, jobs, home, models_folder)  # a command uses no server, so the plan says nothing of them
     document: dict = {
         "id": "",
         "created": formats.timestamp(),
@@ -403,10 +434,12 @@ def plan(
         "rules": _rules_adding_words(jobs),
         "changes": found["changes"],
         "missing": found["missing"],
-        "notes": [*found["notes"], *compare_notes, *([] if by_command else _rejected_notes(root, found["family"], jobs, now, running)), *fingerprint_notes, *_pixel_notes(root, jobs, home), *_command_notes(root, jobs, home)],
+        "notes": [*found["notes"], *compare_notes, *([] if by_command else _rejected_notes(root, found["family"], jobs, now, running)), *fingerprint_notes, *_pixel_notes(root, jobs, home), *_command_notes(root, jobs, home), *(which["notes"] if which else [])],
     }
     if again:
         document["compare"] = {"family": found["family"], "changed": proposal["changed"], "pictures": proposal["pictures"], "most": beforeafter.MOST_PER_RUN}
+    if which is not None:
+        document["servers"] = which
     if label:
         document["label"] = label
     folder = _make_folder(root, document)
@@ -423,7 +456,7 @@ def _fingerprinter(root: Path, home: "str | Path | None", models_folder: "str | 
     """
     memo: "dict[str, str | None]" = {}
     notes: "list[str]" = []
-    state = {"usable": not (models_folder is None and remote.in_use(home))}
+    state = {"usable": not (models_folder is None and servers.models_elsewhere(home))}
 
     def fingerprints(names: "list[str]") -> "dict[str, str | None]":
         todo = [name for name in dict.fromkeys(names) if name not in memo]
@@ -480,7 +513,12 @@ def _rejected_notes(root: Path, family: str, jobs: "list[dict]", now: "Callable[
 def _asked_version(home: "str | Path | None") -> "tuple[str | None, str | None]":
     """The version of the ComfyUI that runs and answers, and why it could not be had if it could not (the server is not running, something else answers there, the tunnel is closed)."""
     try:
-        if remote.in_use(home):
+        if servers.configured(home):
+            found = servers.first_running(home)
+            if found is None:
+                return None, "no server of the list answers"
+            client = found
+        elif remote.in_use(home):
             tunnel = remote.status(home)["tunnel"]
             if not tunnel["answers"]:
                 return None, "the tunnel to the other machine does not answer"
@@ -748,9 +786,15 @@ _NOWHERE = "the job of this picture is neither in the queue nor in the history o
 class _Painter:
     """One pass of a run, being drawn: the jobs one at a time, the state kept after each, the pictures fetched into the folder of the pass."""
 
-    def __init__(self, root: Path, folder: Path, state: dict, state_path: Path, one: dict, client: "comfy.Comfy | None", round_name: str, home: "str | Path | None", say: "Callable[[str], None]", pause_s: float, at_most: int = 0) -> None:
+    pool: "servers.Pool | None" = None  # set by __init__ when the machine config lists servers
+
+    def __init__(self, root: Path, folder: Path, state: dict, state_path: Path, one: dict, client: "comfy.Comfy | None", round_name: str, home: "str | Path | None", say: "Callable[[str], None]", pause_s: float, at_most: int = 0, pool: "servers.Pool | None" = None) -> None:
         self.root, self.folder, self.state, self.state_path, self.one = root, folder, state, state_path, one
         self.client, self.round_name, self.home, self.say, self.pause_s = client, round_name, home, say, pause_s
+        self.pool = pool  # the servers of the list, when the machine config has one: each job is sent to the first that can take it, and to the next if that one goes away
+        self.current: "str | None" = None  # the name of the server of the list that self.client is
+        self.reopened: "dict[str, int]" = {}  # how many times the tunnel to each server on another machine was opened again, for a tunnel that failed while its server went on
+        self.versions: "dict[str, str]" = {}  # the version of ComfyUI of each server of the list used, so that each picture says the one that drew it
         self.jobs = {job["item"]: job for job in one["jobs"]}
         self.workflows: "dict[str, dict]" = {}
         self.at_most = at_most  # the most jobs that may ever be sent for the plan: with none given, none
@@ -780,10 +824,11 @@ class _Painter:
     def draw(self) -> None:
         """Draws what is waiting, and what is in the queue of the server from before. Raises KeyboardInterrupt, _Stopped."""
         self.version = None
-        if self.client is None:  # a pass that only puts a picture that was fetched in its round: there is nothing to draw
+        if self.client is None and self.pool is None:  # a pass that only puts a picture that was fetched in its round: there is nothing to draw
             return
-        with contextlib.suppress(comfy.ComfyError):
-            self.version = self.client.version().version
+        if self.client is not None:
+            with contextlib.suppress(comfy.ComfyError):
+                self.version = self.client.version().version
         items = self.one["items"]
         todo = [each for each in items if each["state"] in ("waiting", "queued") or (each["state"] == "failed" and self.one.get("retry"))]
         for place, each in enumerate(todo):
@@ -800,6 +845,7 @@ class _Painter:
 
     def still_nowhere(self, each: dict) -> bool:
         """Whether a job that was told as not had is still neither in the queue nor in the history, both of which could be read: then one look is enough, and it stays not had."""
+        self.use(each)
         try:
             nowhere = self.client._where(each["job"])[0] is None and not self.adopt(each)
         except comfy.ComfyError:
@@ -811,6 +857,7 @@ class _Painter:
     def make(self, each: dict) -> None:
         """Draws the picture of an item, or looks for the job that was sent for it. An item that has a job is never sent again, unless it is sure that the job made nothing (out)."""
         job = self.jobs[each["item"]]
+        self.use(each)
         if not each.get("job") and (live := _live(_sent(self.state), self.one, each)) is not None:  # the list of what was sent knows better than the item: that job is looked for
             each.update(state="queued", job=live["job"] or "unknown")
             self.save()
@@ -819,6 +866,8 @@ class _Painter:
         while True:
             try:
                 if not each.get("job"):
+                    if self.pool is not None and not self.pick(job, each):
+                        return
                     self.room()
                     self.card()
                     resumed = self.adopt(each)
@@ -827,6 +876,11 @@ class _Painter:
                 self.client.wait(each["job"])
                 self.collect(each, None if resumed else round(time.time() - each["submitted"], 2))
                 return
+            except _Gone as gone:
+                if how := self.fail_over(each, job, gone):
+                    resumed = resumed and how == "again"
+                    continue
+                raise
             except comfy.Failed as failure:
                 self.out(each, str(failure))
                 if failure.out_of_memory and not each.get("freed"):
@@ -852,6 +906,9 @@ class _Painter:
                 self.fail(each, str(refused))
                 return
             except comfy.Unreachable as gone:
+                if self.pool is not None and not self.answers() and (how := self.fail_over(each, job, gone)):
+                    resumed = resumed and how == "again"
+                    continue
                 if not each.get("job") or not self.answers():
                     self.save()
                     raise _Stopped(str(gone)) from None
@@ -871,6 +928,97 @@ class _Painter:
                     return
                 self.fail(each, str(error))
                 return
+
+    def use(self, each: dict) -> None:
+        """With a list of servers, makes the server that has the job of an item the one that is asked about it: the one it was sent to, or the first of the list for a job of before the list."""
+        if self.pool is None or not each.get("job"):
+            return
+        name = each.get("server") or self.pool.before_name()  # a job with no server was sent before the list, to the server that the config named then, whatever the order is now
+        client = self.pool.client_of(name)
+        if client is None:
+            if name is None:
+                raise _Stopped(f'the job of {each["item"]} was sent before the list of servers, to the server that the config named then, and the list does not say which that is. Put that server back with python kc.py servers add NAME --before (and its --address or --host), and run the same command again: it looks for the job there first.')
+            raise _Stopped(f'the job of {each["item"]} was sent to the server "{name}", which is not in the list of servers now. Put it back (python kc.py servers add {name} with its --address or --host) and run the same command again: it looks for the job there first.')
+        self.client, self.current = client, name
+
+    def take(self, chosen: "servers.Chosen") -> None:
+        """Makes the server that a job is given to the one of this painter, and remembers the servers that this run started and the version of each."""
+        assert self.pool is not None
+        name = chosen.member.name
+        self.client, self.current = chosen.client, name
+        if name not in self.versions:
+            with contextlib.suppress(comfy.ComfyError):
+                self.versions[name] = chosen.client.version().version
+        if self.version is None:
+            self.version = self.versions.get(name)
+        if self.pool.started and any(self.one.get("servers", {}).get(started) != info for started, info in self.pool.started.items()):
+            self.one["servers"] = {**self.one.get("servers", {}), **_copy(self.pool.started)}  # added to what an earlier run of this pass started: those are stopped too
+            self.save()
+
+    def pick(self, job: dict, each: dict) -> bool:
+        """Gives the job of an item to the first server of the list that can take it now. False if none ever can (the item fails, and says why); _Stopped if none can now."""
+        assert self.pool is not None
+        try:
+            self.take(self.pool.choose(self.pool.need_for(job)))
+        except servers.NoServer as error:
+            if error.permanent:
+                self.fail(each, str(error))
+                return False
+            self.save()
+            raise _Stopped(str(error)) from None
+        return True
+
+    def reopen_tunnel(self, each: dict) -> bool:
+        """Only the tunnel to a server on another machine failed, and its server goes on: asks the other machine over ssh whether ComfyUI runs there, and if it does opens the tunnel again (a few times in a run).
+
+        True: the tunnel is open again, and a job that was sent there is waited for. False: the server is not on another machine, the other machine says that ComfyUI does not run there (or cannot be asked), or ComfyUI runs there
+        but the tunnel cannot be had and nothing was sent for the item: the server is passed over. _Stopped: ComfyUI runs there but the tunnel cannot be had again (or was lost too often) and a job was sent for the item:
+        it may be running or done, so it is never given up or sent again.
+        """
+        one = self.pool.find(self.current) if self.pool is not None else None
+        if one is None or one.remote is None:
+            return False
+        try:
+            there = remote._kc(one.remote, ["comfy", "status"])
+        except (server.ServerError, formats.FormatError, OSError):  # RemoteError is a ServerError
+            return False
+        if not (isinstance(there, dict) and there.get("running") is True):
+            return False
+        why = f"it was lost {MOST_REOPENS} times in this run" if self.reopened.get(one.name, 0) >= MOST_REOPENS else None
+        if why is None:
+            self.reopened[one.name] = self.reopened.get(one.name, 0) + 1
+            try:
+                remote._open_tunnel(server._home(self.home), one.remote, REOPEN_WAIT_S, 1.0)
+            except (server.ServerError, formats.FormatError, OSError) as error:
+                why = f"it could not be opened again: {str(error)[:200]}"
+        if why is None:
+            self.say(f"the tunnel to the server {one.name} was lost and ComfyUI goes on running there: the tunnel is open again")
+            if self.answers():
+                return True
+            why = "it is open but ComfyUI does not answer through it"
+        if not each.get("job"):  # nothing was sent for it: it can go to another server
+            return False
+        self.save()
+        raise _Stopped(f"the tunnel to the server {one.name} is lost and {why}, but the other machine says that ComfyUI goes on running there, so the job of {each['item']} may be running or done: it is kept, and nothing is sent again for it. Run the same command again once the tunnel can be had (python kc.py servers start {one.name} opens it): it looks for that job first.")
+
+    def fail_over(self, each: dict, job: dict, why: Exception) -> "str | None":
+        """The server of the job does not answer. "again" if only its tunnel failed and is open again: go on as before. "moved" if another server of the list can take the job:
+        the job that was sent there (it cannot be had from a server that is gone) is given up, with the reason, and is sent again, with the same seed and workflow, to that one.
+        None if there is none: the run stops, and the job is looked for again at the next run."""
+        if self.pool is None or self.current is None:
+            return None
+        if self.reopen_tunnel(each):
+            return "again"
+        name = self.current
+        self.pool.mark_down(name, f"it stopped answering during this run ({str(why)[:200]})")
+        try:
+            self.take(self.pool.choose(self.pool.need_for(job)))
+        except servers.NoServer:
+            return None
+        if each.get("job"):
+            self.out(each, f"the server {name} stopped answering, so this job is sent again, with the same seed and workflow, to {self.current}")
+        self.say(f"the server {name} stopped answering: {each['item']} goes to {self.current}")
+        return "moved"
 
     def settle(self, each: dict, error: Exception, sure: bool) -> None:
         """A job that cannot be followed, after looking again: fails the item if the job certainly ended badly or is out of the queue (it may be sent again), otherwise leaves it as sent, with its job number, and stops the run.
@@ -988,13 +1136,15 @@ class _Painter:
             try:
                 waiting = [job for job in self.client.queue().pending if job.ours]
             except comfy.Unreachable as gone:
-                raise _Stopped(str(gone)) from None
+                raise _Gone(str(gone)) from None
             if len(waiting) < MOST_WAITING:
                 return
             time.sleep(ROOM_POLL_S)
 
     def card(self) -> None:
         """Waits while the card is busy by the limits of the machine config; stops the run if it stays busy."""
+        if self.pool is not None:  # the servers of the list are told apart by how busy they are, which was looked at when the job was given to one
+            return
         if remote.in_use(self.home):  # the card that server.load would look at is the one of this machine, not the one that draws
             return
         done = server.wait_until_free(self.home, say=self.say)
@@ -1036,8 +1186,10 @@ class _Painter:
                 if _live(sent, self.one, each) is not None:
                     raise GenerateError(f"a job was sent for {each['item']} already, and it may have made the picture: nothing was sent.")
                 number = str(uuid.uuid4())
-                sent.append({"pass": self.one["number"], "item": each["item"], "job": number})
+                sent.append({"pass": self.one["number"], "item": each["item"], "job": number, **({"server": self.current} if self.pool is not None and self.current else {})})
                 each.update(state="queued", job=number, submitted=time.time(), attempts=each.get("attempts", 0) + 1)
+                if self.pool is not None and self.current:  # which server made the picture, and with which version of ComfyUI
+                    each.update(server=self.current, **({"version": self.versions[self.current]} if self.current in self.versions else {}))
                 self.save()
                 return number
         except locks.Busy as error:
@@ -1058,7 +1210,7 @@ class _Painter:
             raise
         except comfy.NotSent as gone:
             self.out(each, str(gone))
-            raise _Stopped(str(gone)) from None
+            raise _Gone(str(gone)) from None
         except comfy.Rejected as rejected:  # a 4xx answer: the job was not accepted, whatever the server may say of why, and that picture fails
             self.out(each, str(rejected))
             self.fail(each, str(rejected))
@@ -1161,6 +1313,10 @@ class _Painter:
     def look(self, each: dict) -> bool:
         """One look for the job of an item that is not had, which sends nothing and does not wait for a job: True if its picture was fetched."""
         try:
+            self.use(each)
+        except _Stopped:  # the server it was sent to is not in the list any more: nothing can be looked at
+            return False
+        try:
             where, entry = self.client._where(each["job"])
             if where != "done":
                 return False
@@ -1238,6 +1394,11 @@ class _Painter:
             if each["state"] != "queued" or not each.get("job"):
                 continue
             out = False
+            try:
+                self.use(each)
+            except _Stopped:
+                left += 1
+                continue
             if self.is_ours(each):
                 with contextlib.suppress(comfy.ComfyError):
                     out = bool(self.take_out(each))
@@ -1337,8 +1498,8 @@ def _origin(job: dict, each: dict, plan_id: str, version: "str | None", extra: "
     origin["plan"] = plan_id
     if each.get("small"):
         origin["pixel"] = each["pixel"]
-    if version:
-        origin["comfyui"] = version
+    if each.get("version") or version:  # the server that drew it, when there are several, says its own version
+        origin["comfyui"] = each.get("version") or version
     if "seconds" in each:
         origin["seconds"] = each["seconds"]
     origin.update(extra or {})
@@ -1379,6 +1540,14 @@ def _make_pass(state: dict, document: dict, action: str, jobs: "list[dict]", ext
     return one
 
 
+def _pool(home: "str | Path | None", root: Path, document: dict, say: "Callable[[str], None]", token: "str | None" = None) -> "servers.Pool":
+    """The servers of the list as this plan uses them. GenerateError if the config cannot be read."""
+    try:
+        return servers.Pool(home, root, document["recipe"], _client_name(document["id"]), say, token=token)
+    except (server.ServerError, formats.FormatError, OSError) as error:
+        raise GenerateError(str(error)) from None
+
+
 def _server(home: "str | Path | None", say: "Callable[[str], None]", recipe: str, root: Path) -> "tuple[comfy.Comfy, bool, int | None]":
     """The server, started if there was none, whether it was started by this call, and, for a server on another machine that was started now, its pid over there.
 
@@ -1402,18 +1571,56 @@ def _server(home: "str | Path | None", say: "Callable[[str], None]", recipe: str
 
 
 def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable[[str], None]", token: "str | None" = None) -> dict:
-    """Stops the server if this run started it, its queue is empty and it is not to be kept; says what was done and why."""
-    started = bool(one.get("server", {}).get("started"))
+    """Stops the server if this run started it, its queue is empty and it is not to be kept; says what was done and why.
+
+    With a list of servers (the pass has "servers", or the config has the list) each server that this run started is looked at on its own, by the same rules.
+    """
+    if "servers" in one or servers.configured(home):
+        return _end_servers(home, one, keep, say, token)
+    return _end_one(home, None, one.get("server", {}), one, keep, say, token)
+
+
+def _end_servers(home: "str | Path | None", one: dict, keep: bool, say: "Callable[[str], None]", token: "str | None") -> dict:
+    """_end_server for the servers of the list: the answer of each in "servers", and the sum of them."""
+    started = {name: mine for name, mine in (one.get("servers") or {}).items() if mine.get("started")}
+    if one.get("server", {}).get("started"):  # the server that a run of before the list started: it is the one that the config named then
+        try:
+            before = next((each.name for each in servers.members(home) if each.before), None)
+        except (server.ServerError, formats.FormatError, OSError):
+            before = None
+        started.setdefault(before or "comfyui", one["server"])
+    if not started:
+        return {"started_by_this_run": False, "stopped": False, "why": "this run did not start any server", "servers": {}}
+    results: "dict[str, dict]" = {}
+    for name, mine in started.items():
+        try:
+            found = servers.member(home, name)
+        except (server.ServerError, formats.FormatError, OSError):
+            found = None
+        if found is None:
+            results[name] = {"started_by_this_run": True, "stopped": False, "why": "the server is not in the list of servers any more, so it was left alone"}
+        else:
+            results[name] = _end_one(home, found, mine, one, keep, say, token)
+    return {
+        "started_by_this_run": True,
+        "stopped": all(each["stopped"] for each in results.values()),
+        "why": "; ".join(f"{name}: {each['why']}" for name, each in results.items()),
+        "servers": results,
+    }
+
+
+def _end_one(home: "str | Path | None", found: "servers.Member | None", mine: dict, one: dict, keep: bool, say: "Callable[[str], None]", token: "str | None") -> dict:
+    """The rules of _end_server for one server: mine is what the pass remembers of it, found the server of the list (None for the one server of a config without a list)."""
+    started = bool(mine.get("started"))
     if not started:
         return {"started_by_this_run": False, "stopped": False, "why": "this run did not start it"}
     if keep:
-        return {"started_by_this_run": True, "stopped": False, "why": "kept for the redoing; stop it with the comfy stop command when the round is done"}
+        return {"started_by_this_run": True, "stopped": False, "why": "kept for the redoing; stop it with the comfy stop command when the round is done" if found is None else f"kept for the redoing; stop it with python kc.py servers stop {found.name} when the round is done"}
     if _not_had(one):  # ComfyUI forgets its jobs when it stops, and a picture that was drawn and could not be fetched would be lost: --stop-server does not change that
-        return {"started_by_this_run": True, "stopped": False, "why": f"kept, whatever was asked: a picture that was drawn could not be fetched yet ({', '.join(each['item'] for each in _not_had(one))}), and ComfyUI forgets its jobs when it stops. Run the same command again to fetch it; stop ComfyUI afterwards with {_stop_command(home)}"}
-    mine = one.get("server", {})
+        return {"started_by_this_run": True, "stopped": False, "why": f"kept, whatever was asked: a picture that was drawn could not be fetched yet ({', '.join(each['item'] for each in _not_had(one))}), and ComfyUI forgets its jobs when it stops. Run the same command again to fetch it; stop ComfyUI afterwards with {_stop_command(home, found)}"}
     if "remote_pid" in mine:  # a server on another machine: the one that this run started is the one that the other machine says has this pid, and was started by KeepCool
         try:
-            there = remote.status(home)["kc"] or {}
+            there = (remote.status(home) if found is None else remote.status(home, of=found.remote))["kc"] or {}
         except (server.ServerError, formats.FormatError, OSError):
             there = {}
         comfy_there = there.get("comfy") if there.get("ok") else None
@@ -1422,26 +1629,35 @@ def _end_server(home: "str | Path | None", one: dict, keep: bool, say: "Callable
     elif mine.get("pid") is None and mine.get("by") != token:  # which server it was is not known (a remote one, or a state from elsewhere), and this is not the run that started it
         return {"started_by_this_run": True, "stopped": False, "why": "it is not known which server this run started, so it was left alone"}
     if mine.get("pid") is not None:
-        now = server.read_record(server._home(home)) or {}
+        home_path = server._home(home)
+        now = (server.read_record(home_path) if found is None else server.read_record(home_path, found.settings().record)) or {}
         if (now.get("pid"), now.get("began")) != (mine["pid"], mine.get("began")):
             return {"started_by_this_run": True, "stopped": False, "why": "the server that this run started is not the one that is there now, so it was left alone"}
     try:
-        done = remote.stop(home)["server"] if remote.in_use(home) else server.stop(home)
+        if found is None:
+            done = remote.stop(home)["server"] if remote.in_use(home) else server.stop(home)
+        else:
+            done = servers.stop_one(home, found.name)
+            done = done["server"] if found.remote is not None else done
     except server.ServerError as error:
         return {"started_by_this_run": True, "stopped": False, "why": str(error)}
     if not done.get("stopped"):
         return {"started_by_this_run": True, "stopped": False, "why": str(done.get("reason") or "the server was not stopped")}
-    say("ComfyUI, which this run started, was stopped")
+    say("ComfyUI, which this run started, was stopped" if found is None else f"the server {found.name}, which this run started, was stopped")
     return {"started_by_this_run": True, "stopped": True, "why": "this run started it, its queue was empty and it was not to be kept"}
 
 
-def _stop_command(home: "str | Path | None") -> str:
-    """The command that stops the server that this run uses: over the tunnel, or on this machine."""
+def _stop_command(home: "str | Path | None", found: "servers.Member | None" = None) -> str:
+    """The command that stops the server that this run uses: the one of the list by its name, or over the tunnel, or on this machine."""
+    if found is not None:
+        return f"python kc.py servers stop {found.name}"
     return "python kc.py remote stop" if remote.in_use(home) else "python kc.py comfy stop"
 
 
 def _connect_command(home: "str | Path | None") -> str:
-    """The command that connects to the server (and starts it if it is not running): over the tunnel, or on this machine."""
+    """The command that connects to the server (and starts it if it is not running): one of the list by its name, or over the tunnel, or on this machine."""
+    if servers.configured(home):
+        return "python kc.py servers start NAME (python kc.py servers status says which)"
     return "python kc.py remote start" if remote.in_use(home) else "python kc.py comfy start"
 
 
@@ -1557,6 +1773,8 @@ def _refuse_a_round_of_less(root: Path, folder: Path, earlier: dict, plan_id: st
 def _running_server(home: "str | Path | None") -> "comfy.Comfy | None":
     """The server, if it is running: to look for a picture that is not had nothing is started, because a server that starts knows of no job."""
     try:
+        if servers.configured(home):
+            return servers.first_running(home)
         if remote.in_use(home):
             tunnel = remote.status(home)["tunnel"]
             return comfy.Comfy(tunnel["address"]) if tunnel["answers"] else None
@@ -1575,6 +1793,7 @@ def _look_again(root: Path, folder: Path, document: dict, number: int, home: "st
     client = _running_server(home)
     if client is None:
         return None
+    pool = _pool(home, root, document, say) if servers.configured(home) else None
     state_path = folder / "state.json"
     with _claimed(root, state_path, document["id"]) as state:
         one = next((each for each in state["passes"] if each["number"] == number), None)
@@ -1583,7 +1802,7 @@ def _look_again(root: Path, folder: Path, document: dict, number: int, home: "st
         client.client = _client_name(document["id"])
         pass_folder = inside.place(root, folder / f"pass-{number}")
         pass_folder.mkdir(exist_ok=True)
-        painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], number, document.get("label")), home, say, 0)
+        painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], number, document.get("label")), home, say, 0, pool=pool)
         try:
             with _terminating():
                 return [each["item"] for each in _not_had(one) if painter.look(each)]
@@ -1718,6 +1937,15 @@ def _pixel_told(one: dict) -> dict:
     }
 
 
+def _made_by(one: dict) -> "dict[str, list[str]]":
+    """With a list of servers: the items that each server made, in the order of the pass."""
+    found: "dict[str, list[str]]" = {}
+    for each in one["items"]:
+        if each["state"] == "done" and each.get("server"):
+            found.setdefault(each["server"], []).append(each["item"])
+    return found
+
+
 def _drawn(one: dict, name: "str | None", extra: dict) -> dict:
     return {
         "stopped": False,
@@ -1730,6 +1958,7 @@ def _drawn(one: dict, name: "str | None", extra: dict) -> dict:
         "seconds": round(sum(each.get("seconds", 0) for each in one["items"]), 2),
         **({"pixel": _pixel_told(one)} if "pixel" in one else {}),
         **({"replaced_round": one["replaced_round"]} if one.get("replaced_round") else {}),
+        **({"made_by": _made_by(one)} if any(each.get("server") for each in one["items"]) else {}),
         **extra,
     }
 
@@ -1779,23 +2008,27 @@ def _go(
             if not ended:
                 ended.append(_end_server(home, one, keep_when_auto if keep is None else keep, say, state["runner"]["token"]))
 
+        pool: "servers.Pool | None" = None
         with (contextlib.nullcontext() if by_command else server.drawing(home)), _terminating():
             painter = None
             try:
+                pool = None if by_command else (_pool(home, root, document, say, state["runner"]["token"]) if servers.configured(home) else None)
                 if by_command:
                     client, started, pid_there = None, False, None
+                elif pool is not None:  # each job is given to a server when it is sent: they are started, and ended, one by one
+                    client = None
                 elif one.get("reopened"):  # nothing is drawn, so no server is needed: one that runs says its version
                     client, started, pid_there = _running_server(home), False, None
                 else:
                     client, started, pid_there = _server(home, say, document["recipe"], root)
-                if started and remote.in_use(home):
+                if pool is None and started and remote.in_use(home):
                     one["server"] = {"started": True, "remote_pid": pid_there, "by": state["runner"]["token"]}  # the pid is the one over there: it is checked with the other machine at the end
-                elif started:
+                elif pool is None and started:
                     record = server.read_record(server._home(home)) or {}
                     one["server"] = {"started": True, "pid": record.get("pid"), "began": record.get("began"), "by": state["runner"]["token"]}  # which server it was: another one that is there days later is not this run's to stop
                 if client is not None:
                     client.client = _client_name(document["id"])
-                painter = (_CommandPainter if by_command else _Painter)(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s, document["at_most"])
+                painter = (_CommandPainter if by_command else _Painter)(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s, document["at_most"], pool)
                 painter.save()
                 painter.draw()
                 painter.reduce(end_server)
@@ -1821,6 +2054,8 @@ def _go(
                 raise
         result = _drawn(one, name, {"folder": str(pass_folder), "resumed": resumed, "wall_s": round(time.monotonic() - began, 1)})
         result.update(_told_not_had(state, document, one, how_to_go_on))
+        if pool is not None and pool.passed_over:
+            result["passed_over"] = list(pool.passed_over)
         if name is None:
             not_had = len(_not_had(one))
             result.update(stopped=True, why="no picture was made", to_go_on=result.get("to_go_on", how_to_go_on), server=_server_left(one, "the run is not finished, so the server is left as it is"))

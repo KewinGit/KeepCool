@@ -40,7 +40,7 @@ Switches, all plain attributes, for the tests: delay (seconds a node takes), slo
 gap_s, drop_after_taking (that many POSTs of a job are queued and then the connection is cut with no answer), hangups
 (that many requests are cut before they are read), refuse (the next jobs are refused with this error), override
 (path to the answer to give instead), ignore_interrupt_id (an older server), combo_style, gate (the node "Hold" runs until
-it is set), and the methods restart(), enqueue() and stop().
+it is set), and the methods restart(), enqueue() and stop(); go_dark() and come_back() make it stop listening on its port and listen there again, with all it had.
 """
 
 from __future__ import annotations
@@ -148,6 +148,10 @@ class FakeComfy:
         self.ignore_interrupt_id = False
         self.combo_style = "list"
         self.gate = threading.Event()
+        self.vram_total = 25769803776  # bytes of video memory that /system_stats says
+        self.other_use = 1769803776  # bytes that other programs use of it
+        self.loaded_idle = 0  # of those, the bytes that nothing uses now: they are in torch_vram_free, and in vram_free with it
+        self.loaded = 0  # bytes that the server itself holds for the models it keeps loaded: its vram_free leaves them out, as the real one does, and torch_vram_total is what it holds
         self.models = list(MODELS)
         self.sound_models: "dict[str, list[str]]" = {name: list(files) for name, files in SOUND_MODELS.items()}
         self.files: "dict[tuple[str, str, str], bytes]" = {}
@@ -185,6 +189,20 @@ class FakeComfy:
             self.wake.notify_all()
         self._http.shutdown()
         self._http.server_close()
+
+    def go_dark(self) -> None:
+        """Stops listening, as a server that was shut down does, and keeps everything else: its models, its history and its port, so that come_back() is the same server again.
+
+        A connection is refused from now on. The worker goes on, so a job that was running ends and goes into the history.
+        """
+        self._http.shutdown()
+        self._http.server_close()
+
+    def come_back(self) -> None:
+        """Listens again on the port it had, as a server that was started again does."""
+        self._http = ThreadingHTTPServer(("127.0.0.1", self.port), _handler_for(self))
+        self._http.daemon_threads = True
+        threading.Thread(target=self._http.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     def restart(self) -> None:
         """The server forgets the queue, the running job and the history, as when its process is started again."""
@@ -482,9 +500,12 @@ class FakeComfy:
                 "output_name": kind["outputs"], "name": name, "display_name": name, "description": "", "python_module": "nodes", "category": kind["category"], "output_node": kind["output_node"]}
 
     def _system_stats(self) -> dict:
+        # As ComfyUI says them: torch_vram_total is what torch reserved, torch_vram_free the part of it that nothing uses, and vram_free the free memory of the card
+        # plus that part. A server that holds models it does not use now (loaded_idle) shows them in both.
+        active = max(0, self.loaded - self.loaded_idle)
         return {"system": {"os": "win32", "ram_total": 34359738368, "ram_free": 20000000000, "comfyui_version": "0.4.2", "required_frontend_version": "1.0.0", "installed_templates_version": "1.0.0",
                            "required_templates_version": "1.0.0", "python_version": "3.12.0", "pytorch_version": "2.8.0", "embedded_python": False, "argv": ["server"]},
-                "devices": [{"name": "cuda:0 Fake GPU : native", "type": "cuda", "index": 0, "vram_total": 25769803776, "vram_free": 24000000000, "torch_vram_total": 25769803776, "torch_vram_free": 23000000000}]}
+                "devices": [{"name": "cuda:0 Fake GPU : native", "type": "cuda", "index": 0, "vram_total": self.vram_total, "vram_free": max(0, self.vram_total - self.other_use - active), "torch_vram_total": self.loaded, "torch_vram_free": self.loaded - active}]}
 
     def _upload(self, content_type: str, body: bytes) -> "tuple[int, bytes, str]":
         message = BytesParser(policy=policy.HTTP).parsebytes(b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + body)

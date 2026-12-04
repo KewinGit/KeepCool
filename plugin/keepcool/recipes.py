@@ -1078,8 +1078,11 @@ def again_jobs(project: "str | Path", recipe: str, origins: "list[dict]") -> "li
 # Checking
 
 
-def _server_problems(address: str, filled: "list[dict]") -> "list[str]":
-    """What the server at address does not have of the models, samplers and schedulers that the filled workflows name."""
+def _server_problems(address: str, filled: "list[dict]", raise_down: bool = False) -> "list[str]":
+    """What the server at address does not have of the models, samplers and schedulers that the filled workflows name.
+
+    A server that does not answer is a problem in the list; with raise_down it is comfy.Unreachable instead, for a caller that must tell a server that lacks something from one that could not be asked.
+    """
     try:
         server = comfy.Comfy(address)
     except (ValueError, comfy.ComfyError) as error:
@@ -1091,6 +1094,8 @@ def _server_problems(address: str, filled: "list[dict]") -> "list[str]":
                 try:
                     offered[(kind, name)] = server.available(kind, name)
                 except comfy.Unreachable as error:
+                    if raise_down:
+                        raise
                     return [*problems, str(error)]
                 except comfy.ComfyError as error:
                     offered[(kind, name)] = None
@@ -1116,6 +1121,8 @@ def _server_problems(address: str, filled: "list[dict]") -> "list[str]":
                     try:
                         declared[key] = server.limits(*key)
                     except comfy.Unreachable as error:
+                        if raise_down:
+                            raise
                         return [*problems, str(error)]
                     except comfy.ComfyError:
                         declared[key] = (None, None)  # the server does not say, or has not the node: nothing to compare with
@@ -1138,7 +1145,7 @@ def _listed_models(project: Path) -> "list[str] | None":
     return [each if isinstance(each, str) else each.get("file") for each in config["models"] if isinstance(each, (str, dict))]
 
 
-def check(project: "str | Path", recipe: str, address: "str | None" = None) -> dict:
+def check(project: "str | Path", recipe: str, address: "str | None" = None, raise_down: bool = False) -> dict:
     """Everything wrong with a recipe, its styles and its workflow, in one go and without a server: {"recipe", "ok", "problems",
     "warnings", "subjects"}. A model that the workflow needs and the list of models of keepcool.json does not name is a warning.
 
@@ -1168,7 +1175,7 @@ def check(project: "str | Path", recipe: str, address: "str | None" = None) -> d
         if not filled:
             warnings.append("the server was not asked: there is no workflow to ask about, because of the problems above")
         else:
-            problems += _server_problems(address, filled)
+            problems += _server_problems(address, filled, raise_down)
     return {"recipe": recipe, "ok": not problems, "problems": problems, "warnings": warnings, "subjects": len(work.document["subjects"])}
 
 

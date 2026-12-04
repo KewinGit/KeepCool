@@ -23,7 +23,9 @@ example, "judge the icons in `out/icons`". The pages are served only on your
 machine. ComfyUI is optional, and needed only to generate. It may run on
 another machine that you reach with ssh (`python plugin/kc.py remote config ...`):
 KeepCool starts it there, reaches it through a tunnel, and downloads its models
-there. If that machine runs Windows, somebody must be logged in on it.
+there. If that machine runs Windows, somebody must be logged in on it. Several
+servers, on this machine and on others, can be listed in an order of priority
+(see "Several ComfyUI servers").
 
 ## Install
 
@@ -628,6 +630,78 @@ The origin of each sound says the command (its name and its line as it was), the
 (a new seed, or words added to the prompt). A redo is refused if the line of the command, or the recipe, changed since the sound was made: make a new plan.
 A sound made by a command is not drawn again beside an approved one when something changes (there are no model files to compare).
 
+## Several ComfyUI servers
+
+The machine config (`config.json` in the `.keepcool` folder of your home) may list servers in an order of
+priority. Each has a name (letters, digits, `-` and `_`), is on this machine or on another one, and may have its
+own limits for when it counts as busy. The list is written by commands, and like the host and the paths of a
+machine that you reach with ssh, it is read from that file only, never from a file of a project:
+
+```
+python plugin/kc.py servers add desk --address http://127.0.0.1:8188 --start-command '["python", "main.py"]'
+python plugin/kc.py servers add big --host gpu-box --python /usr/bin/python3 --kc /opt/keepcool/plugin/kc.py --system posix --local-port 8190
+python plugin/kc.py servers list
+python plugin/kc.py servers move big --to 1
+python plugin/kc.py servers remove desk
+python plugin/kc.py servers status
+```
+
+`servers add` takes the same things as `comfy config` (a server on this machine: `--address`, `--start-command`) and
+`remote config` (a server on another machine: `--host`, `--python`, `--kc`, `--port`, `--local-port`, `--ssh`,
+`--system`), `--wait-above-gpu-percent` and `--wait-below-free-vram-mb` for its own limits (the `load` of the config is
+the default of the servers that have none), and `--position` for its place. Each server on another machine has its own
+tunnel, and no two servers may use the same port of this machine: the config is refused if they do. `servers start NAME`
+and `servers stop NAME` start and stop one by name. A config that has no list, with only `comfyui` or only `remote`,
+is exactly one server and works as before; the first `servers add` keeps that server as the first of the list, under
+the name `comfyui` or `remote`.
+
+**Which server takes a job.** Each job goes to the first server in the order for which all of this holds when it is sent:
+
+- It answers, or it does not run but can be started: a server that is off, on a machine that answers, is started and
+  used. A server whose machine does not answer, or whose start fails, is passed over, and the answer says why.
+- It is not busy. Busy means that its queue has jobs of other programs than KeepCool (running or waiting), or that its
+  graphics card is over its limits. KeepCool's own jobs, those of other sessions of KeepCool too, never make a server
+  busy, so a round usually stays on one server. For a server on another machine the card is read by KeepCool over
+  there, through ssh (it sees the use of the card and the programs on it); only where nvidia-smi is not there, and the
+  tunnel stands, the free video memory that ComfyUI itself reports is compared with the limit.
+- It has the models that the workflow loads: the server is asked, as before sending.
+- Its video memory in all is at least what the job needs. The estimate is the size of the largest model file that the
+  workflow loads plus 1 GiB. The size of a model file is the `bytes` that `keepcool.json` declares for it, or the size of
+  the file on this machine. A recipe may state the memory itself with `"vram_gb": 12` (GiB), which then wins over the
+  estimate. If the size of any model file is not known, the estimate is unknown, no server is passed over for memory, and
+  the plan says so.
+
+KeepCool does not wait for a busy server while another can take the job: it passes to the next. It waits only when every
+server that could take the job is busy, and then on the first of them in the order. A job that no server can ever take
+(too little video memory, missing models) fails with the reason, and the plan has said so beforehand.
+
+A recipe of sounds on ComfyUI goes through the list like a picture recipe (memory, models, fallback). A recipe of sounds made by a command of the project uses no server: none is chosen, started or waited for, its plan has no part `servers`, and its run records no server for its items.
+
+**The plan** (`generate plan`) has a part `servers` when the config has a list: for each server in order whether it
+answers, whether it is busy and why, which items it would take now, and why it would not take the others. It starts
+nothing, and the yes of the person covers the pictures, not the servers. **The run** puts the server that made each
+picture in its state (`state.json`, field `server` of each item) and says it in the answer (`made_by`, and `passed_over`
+for the servers that were passed over and why). The card of a server on this machine is looked at
+before every picture; a server on another machine, which takes a call of ssh, at most every 30 seconds.
+
+**When a server goes away** in the middle of a round (it was stopped, its machine or its tunnel was lost), the pictures
+that were not had are sent again, with the same seeds and the same workflows, to the next server that can take them;
+the job that was sent to the server that went away is given up, with the reason (it counts against what the yes
+covers, like any job that was sent). If only the tunnel to a server on another machine was lost and ComfyUI goes on
+running there (KeepCool asks that machine over ssh), the tunnel is opened again and the job is waited for, not given up; if it cannot be opened again (or was
+lost too often in the run) while that machine says that ComfyUI runs, the run stops with the job kept and never sends it again: run the same command once the tunnel can be had.
+A server that failed is tried again after 30 seconds, so a passing failure (a request that timed out, say) does not
+keep it out for the whole run; only a real answer, that it lacks a model or has too little memory, is final for the job.
+The job of a run from before the list belongs to the server that the config named then, which the list marks with
+`"before": true`, wherever it stands in the order. A server that was taken out of the list while such jobs were open is put back with `servers add NAME --before` (it is
+marked by itself when KeepCool still remembers a server of that name and none is marked). Pictures that were had are kept. If no other server can take the job, the run
+stops as it always did, and the same command again looks for the job on the server it was sent to.
+
+**Stopping.** Each server that a run started is stopped by the rules that hold for one server: only one that KeepCool
+started, only with an empty queue, never one that has jobs of somebody else, and never while a picture of its pass is not
+had. `servers status` (and `comfy status` or `remote status` when the config has a list) shows every server in
+order: whether it answers, whether it is busy and why, its video memory, and the jobs of KeepCool in its queue.
+
 ## What is where
 
 | Place | What it holds | In git |
@@ -635,7 +709,7 @@ A sound made by a command is not drawn again beside an approved one when somethi
 | `keepcool/keepcool.json`, `rules.json`, `styles/`, `recipes/`, `workflows/` | the settings, the rules, how pictures are made | yes |
 | `keepcool/votes/`, `keepcool/approved/` | what you chose, and the approved pictures | yes |
 | `keepcool/rounds/`, `keepcool/generated/` | working copies, which can be cleaned | no |
-| `.keepcool` in your home folder | this machine: approved commands, open pages, where ComfyUI is | never |
+| `.keepcool` in your home folder | this machine: approved commands, open pages, where ComfyUI is (one server, or a list in an order of priority), what was started and the tunnels | never |
 
 ## Layout of this repository
 

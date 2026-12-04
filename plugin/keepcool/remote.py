@@ -1,6 +1,9 @@
 """ComfyUI on another machine: the project and Claude are here, ComfyUI and the graphics card are there.
 
-Two machines, here called this one and the other one. This one reaches the other with ssh, with no password (a key), and
+Two machines, here called this one and the other one. The "remote" of the machine config names one such machine; a config may also list
+several servers, some of them on other machines (servers.py), and then each of those has a Remote of its own, named after it, with
+its own tunnel port and its own record and log (tunnel-NAME.json, tunnel-NAME.log), and every function here takes it as "of". Everything
+below holds for each of them on its own. This one reaches the other with ssh, with no password (a key), and
 ComfyUI there has no password either, so it listens on 127.0.0.1 over there and is reached through a tunnel: an ssh process on
 this machine that forwards a port of this machine to the port of ComfyUI on the other, "ssh -N -L 127.0.0.1:LOCAL:127.0.0.1:PORT".
 So the address of ComfyUI on this machine is still one on this machine, which is the only kind that comfy.py accepts, and
@@ -20,7 +23,7 @@ posix kind with shlex. cmd.exe takes away the first and the last quote of a comm
 path with a space in it, so the command starts with call. Values that cmd.exe reads in its own way (quotes, %, !, ^, &, |, <, >,
 line breaks) are refused, not quoted.
 
-What was opened is remembered in tunnel.json: the pid and the moment the process began, as server.json does for the server, so
+What was opened is remembered in tunnel.json (tunnel-NAME.json for a server of the list): the pid and the moment the process began, as server.json does for the server, so
 that only that process is ever ended, and never another one that came to have its number.
 
 Over there a server that was started by an ssh command dies a few seconds after the connection closes, on Windows. So there
@@ -91,11 +94,22 @@ class Remote:
     local_port: int = 8188
     ssh: "str | None" = None
     system: str = "windows"
+    #: The name of the server in the list "servers" of the machine config (see servers.py); empty for the "remote" of a config that names one server.
+    name: str = ""
 
     @property
     def address(self) -> str:
         """Where ComfyUI is on this machine: the end of the tunnel."""
         return f"http://127.0.0.1:{self.local_port}"
+
+    @property
+    def record_file(self) -> str:
+        """The file of the .keepcool folder that remembers the tunnel: each server of the list has its own, so that the tunnels never take each other's place."""
+        return f"tunnel-{self.name}.json" if self.name else RECORD
+
+    @property
+    def log_file(self) -> str:
+        return f"tunnel-{self.name}.log" if self.name else LOG
 
 
 # The settings
@@ -231,25 +245,25 @@ def _kc(remote: Remote, arguments: "list[str]", *, stdin: "bytes | None" = None,
 # The tunnel
 
 
-def _read_record(home: Path) -> "dict | None":
+def _read_record(home: Path, name: str = RECORD) -> "dict | None":
     try:
-        return formats.read(home / RECORD, "tunnel")
+        return formats.read(home / name, "tunnel")
     except FileNotFoundError:
         return None
 
 
-def _forget(home: Path, pid: int) -> None:
+def _forget(home: Path, pid: int, name: str = RECORD) -> None:
     with contextlib.suppress(FileNotFoundError, formats.FormatError, TimeoutError):
-        with locks.alone(home / RECORD):
-            record = _read_record(home)
+        with locks.alone(home / name):
+            record = _read_record(home, name)
             if record is not None and record["pid"] == pid:
-                (home / RECORD).unlink()
+                (home / name).unlink()
 
 
 def _ours(home: Path, remote: Remote) -> "dict | None":
     """The record of the tunnel if one that KeepCool opened for this host and these ports is alive, else None."""
     try:
-        record = _read_record(home)
+        record = _read_record(home, remote.record_file)
     except formats.FormatError:
         return None
     if record is None or not server.is_alive(record):
@@ -282,19 +296,19 @@ def _tail(path: Path) -> str:
 
 def _open_tunnel(home: Path, remote: Remote, wait_s: float, poll_s: float) -> dict:
     """Opens the tunnel, unless one of ours stands and answers, and waits until ComfyUI answers through it."""
-    log = home / LOG
+    log = home / remote.log_file
     home.mkdir(parents=True, exist_ok=True)
     process: "subprocess.Popen[bytes] | None" = None
     try:
-        with locks.alone(home / RECORD):  # two sessions that start at once make one tunnel
-            record = _read_record(home)
+        with locks.alone(home / remote.record_file):  # two sessions that start at once make one tunnel
+            record = _read_record(home, remote.record_file)
             if record is not None and server.is_alive(record):
                 if _answers(remote) is not None or _answers(remote, SLOW_ASK_S) is not None:  # a ComfyUI that loads a model answers late, and another session may be using this tunnel
                     return {"opened": False, "pid": record["pid"]}
                 server._kill_tree(record["pid"])  # it stands and does not carry: it is ours, and it is made again
             if record is not None:
                 with contextlib.suppress(FileNotFoundError):
-                    (home / RECORD).unlink()
+                    (home / remote.record_file).unlink()
             if (found := _something_else_listens(remote)) is not None:  # the answer of a program on the port would be taken for the tunnel while ssh is still failing to open it
                 raise found
             line = [_ssh_program(remote), *_ssh_options(["-o", "ExitOnForwardFailure=yes"]), "-N", "-L", f"127.0.0.1:{remote.local_port}:127.0.0.1:{remote.port}", "--", remote.host]
@@ -306,13 +320,13 @@ def _open_tunnel(home: Path, remote: Remote, wait_s: float, poll_s: float) -> di
                     server._children.append(process)
             except (OSError, ValueError) as error:
                 raise RemoteError(f"The tunnel could not be opened: {error}") from None
-            formats.write(home / RECORD, "tunnel", {"pid": process.pid, "began": server.process_began(process.pid) or "", "started": formats.timestamp(), "host": remote.host, "port": remote.port, "local_port": remote.local_port, "log": str(log), "command": line})
+            formats.write(home / remote.record_file, "tunnel", {"pid": process.pid, "began": server.process_began(process.pid) or "", "started": formats.timestamp(), "host": remote.host, "port": remote.port, "local_port": remote.local_port, "log": str(log), "command": line})
     except TimeoutError as error:
         raise RemoteError(str(error)) from None
     end = time.monotonic() + wait_s
     while True:
         if process.poll() is not None:  # first: what answers on the port is not our tunnel if the tunnel is gone
-            _forget(home, process.pid)
+            _forget(home, process.pid, remote.record_file)
             raise RemoteError(f"The tunnel to {remote.host} ended at once with {process.returncode}, so port {remote.local_port} of this machine is not forwarded (another program may use it). Its log ({log}) says:\n{_tail(log)}")
         if _answers(remote) is not None:
             break
@@ -322,10 +336,13 @@ def _open_tunnel(home: Path, remote: Remote, wait_s: float, poll_s: float) -> di
     return {"opened": True, "pid": process.pid}
 
 
-def status(home: "str | Path | None" = None) -> dict:
-    """Whether ssh gets in, whether kc.py answers over there, and whether the tunnel stands and carries ComfyUI. Never raises for what is wrong over there."""
+def status(home: "str | Path | None" = None, of: "Remote | None" = None) -> dict:
+    """Whether ssh gets in, whether kc.py answers over there, and whether the tunnel stands and carries ComfyUI. Never raises for what is wrong over there.
+
+    of is the server of the list "servers" to ask about (servers.py), if it is not the "remote" of a config that names one server.
+    """
     home = server._home(home)
-    remote = _need(home)
+    remote = of or _need(home)
     result: dict = {"host": remote.host, "system": remote.system, "ssh": {"ok": False, "problem": None}, "kc": None, "tunnel": {"standing": False, "answers": False, "pid": None, "address": remote.address}}
     try:
         done = _call(remote, ["comfy", "status"])
@@ -338,7 +355,7 @@ def status(home: "str | Path | None" = None) -> dict:
             result["kc"] = {"ok": False, "problem": str(error)}
     except RemoteError as error:
         result["ssh"]["problem"] = str(error)
-    record = _read_record(home)
+    record = _read_record(home, remote.record_file)
     ours = _ours(home, remote) is not None
     result["tunnel"].update(standing=ours, pid=record["pid"] if ours else None, answers=ours and _answers(remote) is not None)
     if (old := _other_tunnel(home, remote)) is not None:
@@ -348,15 +365,15 @@ def status(home: "str | Path | None" = None) -> dict:
     return result
 
 
-def start(home: "str | Path | None" = None, *, wait_s: float = server.START_WAIT_S, poll_s: float = server.START_POLL_S) -> dict:
+def start(home: "str | Path | None" = None, *, wait_s: float = server.START_WAIT_S, poll_s: float = server.START_POLL_S, of: "Remote | None" = None) -> dict:
     """Makes sure ComfyUI over there answers at the end of the tunnel on this machine, and says what was done.
 
     A tunnel that stands and answers is used as it is. Otherwise the other machine is asked to start ComfyUI (which it does
     so that it outlives the connection), and then the tunnel is opened and waited for. The result is that of the start of
-    server.py, with "tunnel" added.
+    server.py, with "tunnel" added. of is the server of the list "servers" to start (servers.py), if it is not the "remote" of a config that names one.
     """
     home = server._home(home)
-    remote = _need(home)
+    remote = of or _need(home)
     record = _ours(home, remote)
     version = _answers(remote) if record is not None else None
     if version is not None:
@@ -364,7 +381,7 @@ def start(home: "str | Path | None" = None, *, wait_s: float = server.START_WAIT
         return {"started": False, "how": "already running", "address": remote.address, "version": version, "waited_s": 0.0, "warnings": [], "tunnel": {"opened": False, "pid": pid}}
     if _other_tunnel(home, remote) is not None:  # opened for the host that was there before: it carries the other machine, and it holds the port
         server.refuse_if_drawing(home)
-        _close(home)
+        _close(home, remote.record_file)
         record = None
     if record is None and (found := _something_else_listens(remote)) is not None:
         raise found
@@ -384,7 +401,7 @@ def ensure(home: "str | Path | None" = None, **options: Any) -> "tuple[Comfy, bo
 def _other_tunnel(home: Path, remote: Remote) -> "dict | None":
     """The record of a tunnel of KeepCool that is alive but is for another host or other ports than the ones now in the config (it was opened before the host was changed), else None."""
     try:
-        record = _read_record(home)
+        record = _read_record(home, remote.record_file)
     except formats.FormatError:
         return None
     if record is None or not server.is_alive(record) or _ours(home, remote) is not None:
@@ -392,7 +409,7 @@ def _other_tunnel(home: Path, remote: Remote) -> "dict | None":
     return record
 
 
-def stop(home: "str | Path | None" = None) -> dict:
+def stop(home: "str | Path | None" = None, of: "Remote | None" = None) -> dict:
     """Asks the other machine to stop its server, and then closes the tunnel that was opened, and only that process.
 
     The server over there is stopped by its own rules: only one that KeepCool started, and only with an empty queue. The tunnel
@@ -400,10 +417,10 @@ def stop(home: "str | Path | None" = None) -> dict:
     server has jobs, since a session may be drawing through the tunnel. In every other case the tunnel is closed: when the
     other machine cannot be reached, has no server that KeepCool started or has refused for another reason, the answer says
     so in "server". The note of a run that draws is kept on the machine of the run only: a "comfy stop" typed over there does
-    not know of a run that draws from here, so it may stop the server between two pictures.
+    not know of a run that draws from here, so it may stop the server between two pictures. of is the server of the list "servers" to stop (servers.py).
     """
     home = server._home(home)
-    remote = _need(home)
+    remote = of or _need(home)
     server.refuse_if_drawing(home)  # the runs of this machine; the other one looks at its own
     try:
         there = _kc(remote, ["comfy", "stop"])
@@ -411,24 +428,24 @@ def stop(home: "str | Path | None" = None) -> dict:
         if server.HAS_JOBS in str(error):
             raise RemoteError(f"The server on {remote.host} was not stopped (the tunnel was left open): {error}") from None
         there = {"stopped": False, "reason": f"the server on {remote.host} was not stopped: {error}"}
-    return {"tunnel": _close(home), "server": there}
+    return {"tunnel": _close(home, remote.record_file), "server": there}
 
 
-def _close(home: Path) -> dict:
+def _close(home: Path, name: str = RECORD) -> dict:
     """Ends the process of the tunnel that KeepCool recorded, if it is still the same process, and forgets the record."""
-    record = _read_record(home)
+    record = _read_record(home, name)
     closed: dict = {"closed": False, "pid": None}
     if record is None:
         closed["reason"] = "KeepCool opened no tunnel"
     elif not server.is_alive(record):
-        _forget(home, record["pid"])
+        _forget(home, record["pid"], name)
         closed.update(pid=record["pid"], reason="the process of the tunnel is gone" + ("; the number belongs to another program now, which was left alone" if server.process_began(record["pid"]) is not None else ""))
     else:
         server._kill_tree(record["pid"])
         end = time.monotonic() + STOP_WAIT_S
         while server.process_began(record["pid"]) == record["began"] and time.monotonic() < end:
             time.sleep(0.1)
-        _forget(home, record["pid"])
+        _forget(home, record["pid"], name)
         closed.update(closed=server.process_began(record["pid"]) != record["began"], pid=record["pid"])
     return closed
 
@@ -582,7 +599,9 @@ def main(arguments: "list[str] | None" = None) -> int:
         if options.action == "config":
             result: Any = configure(options.home, host=options.host, python=options.python, kc=options.kc, port=options.port, local_port=options.local_port, ssh=options.ssh, system=options.system)
         elif options.action == "status":
-            result = status(options.home)
+            from . import servers  # only here: that module needs this one
+
+            result = servers.status(options.home) if servers.configured(options.home) else status(options.home)  # with a list of servers, every one of them in order
         elif options.action == "start":
             result = start(options.home, wait_s=options.wait)
         elif options.action == "stop":

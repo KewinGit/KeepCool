@@ -44,6 +44,10 @@ SAMPLES = {
         "pixel": {"python": "/work/venv/bin/python"},
         "audio": {"python": "/work/audio-venv/bin/python"},
         "remote": {"host": "gpu-box", "python": "C:/Python/python.exe", "kc": "C:/KeepCool/kc.py", "port": 8188, "local_port": 8189, "system": "windows"},
+        "servers": [
+            {"name": "desk", "url": "http://127.0.0.1:8188", "start_command": ["python", "main.py"], "load": {"wait_below_free_vram_mb": 4096}},
+            {"name": "big", "remote": {"host": "gpu-box", "python": "C:/Python/python.exe", "kc": "C:/KeepCool/kc.py", "port": 8188, "local_port": 8190, "system": "windows"}},
+        ],
     },
     "tunnel": {"pid": 4243, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "host": "gpu-box", "port": 8188, "local_port": 8189, "log": "/home/me/.keepcool/tunnel.log", "command": ["ssh", "-N"]},
     "remote_models": {"models": ["checkpoints/model.safetensors", "loras/style.safetensors"]},
@@ -283,6 +287,7 @@ SAMPLES = {
         "subjects": [{"name": "red potion", "prompt": "a red potion in a glass bottle", "negative": "label", "style": "flat", "seeds": [4, 5], "parameters": {"steps": 40}}],
         "seeds": {"from": 1, "count": 8},
         "parameters": {"width": 1024, "height": 1024, "sampler": "dpmpp_2m", "scheduler": "karras", "denoise": 1, "checkpoint": "base.safetensors", "lora_strength": 0.8},
+        "vram_gb": 12,
         "nodes": {"lora_strength": {"title": "style lora", "input": "strength_model"}},
         "models": ["flat-lora.safetensors"],
         "pixel": {"size": {"width": 32, "height": 32}, "steps": {"background": False}, "families": {"icons": {"margin": 1}}},
@@ -307,6 +312,7 @@ SAMPLES = {
         "missing": {"count": 1, "subjects": ["red potion"]},
         "notes": [],
         "compare": {"family": "potions", "changed": {}, "pictures": [], "most": 8},
+        "servers": {"order": ["desk"], "each": [], "unplaced": [], "memory": [], "notes": []},
     },
     "run": {
         "sent": [{"pass": 1, "item": "red-potion-1", "job": "j0", "out": "the job failed"}, {"pass": 1, "item": "red-potion-1", "job": "j1"}],
