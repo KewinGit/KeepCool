@@ -20,7 +20,7 @@ from typing import Callable
 from unittest import mock
 
 from keepcool import approvals, fix, formats, pictures, pixel, rounds, server, votes
-from keepcool.comfy import Comfy, Saved
+from keepcool.comfy import Comfy, Saved, Unreachable
 from keepcool.fix import FixError
 from keepcool.pictures import Picture
 
@@ -478,6 +478,21 @@ class Retouch(Voted):
         sampler = workflow["6"]["inputs"]
         self.assertEqual((sampler["seed"], sampler["denoise"], sampler["steps"], sampler["cfg"]), (100, 0.5, 5, 7))
         self.assertEqual(workflow["1"]["inputs"]["ckpt_name"], "alpha.safetensors")
+
+    def test_a_try_whose_answer_is_lost_is_looked_for_and_never_sent_again(self) -> None:
+        self.make_round()
+        post, sends = Comfy._post, []
+
+        def losing(client: Comfy, path: str, *arguments: object, **options: object) -> object:
+            answer = post(client, path, *arguments, **options)  # type: ignore[arg-type]
+            if path != "/prompt":
+                return answer
+            sends.append(path)
+            raise Unreachable("the connection was cut")
+
+        with mock.patch.object(Comfy, "_post", losing), mock.patch.object(Comfy, "_queued_anyway", lambda *arguments: False):
+            done = self.retouch(images=2, seed=50)
+        self.assertEqual((len(sends), len(self.fake.history), done["made"]), (2, 2, 2))
 
     def test_whole_words_are_used_instead_of_the_ones_it_was_made_with(self) -> None:
         self.make_round()

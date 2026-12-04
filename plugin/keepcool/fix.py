@@ -55,6 +55,7 @@ import secrets
 import struct
 import sys
 import time
+import uuid
 import zlib
 from pathlib import Path
 from typing import Any, Callable
@@ -1258,9 +1259,14 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
     for number, seed in enumerate(seeds):
         identifier = identifiers[number]
         job_of_try = _job(origin, identifier, seed, words, bad, denoise, names[0], names[1], found)
-        queued = None
+        queued = str(uuid.uuid4())  # chosen before it is sent, so that a job whose answer is lost can be looked for, and is never sent again
         try:
-            queued = client.submit(recipes.fill(_workflow(root), job_of_try), round=round_name, project=root, item=identifier)
+            try:
+                queued = client.submit(recipes.fill(_workflow(root), job_of_try), round=round_name, project=root, item=identifier, job=queued, once=True)
+            except comfy.NotSent:
+                raise
+            except comfy.Unreachable:
+                say(f"the answer of ComfyUI to seed {seed} was lost: the job is looked for, not sent again")
             client.wait(queued)
             saved = client.pictures(queued)
             if not saved:
@@ -1272,9 +1278,8 @@ def _draw(root, folder, round_name, document, item, origin, marks, original, mas
             result = pictures.crop(result, 0, 0, original.width, original.height)
             inside.write(root, work / where / f"{identifier}.png", pictures.write_png(compose(original, result, mask), colour))
         except KeyboardInterrupt:  # Ctrl-C: the job that was sent is not left in the queue of the server
-            if queued is not None:
-                with contextlib.suppress(comfy.ComfyError):
-                    client.cancel(queued)
+            with contextlib.suppress(comfy.ComfyError):
+                client.cancel(queued)
             raise
         except comfy.Unreachable as gone:
             failed.append({"seed": seed, "reason": str(gone)})
