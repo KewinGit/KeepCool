@@ -517,6 +517,10 @@ def _told_to_end() -> "Iterator[list[int]]":
             signal.raise_signal(told[0])
 
 
+#: How long to wait, after a job was ended, for the processes in it to be gone.
+_JOB_GONE_S = 5.0
+
+
 class _Job:
     """A Windows job: a process and all that it starts, whoever has ended in between, as a process group is elsewhere.
 
@@ -537,7 +541,14 @@ class _Job:
             raise RoundError("the command could not start: Windows did not let it go on")
 
     def stop(self) -> None:
+        """Ends everything in the job, and waits (a few seconds at most) until Windows says that none of it is left: TerminateJobObject returns before the processes are gone, and one that is still going down holds the folder it runs in."""
         self._kernel.TerminateJobObject(self._job, 1)
+        import ctypes
+
+        accounting = ctypes.create_string_buffer(48)  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: four 8-byte times, then four 4-byte counts, the third of which is ActiveProcesses
+        deadline = time.monotonic() + _JOB_GONE_S
+        while time.monotonic() < deadline and self._kernel.QueryInformationJobObject(self._job, 1, accounting, len(accounting), None) and int.from_bytes(accounting.raw[40:44], "little"):
+            time.sleep(0.01)
 
     def close(self) -> None:
         if self._job:

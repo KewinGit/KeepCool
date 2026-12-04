@@ -943,6 +943,40 @@ def _round_of_less(root: Path, document: dict, one: dict) -> "Path | None":
     return best[1] if best else None
 
 
+def _is_of_a_run(origins: "dict[str, dict]") -> bool:
+    """Whether a round has pictures, all of them drawn by a run (not redone) of one plan."""
+    return bool(origins) and all("pass" not in origin for origin in origins.values()) and len({origin.get("plan") for origin in origins.values()}) == 1
+
+
+def _round_that_took_the_place(root: Path, name: str) -> str:
+    """The round to go on from, for a redo that names this one: the round of a run that went on and made the round again with more pictures, as many times as that happened; else the same name.
+
+    Only a round that a run made and another run of the same plan made again with all of its pictures and more is passed over: what a redo replaced is not (the redo is the person's).
+    """
+    found = list(_rounds_with_origins(root))
+    seen = {name}
+    here = next((origins for entry, _, origins in found if entry.name == name), {})
+    while _is_of_a_run(here):
+        later = [(entry.name, origins) for entry, made, origins in found if made.get("replaces") == name and entry.name not in seen and _is_of_a_run(origins) and set(here) < set(origins) and {origin.get("plan") for origin in origins.values()} == {origin.get("plan") for origin in here.values()}]
+        if not later:
+            break
+        name, here = max(later)
+        seen.add(name)
+    return name
+
+
+def _refuse_a_round_of_less(root: Path, folder: Path, earlier: dict, plan_id: str) -> None:
+    """A run that stopped after it made its round, with more pictures made since, has not yet made the round that replaces this one: redoing now would leave those pictures out of the round and a second round beside the one that the run makes."""
+    state = _read_state(inside.place(root, folder / "state.json"))
+    first = next((one for one in (state or {}).get("passes", []) if one["action"] == "run"), None)
+    if first is None or first["state"] == "done":
+        return
+    origins = {item["id"]: item.get("origin") for item in earlier["document"]["items"] if isinstance(item.get("origin"), dict)}
+    done = {each["item"] for each in first["items"] if each["state"] == "done"}
+    if _is_of_a_run(origins) and set(origins) < done:
+        raise GenerateError(f'the round "{earlier["name"]}" was made by a run of the plan {plan_id} that stopped, and {len(done) - len(origins)} more pictures were made since: run the plan again first, so that the round with all the pictures takes its place, and then redo.')
+
+
 def _rounds_with_origins(root: Path) -> "Iterator[tuple[Path, dict, dict[str, dict]]]":
     """Every round of the project that can be read, as (its folder, its document, the origin of each item that has one)."""
     try:
@@ -1253,6 +1287,11 @@ def redo(
     root = _project(project)
     how, prompt, negative, new_seed = how or {}, prompt or {}, negative or {}, list(new_seed or [])
     earlier = _earlier(root, round_name, redone, home)
+    took_place = _round_that_took_the_place(root, round_name)
+    if took_place != round_name:  # a run that stopped made this round without all its pictures, and the run that went on made a round with them: that is the one to redo
+        say(f"the round {round_name} was made by a run that stopped, and the run that went on made the round {took_place} with all the pictures in its place: {took_place} is the one that is redone")
+        round_name = took_place
+        earlier = _earlier(root, round_name, redone, home)
     try:
         votes._refuse_names(earlier["document"])  # round.json may have been written by hand: its ids go into paths below
     except votes.VotesError as error:
@@ -1283,6 +1322,7 @@ def redo(
     plan_id = next(iter(plans))
     document = read_plan(root, plan_id)
     folder = _plan_folder(root, plan_id)
+    _refuse_a_round_of_less(root, folder, earlier, plan_id)
     jobs, changed = [], {}
     for identifier in wanted:
         job = _again(root, items[identifier]["origin"], identifier)

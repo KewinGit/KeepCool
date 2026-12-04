@@ -919,6 +919,60 @@ class FastMask(unittest.TestCase):
         self.assertEqual((at(mask, 1000, 500, 500), at(mask, 1000, 900, 100)), (255, 0))
         self.assertLess(asked.call_count, 1000 * 1000 // 10)
 
+    def test_many_strokes_of_every_slope_are_what_asking_every_pixel_gives(self) -> None:
+        generator = random.Random(11)
+        for _ in range(40):
+            width, height = generator.randint(1, 90), generator.randint(1, 70)
+            marks = [stroke(generator.random(), generator.random(), generator.random(), generator.random()) for _ in range(generator.randint(1, 6))]
+            marks += [stroke(0.2, 0.6, 0.8, 0.6), stroke(0.4, 0.1, 0.4, 0.9), stroke(0.5, 0.5, 0.5, 0.5), stroke(0, 0, 1, 0.02), stroke(1, 1, 0, 0.98)][: generator.randint(0, 5)]
+            grow, feather = generator.randint(0, 9), generator.choice((0, 1, 3, 12))
+            self.assertEqual(fix.mask_of(width, height, marks, grow, feather), naive_mask(width, height, marks, grow, feather), (width, height, marks, grow, feather))
+
+    def test_a_row_of_a_stroke_that_is_all_inside_it_is_not_asked_pixel_by_pixel(self) -> None:
+        with mock.patch.object(fix, "_from_segment", wraps=fix._from_segment) as asked:
+            mask = fix.mask_of(1000, 1000, [stroke(0, 0.5, 1, 0.5)], 40, 0)
+        self.assertEqual((at(mask, 1000, 500, 500), at(mask, 1000, 500, 539), at(mask, 1000, 500, 541)), (255, 255, 0))
+        self.assertLess(asked.call_count, 1000 * 80 // 10)
+
+
+def old_compose(original: pictures.Picture, made: pictures.Picture, mask: bytes) -> pictures.Picture:
+    """What compose() did before it worked a row at a time: every pixel of the mask is looked at, and every channel is worked out for it."""
+    before, after, out = original.pixels, made.pixels, bytearray(original.pixels)
+    for place, value in enumerate(mask):
+        if value:
+            at = place * 4
+            for channel in range(3):
+                out[at + channel] = after[at + channel] if value == 255 else (before[at + channel] * (255 - value) + after[at + channel] * value + 127) // 255
+    return pictures.Picture(original.width, original.height, bytes(out))
+
+
+class FastCompose(unittest.TestCase):
+    def test_a_picture_composed_row_by_row_is_the_one_that_every_pixel_gives(self) -> None:
+        generator = random.Random(5)
+        for _ in range(40):
+            width, height = generator.randint(1, 40), generator.randint(1, 30)
+            original = pictures.Picture(width, height, generator.randbytes(width * height * 4))
+            made = pictures.Picture(width, height, generator.randbytes(width * height * 4))
+            kind = generator.choice(("any", "runs", "soft", "none", "whole"))
+            if kind == "any":
+                mask = generator.randbytes(width * height)
+            elif kind == "runs":
+                mask = bytes(generator.choice((0, 0, 255, 255, 1, 254, 128)) for _ in range(width * height))
+            elif kind == "soft":
+                mask = bytes(generator.randint(1, 254) for _ in range(width * height))
+            elif kind == "none":
+                mask = bytes(width * height)
+            else:
+                mask = b"\xff" * (width * height)
+            new, old = fix.compose(original, made, mask), old_compose(original, made, mask)
+            self.assertEqual((new.width, new.height, new.pixels), (old.width, old.height, old.pixels), (kind, width, height))
+
+    def test_the_alpha_of_the_original_is_kept_where_the_mask_is_255(self) -> None:
+        original = pictures.Picture(3, 1, bytes([1, 2, 3, 10, 4, 5, 6, 20, 7, 8, 9, 30]))
+        made = pictures.Picture(3, 1, bytes([100, 101, 102, 255] * 3))
+        done = fix.compose(original, made, bytes([255, 0, 255]))
+        self.assertEqual(done.pixels, bytes([100, 101, 102, 10, 4, 5, 6, 20, 100, 101, 102, 30]))
+
 
 class Joining(unittest.TestCase):
     def test_a_mark_inside_a_box_and_a_mark_that_is_there_twice_are_taken_out(self) -> None:

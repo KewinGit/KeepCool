@@ -159,6 +159,16 @@ class Case(unittest.TestCase):
         options.setdefault("say", self.said.append)
         return generate.redo(self.project, round_name, redone, **options)  # type: ignore[arg-type]
 
+    def _stopped_after_the_round(self, made: dict) -> None:
+        """The state as a run that stopped between making the round and saving the state would have left it."""
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        state = formats.read(path, "run")
+        one = state["passes"][0]
+        one.update(state="running")
+        for name in ("round", "finished"):
+            one.pop(name, None)
+        formats.write(path, "run", state)
+
     def state(self, made: dict) -> dict:
         return formats.read(self.project / "keepcool" / "generated" / made["id"] / "state.json", "run")
 
@@ -922,16 +932,6 @@ class Believing(Case):
         second = self.run_it(made)
         self.assertEqual((len(self.fake.history), second["made"]), (1, 1))
 
-    def _stopped_after_the_round(self, made: dict) -> None:
-        """The state as a run that stopped between making the round and saving the state would have left it."""
-        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
-        state = formats.read(path, "run")
-        one = state["passes"][0]
-        one.update(state="running")
-        for name in ("round", "finished"):
-            one.pop(name, None)
-        formats.write(path, "run", state)
-
     def test_a_resumed_run_makes_a_round_in_place_of_the_one_a_stopped_run_made_without_the_failed_picture(self) -> None:
         self.fake.explode["blue-potion-2"] = ["error"]
         made, first = self.drawn()
@@ -1203,6 +1203,50 @@ class TheServer(Case):
 
 
 class Redoing(Case):
+
+    def test_a_redo_of_a_round_that_a_resumed_run_replaced_goes_on_from_the_round_that_has_all_the_pictures(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, first = self.drawn()
+        self.assertEqual((first["round"], first["made"]), ("potions-01", 3))
+        self._stopped_after_the_round(made)
+        self.assertEqual(self.run_it(made)["round"], "potions-02")
+        redone = self.redo_it("potions-01", {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual((redone["round"], redone["made"]), ("potions-03", 1))
+        new = self.round("potions-03")
+        self.assertEqual((new["replaces"], [item["id"] for item in new["items"]]), ("potions-02", ["red-potion-1", "red-potion-2", "blue-potion-1", "blue-potion-2"]))
+        self.assertTrue(any("potions-01" in line and "potions-02" in line for line in self.said), self.said)
+        self.assertEqual(sorted(path.name for path in (self.project / "keepcool" / "rounds").iterdir()), ["potions-01", "potions-02", "potions-03"])
+        again = self.redo_it("potions-01", {"red-potion-1": "dark"}, new_seed=["red-potion-1"])  # the same command again is the same redo
+        self.assertEqual((again["round"], again.get("already_done")), ("potions-03", True))
+
+    def test_a_redo_of_the_partial_round_names_an_item_that_only_the_resumed_run_made(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, _ = self.drawn()
+        self._stopped_after_the_round(made)
+        self.run_it(made)
+        redone = self.redo_it("potions-01", {"blue-potion-2": "wrong shape"}, prompt={"blue-potion-2": "round bottle"})
+        self.assertEqual((redone["round"], self.round("potions-03")["replaces"]), ("potions-03", "potions-02"))
+
+    def test_a_redo_of_a_round_that_was_made_whole_is_not_sent_to_another_round(self) -> None:
+        made, first = self.drawn()
+        self.redo_it(first["round"], {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual(self.round("potions-02")["replaces"], "potions-01")
+        self.assertFalse(any("took the place" in line for line in self.said))
+
+    def test_a_redo_of_a_round_that_a_run_that_stopped_made_without_the_pictures_of_since_is_refused_until_the_run_is_resumed(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, _ = self.drawn()
+        self._stopped_after_the_round(made)
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        state = formats.read(path, "run")
+        item = next(each for each in state["passes"][0]["items"] if each["item"] == "blue-potion-2")  # what the stopped run went on to make
+        done = next(each for each in state["passes"][0]["items"] if each["state"] == "done")
+        item.update({key: value for key, value in done.items() if key not in ("item", "seed")})
+        formats.write(path, "run", state)
+        with self.assertRaises(generate.GenerateError) as caught:
+            self.redo_it("potions-01", {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertIn("run the plan again", str(caught.exception))
+        self.assertEqual(sorted(path.name for path in (self.project / "keepcool" / "rounds").iterdir()), ["potions-01"])
     def first_round(self) -> "tuple[dict, str]":
         made, result = self.drawn()
         return made, result["round"]

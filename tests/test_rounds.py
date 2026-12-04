@@ -760,6 +760,11 @@ class FromCommand(Case):
         with mock.patch.object(rounds, "COMMAND_TIMEOUT_S", 0.5):
             self.refused("still running", source={"command": self.command("import time; time.sleep(30)")}, allowed=lambda command: True)
 
+    def test_the_folder_a_command_ran_in_can_be_removed_the_moment_it_was_stopped(self) -> None:
+        with mock.patch.object(rounds, "COMMAND_TIMEOUT_S", 0.5):
+            self.refused("still running", source={"command": self.command("import time; time.sleep(30)")}, allowed=lambda command: True)
+        shutil.rmtree(self.project)  # on Windows, a process that was ended but is not yet gone holds the folder it runs in
+
     def test_a_command_that_ended_is_not_still_running_because_a_child_of_it_is(self) -> None:
         child = "import subprocess, sys, tempfile; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], cwd=tempfile.gettempdir()); "
         with mock.patch.object(rounds, "COMMAND_TIMEOUT_S", 3):

@@ -50,6 +50,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import struct
 import sys
@@ -419,12 +420,71 @@ def _mask(width: int, height: int, marks: "list[dict]", grow: int, feather: int)
                 span = _stroke_columns(x0, y0, x1, y1, y, reach, width)
                 if span is None:
                     continue
-                (first, last), filled = span, None
+                first, last = span
+                filled = _stroke_filled(x0, y0, x1, y1, y, grow, first, last)
+                if filled:
+                    mask[row + filled[0] : row + filled[1] + 1] = b"\xff" * (filled[1] - filled[0] + 1)
+                for part in (range(first, filled[0]), range(filled[1] + 1, last + 1)) if filled else (range(first, last + 1),):
+                    _soft_stroke(mask, row, y, part, x0, y0, x1, y1, grow, feather)
+                continue
             if filled:
                 mask[row + filled[0] : row + filled[1] + 1] = b"\xff" * (filled[1] - filled[0] + 1)
             for x in (*range(first, filled[0] if filled else last + 1), *(range(filled[1] + 1, last + 1) if filled else ())):
-                put(row, x, math.hypot(max(left - x, 0, x - right), across) if box else _from_segment(x, y, x0, y0, x1, y1))
+                put(row, x, math.hypot(max(left - x, 0, x - right), across))
     return bytes(mask)
+
+
+def _stroke_filled(x0: float, y0: float, x1: float, y1: float, y: int, grow: int, first: int, last: int) -> "tuple[int, int] | None":
+    """The first and last pixel of a row (between first and last) that are within grow of a stroke, all of them certainly (the others are asked one by one); None if there is none.
+
+    What lies within grow of a segment is convex, so a row meets it in one run: the two discs at the ends and the strip between them each give a run, and the run of the whole is from the
+    first start to the last end. The ends are then moved inward until the distance says they are within grow, as the distance of the pixels asked one by one would.
+    """
+    runs = []
+    for cx, cy in ((x0, y0), (x1, y1)):
+        left_over = grow * grow - (y - cy) ** 2
+        if left_over >= 0:
+            runs.append((cx - math.sqrt(left_over), cx + math.sqrt(left_over)))
+    dx, dy = x1 - x0, y1 - y0
+    length = math.hypot(dx, dy)
+    if length:
+        low, high = -math.inf, math.inf
+        for slope, offset, least, most in ((-dy, dx * (y - y0) + dy * x0, -grow * length, grow * length), (dx, dy * (y - y0) - dx * x0, 0.0, length * length)):  # slope * x + offset is the distance along the normal, and along the segment
+            if slope == 0:
+                if not least <= offset <= most:
+                    low, high = 1.0, 0.0
+            else:
+                one, other = sorted(((least - offset) / slope, (most - offset) / slope))
+                low, high = max(low, one), min(high, other)
+        if low <= high:
+            runs.append((low, high))
+    if not runs:
+        return None
+    start, end = max(first, math.ceil(min(each[0] for each in runs))), min(last, math.floor(max(each[1] for each in runs)))
+    while start <= end and _from_segment(start, y, x0, y0, x1, y1) > grow:
+        start += 1
+    while end >= start and _from_segment(end, y, x0, y0, x1, y1) > grow:
+        end -= 1
+    return (start, end) if start <= end else None
+
+
+def _soft_stroke(mask: bytearray, row: int, y: int, columns: range, x0: float, y0: float, x1: float, y1: float, grow: int, feather: int) -> None:
+    """Gives the pixels of a row (the columns) the value that their distance from a stroke says, where it is more than they have: _from_segment() worked out in the loop and not called."""
+    dx, dy = x1 - x0, y1 - y0
+    length = dx * dx + dy * dy
+    reach = grow + feather
+    hypot, down = math.hypot, y - y0
+    for x in columns:
+        along = 0.0 if not length else max(0.0, min(1.0, ((x - x0) * dx + down * dy) / length))
+        distance = hypot(x - (x0 + along * dx), y - (y0 + along * dy))
+        if distance <= grow:
+            value = 255
+        elif feather and distance < reach:
+            value = round(255 * (reach - distance) / feather)
+        else:
+            continue
+        if value > mask[row + x]:
+            mask[row + x] = value
 
 
 def _large_mask(width: int, height: int, boxes: "list[dict]", grow: int, feather: int) -> bytes:
@@ -546,6 +606,9 @@ def mask_picture(mask: bytes, width: int, height: int) -> pictures.Picture:
     return pictures.Picture(width, height, bytes(out))
 
 
+_WHOLE, _PART = re.compile(b"\xff+"), re.compile(b"[\x01-\xfe]+")
+
+
 def compose(original: pictures.Picture, made: pictures.Picture, mask: bytes) -> pictures.Picture:
     """The original, with what was made put over it by the mask: outside it every pixel is the original's, to the last bit.
 
@@ -553,12 +616,22 @@ def compose(original: pictures.Picture, made: pictures.Picture, mask: bytes) -> 
     """
     if (original.width, original.height) != (made.width, made.height) or len(mask) != original.width * original.height:
         raise FixError(f"the picture that came back is {made.width} by {made.height} pixels and the original is {original.width} by {original.height}.")
-    before, after, out = original.pixels, made.pixels, bytearray(original.pixels)
-    for place, value in enumerate(mask):
-        if value:
-            at = place * 4
+    width, before, after, out = original.width, original.pixels, made.pixels, bytearray(original.pixels)
+    for y in range(original.height):
+        row = mask[y * width : (y + 1) * width]
+        if not any(row):
+            continue
+        base = y * width * 4
+        for found in _WHOLE.finditer(row):  # where the mask is 255 the made pixels are copied whole (their alpha is put back after)
+            out[base + found.start() * 4 : base + found.end() * 4] = after[base + found.start() * 4 : base + found.end() * 4]
+        for found in _PART.finditer(row):  # in between, each channel of the run is mixed from its own planes
+            start, end = found.start(), found.end()
+            weights = row[start:end]
+            rest = [255 - weight for weight in weights]
             for channel in range(3):
-                out[at + channel] = after[at + channel] if value == 255 else (before[at + channel] * (255 - value) + after[at + channel] * value + 127) // 255
+                first, last = base + start * 4 + channel, base + end * 4
+                out[first:last:4] = bytes([(was * left + now * weight + 127) // 255 for was, now, weight, left in zip(before[first:last:4], after[first:last:4], weights, rest)])
+        out[base + 3 : base + width * 4 : 4] = before[base + 3 : base + width * 4 : 4]
     return pictures.Picture(original.width, original.height, bytes(out))
 
 
