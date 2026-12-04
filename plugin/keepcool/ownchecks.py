@@ -2,13 +2,16 @@
 
 A rule acts as a check of KeepCool with {"as": "check", "keepcool": "<name>", "with": {...}}, instead of
 {"as": "check", "command": "<name of a command of the project>"}: exactly one of the two. What the checks do is in
-pixelart/framechecks.py, which needs Pillow and numpy and so runs in the environment of the pixel art chain; here
+pixelart/framechecks.py (and pixelart/partchecks.py, for the checks on parts), which need Pillow and numpy and so runs in the environment of the pixel art chain; here
 is only what has to be known without it, so that a rule is checked when it is written. A test keeps the two tables
 in step. More checks are more entries in REGISTRY, with their run in the environment (or, for a check that needs no
 pictures, here).
 
+The checks on named parts and points (looks_at PARTS, run by pixelart/partchecks.py) are never on by default, and a rule names the parts or points
+in "with" (the names of a parts file, see parts.py).
+
 "with" is optional unless a check needs something that has no default (the pairs of a mirror, the row of the ground). What a
-parameter means, and its default, is told in framechecks.py.
+parameter means, and its default, is told in framechecks.py, or in partchecks.py for the checks on parts.
 
 Standard library only; it imports nothing of KeepCool, so that formats.py can use it.
 """
@@ -16,11 +19,15 @@ Standard library only; it imports nothing of KeepCool, so that formats.py can us
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 #: Where a check gets its frames from. "frames": the frames of an animation, as they are in the round.
 FRAMES = "frames"
+#: "parts": the frames and also the parts and named points that the project gives for the animation (see parts.py). These checks are
+#: never on by default: a rule names the parts or points and the threshold.
+PARTS = "parts"
 
 
 @dataclass(frozen=True)
@@ -32,9 +39,10 @@ class Own:
     summary: str
     params: "dict[str, tuple]" = field(default_factory=dict)
     required: "tuple[str, ...]" = ()
+    either: "tuple[str, ...]" = ()  # exactly one of these must be given
 
 
-#: Each parameter is ("integer", least, most), ("number", least, most) or ("pairs",).
+#: Each parameter is ("integer", least, most), ("number", least, most), ("pairs",), ("name",) (the name of a part or point) or ("names", 2) (two different ones).
 REGISTRY: "dict[str, Own]" = {
     entry.name: entry
     for entry in (
@@ -48,8 +56,18 @@ REGISTRY: "dict[str, Own]" = {
         Own("stray-pixels", FRAMES, "a few pixels apart from the silhouette", {"size": ("integer", 1, 64)}),
         Own("mirror", FRAMES, "frames of an animation that are not the mirror of those of another", {"pairs": ("pairs",), "tolerance": ("number", 0, 1)}, required=("pairs",)),
         Own("ground", FRAMES, "silhouette pixels below the row of the ground", {"row": ("integer", 0, 100000)}, required=("row",)),
+        # The checks on named parts and points. They need the parts file of the animation, and are on only where a rule says so.
+        Own("part-disappears", PARTS, "a part that is gone from a frame (under min_pixels) while a neighbouring frame has it", {"part": ("name",), "min_pixels": ("integer", 1, 16_000_000)}, required=("part",)),
+        Own("part-jump", PARTS, "a part or a point that moves further than most_px between neighbouring frames", {"part": ("name",), "point": ("name",), "most_px": ("number", 0, 100000)}, either=("part", "point")),
+        Own("parts-detached", PARTS, "two parts that touch in fewer than min_contact pixels in a frame", {"parts": ("names", 2), "min_contact": ("integer", 1, 16_000_000)}, required=("parts",)),
+        Own("part-colour", PARTS, "colours of the own pixels of a part that only one frame has, beyond most_new pixels", {"part": ("name",), "most_new": ("integer", 0, 16_000_000)}, required=("part",)),
+        Own("part-flip", PARTS, "the main axis of a part turns by more than most_degrees between neighbouring frames", {"part": ("name",), "most_degrees": ("number", 0, 90)}, required=("part",)),
+        Own("point-distance", PARTS, "the distance between two points differs from its median by more than most_change_px", {"points": ("names", 2), "most_change_px": ("number", 0, 100000)}, required=("points",)),
     )
 }
+
+#: What the name of a part or a point looks like in a parts file (see formats.py).
+_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 
 #: The most pairs a mirror may declare.
 MOST_PAIRS = 100
@@ -78,12 +96,22 @@ def problems(name: Any, given: Any) -> "list[str]":
             found.append(f'field "acts": "{key}" is not a parameter of {name}' + (f" (they are {', '.join(entry.params)})" if entry.params else " (it has none)"))
         elif kind[0] == "pairs":
             found += _pairs_problems(value)
+        elif kind[0] == "name" and not _is_name(value):
+            found.append(f'field "acts": "{key}" of {name} must be the name of a part or point of the parts file (1 to 40 letters, digits, "-" or "_"), found {_shown(value)}')
+        elif kind[0] == "names" and not (isinstance(value, list) and len(value) == 2 and all(_is_name(each) for each in value) and value[0] != value[1]):
+            found.append(f'field "acts": "{key}" of {name} must be a list of two different names from the parts file, found {_shown(value)}')
         elif kind[0] == "integer" and not (type(value) is int and kind[1] <= value <= kind[2]):
             found.append(f'field "acts": "{key}" of {name} must be a whole number from {kind[1]} to {kind[2]}, found {_shown(value)}')
         elif kind[0] == "number" and not (type(value) in (int, float) and math.isfinite(value) and kind[1] <= value <= kind[2]):
             found.append(f'field "acts": "{key}" of {name} must be a number from {kind[1]} to {kind[2]}, found {_shown(value)}')
     found += [f'field "acts": {name} needs "{key}" in "with"' for key in entry.required if key not in given]
+    if entry.either and sum(key in given for key in entry.either) != 1:
+        found.append(f'field "acts": {name} needs exactly one of {" and ".join(chr(34) + key + chr(34) for key in entry.either)} in "with"')
     return found
+
+
+def _is_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(_NAME.fullmatch(value))
 
 
 def _pairs_problems(value: Any) -> "list[str]":

@@ -105,6 +105,26 @@ rule (`{"as": "check", "keepcool": "ground", "with": {"row": 15}}`). They only
 mark, they run in the pixel art environment (without it they are reported as not
 run), and they need no approval.
 
+When an animation comes with a parts file (see above), six more checks can use
+it. None is on by default: a rule turns each on, naming the parts or points and
+the threshold, and holds for the families and subjects its scope says.
+`part-disappears` (`part`, `min_pixels`) marks the first and the last frame in which a part is gone (or
+shrinks under `min_pixels`) next to a frame that has it; `part-jump` (`part` or `point`, `most_px`) a part's centre or a
+point that moves too far between neighbouring frames; `parts-detached` (`parts`:
+two names, `min_contact`) the frames where two parts touch in too few pixels;
+`part-colour` (`part`, `most_new`) colours of a part's own pixels that only one
+frame has; `part-flip` (`part`, `most_degrees`) a part whose main axis turns too
+much; `point-distance` (`points`: two names, `most_change_px`) two points whose
+distance changes too much from its median. An animation without a parts file, or
+whose parts no longer fit its frames (another number of frames, or another size
+after a pixel art reduction), is not looked at: its entry in `checks.json` says
+that the check did not run for it and why, and the other animations keep their
+marks. A part or point that the file does not have is told the same way.
+
+```json
+{"as": "check", "keepcool": "part-disappears", "with": {"part": "head", "min_pixels": 4}}
+```
+
 A project can name commands: to draw its pictures, check them, or carry an
 approved one into the product. A command runs only after you approved its
 exact line on a local page, and is asked again when the line changes.

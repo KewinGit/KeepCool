@@ -29,8 +29,11 @@ out does not stop the others, and run again replaces the file. A check only mark
 the person judges.
 
 KeepCool's own checks look at the frames of the animations of the round, as they are in it (the reduced ones, if the round was
-reduced), and are listed in ownchecks.py; what each does is in pixelart/framechecks.py. A rule that acts as one holds, for this, for
-the animations it holds for; a round with none runs nothing of them. Some starter rules are on by default (rules.defaults()): they
+reduced), and are listed in ownchecks.py; what each does is in pixelart/framechecks.py. Some of them (part-disappears, part-jump,
+parts-detached, part-colour, part-flip, point-distance, in pixelart/partchecks.py) also use the parts and named points that a project
+gives for an animation (parts.py); they are never on by default, and an animation that has none, or whose parts do not fit its frames,
+gets a problem of its own saying that the check did not run for it, while the other animations keep their marks. A rule that acts as one
+holds, for this, for the animations it holds for; a round with none runs nothing of them. Some starter rules are on by default (rules.defaults()): they
 count as rules of every project that has not decided otherwise, so they run in a project that never took them. All the checks of
 KeepCool of a round are run in one call into the environment of the pixel art chain (pixel.py), which is where Pillow and numpy are.
 Where that is not set up, each of them is "not run", with the problem saying why and how to set it up; it never raises. The entry has
@@ -167,7 +170,8 @@ def _one(project: Path, folder: Path, rule: dict, declared: dict, known: "dict[s
 def _animations(project: Path, folder: Path, document: dict) -> "tuple[dict[str, dict], dict[str, str]]":
     """What the checks of KeepCool are given of each animation of the round: its subject, the files of its frames, the palette of its style if it has one.
 
-    And, for each animation that cannot be given (a frame that is not a file of the round any more), why: it is a problem of that item.
+    An animation with a parts file also has the path of it ("parts"), or why there is none ("parts_problem"); see _parts_of(). And, for each
+    animation that cannot be given (a frame that is not a file of the round any more), why: it is a problem of that item.
     """
     root = folder.resolve()
     found: "dict[str, dict]" = {}
@@ -191,8 +195,27 @@ def _animations(project: Path, folder: Path, document: dict) -> "tuple[dict[str,
                 palette = [list(_rgb(text)) for text in recipes.load_style(project, item["style"]).get("palette", [])] or None
             except (recipes.RecipeError, ValueError):
                 palette = None  # a style that cannot be read has no palette to check against
-        found[item["id"]] = {"subject": item.get("subject"), "frames": files, "palette": palette}
+        found[item["id"]] = {"subject": item.get("subject"), "frames": files, "palette": palette, **_parts_of(root, item)}
     return found, missing
+
+
+def _parts_of(root: Path, item: dict) -> dict:
+    """What the checks on named parts and points are given of an animation: the path of its parts file inside the round, or why there is none.
+
+    {} for an animation that has no parts file. The file itself is read and checked where the checks run.
+    """
+    name = item.get("parts")
+    if name is None:
+        return {}
+    if not formats.is_project_path(name):
+        return {"parts_problem": f"its parts file {formats._brief(name)} is not a path inside the round, so the checks on parts did not run"}
+    try:
+        path = (root / name).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {"parts_problem": f"its parts file {name} is not a path that can be used, so the checks on parts did not run"}
+    if root not in path.parents or not path.is_file():
+        return {"parts_problem": f"its parts file {name} is not a file of the round, so the checks on parts did not run"}
+    return {"parts": str(path)}
 
 
 def _rgb(text: str) -> "tuple[int, int, int]":

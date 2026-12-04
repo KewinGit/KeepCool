@@ -1,4 +1,4 @@
-"""KeepCool's own checks of an animation, from its frames alone: where they are told, and what each one marks.
+"""KeepCool's own checks of an animation, from its frames (and, for the checks of partchecks.py, its parts file): where they are told, and what each one marks.
 
 A check looks at the frames of one animation as they are in a round (the reduced ones, if the round was reduced) and says, for the
 frames that look wrong, one short sentence with the numbers in it. It only marks: the person judges. Nothing here writes anywhere.
@@ -25,7 +25,8 @@ is told in one more mark, which has no frame.
 
 The pictures are read as hostile input (see pictures.py). Run as: python -m pixelart check JOB.json, which answers
 {"results": [{"rule", "items": {id: [{"text", "frame"?}]}, "skipped"?: {id: why}, "problems"?: {id: why it could not be looked at}, "problem"?: why the request could not be run at all}]} for the job
-{"animations": {id: {"subject", "frames": [path, ...], "palette": [#hex, ...] or null}},
+{"animations": {id: {"subject", "frames": [path, ...], "palette": [#hex, ...] or null,
+                  "parts"?: path of the parts file, for the checks of partchecks.py, "parts_problem"?: why there is none to give}},
  "requests": [{"rule", "check", "with": {...}, "items": [id, ...]}]}.
 """
 
@@ -37,7 +38,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import colour, pictures
+from . import colour, partchecks, pictures
 from .components import components
 from .errors import ChainError
 
@@ -75,6 +76,8 @@ class Animation:
         self.subject = entry.get("subject") or identifier
         self.files = entry["frames"]
         self.palette = entry.get("palette")
+        self.parts_path = entry.get("parts")  # the parts file of the round, for the checks on parts (partchecks.py)
+        self.parts_problem = entry.get("parts_problem")
 
     @functools.cached_property
     def frames(self) -> "list[np.ndarray]":
@@ -102,7 +105,7 @@ class Animation:
 
     def release(self) -> None:
         """Lets go of the pictures and what was worked out from them; they are read again if asked for."""
-        for name in ("frames", "masks"):
+        for name in ("frames", "masks", "parts_data"):
             self.__dict__.pop(name, None)
 
 
@@ -223,8 +226,7 @@ def colours_check(animation: Animation, settings: dict, _context: dict) -> "list
     return marks
 
 
-class _Skipped(Exception):
-    """A check that does not apply to this animation: no marks, and why."""
+_Skipped = partchecks.Skipped  # the checks on parts say the same thing, from their own module
 
 
 # stray-pixels
@@ -314,7 +316,9 @@ CHECKS: "dict[str, Callable[[Animation, dict, dict], list[Mark]]]" = {
     "stray-pixels": stray_pixels,
     "mirror": mirror,
     "ground": ground,
+    **partchecks.CHECKS,  # the checks on named parts and points; a rule turns each on
 }
+DEFAULTS.update(partchecks.DEFAULTS)
 
 
 # The job
@@ -331,6 +335,8 @@ def _settings(request: dict) -> dict:
     settings = {**DEFAULTS[name], **given}
     if name == "ground" and type(settings["row"]) is not int:
         raise ChainError("ground: the row of the ground is needed")
+    if name in partchecks.CHECKS:
+        partchecks.complete(name, settings)
     return settings
 
 
@@ -357,7 +363,7 @@ def run(job: dict) -> dict:
             except _Skipped as why:
                 result["skipped"][identifier] = str(why)
                 continue
-            except (ChainError, OSError, ValueError) as error:
+            except (ChainError, OSError, ValueError, ArithmeticError) as error:
                 result.setdefault("problems", {})[identifier] = str(error)  # this animation only: the others are looked at and keep their marks
                 continue
             if marks:
