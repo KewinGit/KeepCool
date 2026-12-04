@@ -139,7 +139,7 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
     return {
       element: h('div', { class: 'duo' },
         h('figure', {}, h('div', { class: 'media' }, old.element, over), h('figcaption', {}, words.before)),
-        h('figure', {}, fresh.element, h('figcaption', {}, words.after))),
+        h('figure', {}, h('div', { class: 'media' }, fresh.element), h('figcaption', {}, words.after))),
       controls: said ? [h('p', { class: 'mut small' }, `${words.asked}: ${said}`)] : [],
       ready: Promise.all([old.ready, fresh.ready]).then(() => { for (const player of players) player.play(); }),
       fit(x, y) {

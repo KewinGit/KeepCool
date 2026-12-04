@@ -82,6 +82,7 @@ export function buildChoose(page, main) {
       chipRow(page.chips, [...(choices.reasons[item.id] || [])], words.reasons, (chosen) => choices.setReasons(item.id, chosen)),
       h('button', { class: 'linkbtn', type: 'button', onclick: hideReasons }, words.close));
     grid.insertBefore(panel, all[place - (place % columns) + columns] || null);
+    panel.scrollIntoView({ block: 'nearest' }); // it opens under the row of the picture, which may be behind the bar
     openReasons = { item, panel };
   }
   function hideReasons() {

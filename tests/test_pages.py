@@ -254,6 +254,16 @@ class Choose(Case):
         self.problems.clear()
         self.assertEqual(page.locator(".pic").count(), 0)
 
+    def test_the_reasons_of_a_picture_low_on_the_screen_are_not_left_behind_the_bar(self) -> None:
+        page = self.open({"viewport": {"width": 1280, "height": 420}})
+        picture = page.locator('.tile[data-id="blue-flower-1"] .pic')
+        picture.evaluate("e => scrollTo(0, scrollY + e.getBoundingClientRect().bottom - innerHeight + 70)")
+        picture.click()
+        picture.click()
+        page.locator(".reasons").wait_for()
+        bar, panel = page.locator(".bar").bounding_box(), page.locator(".reasons").bounding_box()
+        self.assertLessEqual(panel["y"] + panel["height"], bar["y"])
+
     def test_what_a_touch_does_is_said_even_under_a_lead_of_its_own(self) -> None:
         self.assertEqual(self.open().locator(".lead, .how").all_text_contents(), ["Tap: like, reject, nothing. Hold to enlarge."])
         document = formats.read(self.folder / "data.json", "view")
@@ -648,6 +658,12 @@ class Corrected(Case):
         page.locator("[data-a=inspect]").click()
         page.locator(".tabs button", has_text="Before and after").click()
         page.locator(".duo canvas.px").nth(1).wait_for()
+        phone = page.viewport_size
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.wait_for_function("() => { const [a, b] = [...document.querySelectorAll('.duo .screen')].map((e) => e.getBoundingClientRect()); return b.left > a.right; }")
+        tops = page.locator(".duo .screen").evaluate_all("list => list.map(e => e.getBoundingClientRect().top)")
+        self.assertEqual(tops[0], tops[1], "side by side, the two pictures are at the same height")
+        page.set_viewport_size(phone)
         colours = page.locator(".duo .screen").evaluate_all("list => list.map(e => [...e.getContext('2d').getImageData(8, 8, 1, 1).data].join())")
         self.assertEqual(colours, ["255,0,0,255", "0,255,0,255"])
         self.assertIn("Asked: stem too long", page.locator(".ctrls").text_content())
