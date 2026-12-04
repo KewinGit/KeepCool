@@ -438,21 +438,20 @@ class Running(Case):
         self.assertEqual((result["made"], [each["item"] for each in result["failed"]]), (3, ["red-potion-1"]))
         self.assertIn("video memory", result["failed"][0]["reason"])
 
-    def test_a_job_the_server_lost_is_sent_again_once(self) -> None:
+    def test_a_job_the_server_lost_is_not_sent_again_and_the_others_go_on(self) -> None:
         self.fake.delay = 0.1
         self.fake.forget_after = [2]
         made, result = self.drawn()
-        self.assertEqual((result["made"], result["failed"]), (4, []))
-        self.assertTrue(any("lost" in line for line in self.said))
-        self.assertEqual(sorted(each["attempts"] for each in self.state(made)["passes"][0]["items"]), [1, 1, 1, 2], "one job was sent twice, and the others once")  # the server forgot its history, so only the state knows
+        self.assertEqual((result["made"], [each["item"] for each in result["failed"]], result["not_had"]), (3, ["red-potion-2"], ["red-potion-2"]))
+        self.assertIn("output folder", result["failed"][0]["reason"])
+        self.assertIn("new plan", result["failed"][0]["reason"])
+        self.assertEqual([each["attempts"] for each in self.state(made)["passes"][0]["items"]], [1, 1, 1, 1], "every job was sent once")  # the server forgot its history, so only the state knows
 
-    def test_a_job_lost_twice_is_told(self) -> None:
+    def test_jobs_that_the_server_lost_one_after_the_other_are_all_told(self) -> None:
         self.fake.delay = 0.1
         self.fake.forget_after = [1, 2]
         result = self.run_it(self.plan(subjects=["red potion"]))
-        self.assertEqual([each["item"] for each in result["failed"]], ["red-potion-1"])
-        self.assertIn("lost twice", result["failed"][0]["reason"])
-        self.assertEqual(result["made"], 1)
+        self.assertEqual((result["stopped"], result["made"], result["not_had"], self.fake.taken), (True, 0, ["red-potion-1", "red-potion-2"], 2))
 
     def test_a_server_that_stops_answering_ends_the_run_and_keeps_the_state(self) -> None:
         made = self.plan()
@@ -1659,8 +1658,7 @@ class Hardening(Case):
         self.assertTrue(last["stopped"])
         self.assertIn("1 picture could not be had", last["why"])
         self.assertIn("output folder", last["why"])
-        self.assertIn("generate plan", last["to_go_on"])
-        self.assertNotIn("same command again", last["to_go_on"])
+        self.assertLess(last["to_go_on"].index("same command again"), last["to_go_on"].index("generate plan"))
 
     def test_a_run_that_could_not_read_the_queue_does_not_count_towards_lost_and_says_what_it_could_not_read(self) -> None:
         self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}], seeds=[1])

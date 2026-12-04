@@ -298,6 +298,7 @@ SAMPLES = {
         "notes": [],
     },
     "run": {
+        "sent": [{"pass": 1, "item": "red-potion-1", "job": "j0", "out": "the job failed"}, {"pass": 1, "item": "red-potion-1", "job": "j1"}],
         "plan": "plan-20260131093000-0a1b",
         "client": "g0a1b2c3d4e5f",
         "passes": [

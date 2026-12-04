@@ -81,6 +81,10 @@ class Unreachable(ComfyError):
     """Nobody answers at the address, or the connection keeps failing."""
 
 
+class NotSent(Unreachable):
+    """Nobody took the connection, so not one byte of the request went out: the server cannot have done what was asked."""
+
+
 class Refused(ComfyError):
     """The server did not accept the workflow. problems lists what it found wrong, node by node."""
 
@@ -117,6 +121,10 @@ class TimedOut(ComfyError):
 
 class _Dropped(Exception):
     """A request that did not get an answer: nobody listening, the connection cut, or too slow."""
+
+
+class _NeverSent(_Dropped):
+    """A request that did not go out at all, because there was no connection to send it on."""
 
 
 @dataclass(frozen=True)
@@ -298,6 +306,10 @@ class Comfy:
         limit = self.max_answer if limit is None else limit
         connection = http.client.HTTPConnection(self._host, self._port, timeout=self.request_s)
         try:
+            try:
+                connection.connect()
+            except OSError as error:
+                raise _NeverSent(str(error) or type(error).__name__) from None
             connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
             if 300 <= response.status < 400:
@@ -328,7 +340,7 @@ class Comfy:
             return self._request(method, path, body, headers, limit)
         except _Dropped as error:
             why = f"it did not answer within {self.request_s:g} seconds" if "timed out" in str(error) else _text(str(error), 100)
-            raise Unreachable(f"Nobody answers at {self.address} ({why}). Start ComfyUI, check the address and the port, then try again.") from None
+            raise (NotSent if isinstance(error, _NeverSent) else Unreachable)(f"Nobody answers at {self.address} ({why}). Start ComfyUI, check the address and the port, then try again.") from None
 
     def _post(self, path: str, payload: Any) -> "tuple[int, bytes]":
         try:
@@ -422,7 +434,7 @@ class Comfy:
 
     # ---- sending
 
-    def submit(self, workflow: "dict[str, dict]", *, round: str, project: "str | os.PathLike[str]", item: "str | None") -> str:
+    def submit(self, workflow: "dict[str, dict]", *, round: str, project: "str | os.PathLike[str]", item: "str | None", job: "str | None" = None, once: bool = False) -> str:
         """Queues a workflow (API format: node id to {"class_type", "inputs", "_meta"}) and returns the id of the job.
 
         The job carries the round, the project and the item in its extra data, and the round in its client id.
@@ -433,7 +445,12 @@ class Comfy:
         would overwrite the first in its history. So after a lost answer nothing is sent again until the queue and the
         history have been searched for the id; only a job found nowhere is sent again. What can still go wrong: a request
         that the server is still working on when it is looked for, which is queued a moment later, and then twice. The
-        wait before looking (settle_s) makes that unlikely, not impossible."""
+        wait before looking (settle_s) makes that unlikely, not impossible.
+
+        job is the id to send, for a caller that has written it down before; a new one if not given. With once the workflow is
+        sent one time whatever happens, and nothing is looked for: NotSent if it surely did not go out, Refused if the server
+        did not accept it, and any other ComfyError if nobody can tell. The id that comes back is the one to follow the job by:
+        a server that does not honour the id sent (an older one) answers with its own."""
         self._check_workflow(workflow)
         project = os.fspath(project)
         for name, value in (("round", round), ("project", project)):
@@ -441,7 +458,7 @@ class Comfy:
                 raise ValueError(f"The {name} of a job is a text of 1 to 500 characters.")
         if item is not None and (not isinstance(item, str) or not 0 < len(item) <= 500):
             raise ValueError("The item of a job is a text of 1 to 500 characters, or None.")
-        job = str(uuid.uuid4())
+        job = str(uuid.uuid4()) if job is None else _job_id(job)
         kept = re.sub(r"[^A-Za-z0-9._-]", "_", round)[:60]
         payload = {
             "prompt": workflow,
@@ -449,6 +466,8 @@ class Comfy:
             "client_id": f"keepcool-{self.client}-{kept}",
             "extra_data": {"keepcool": {"round": round, "project": project, "item": item}},
         }
+        if once:
+            return self._accepted(job, *self._post("/prompt", payload), workflow, own_id=True)
         give_up = time.monotonic() + self.down_s
         for attempt in range(3):
             try:
@@ -483,12 +502,17 @@ class Comfy:
             if not isinstance(node_id, str) or not isinstance(node, dict) or not isinstance(node.get("class_type"), str) or not isinstance(node.get("inputs"), dict):
                 raise ValueError(f"Node {node_id!r} of the workflow is not {{'class_type': ..., 'inputs': {{...}}}}.")
 
-    def _accepted(self, job: str, status: int, data: bytes, workflow: dict) -> str:
+    def _accepted(self, job: str, status: int, data: bytes, workflow: dict, own_id: bool = False) -> str:
         if status == 400:
             raise self._refusal(self._parse("/prompt", data), workflow)
         if status != 200:
             raise ComfyError(f"The server at {self.address} answered the workflow with status {status}, not 200 or 400. Look at the ComfyUI window for the reason.")
         answer = self._parse("/prompt", data)
+        if own_id:
+            try:
+                job = _job_id(answer.get("prompt_id"))
+            except ValueError:
+                raise ComfyError(f"The server at {self.address} did not say under which id it queued the workflow. It may not be ComfyUI.") from None
         if answer.get("prompt_id") != job:
             raise ComfyError(f"The server at {self.address} queued the workflow under another id than the one sent. It may not be ComfyUI.")
         left_out = answer.get("node_errors")

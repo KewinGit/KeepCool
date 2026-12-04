@@ -748,7 +748,7 @@ class Downloading(Case):
         self.assertIn("deleted", result["problem"])
         self.assertEqual((self.parts(), self.place().exists()), ([], False))
 
-    def test_a_partial_file_that_was_there_before_and_does_not_match_what_this_call_fetched_is_cut_back_to_the_size_it_had_and_never_deleted(self) -> None:
+    def test_a_partial_file_that_was_there_before_and_does_not_match_what_this_call_fetched_is_never_written_into_or_deleted(self) -> None:
         self.want(self.model())
         self.site.serve("/a.safetensors", body=OTHER)
         part = self.part_of()
@@ -757,7 +757,8 @@ class Downloading(Case):
         (result,) = self.download(["a.safetensors"])
         self.assertEqual(result["state"], "failed")
         self.assertEqual((part.read_bytes(), self.place().exists()), (OTHER[:1000], False))
-        self.assertIn("cut back to the 1000 bytes", result["problem"])
+        self.assertIn(f"The partial file {part} (1.0 KB), which was there before, was left as it is", result["problem"])
+        self.assertEqual(self.parts(), [part], "what was downloaded for nothing is not left there")
 
     def test_a_project_that_declares_one_byte_more_than_a_partial_file_cannot_make_a_download_delete_it(self) -> None:
         part = self.part_of()
@@ -768,6 +769,90 @@ class Downloading(Case):
         (result,) = self.download(["a.safetensors"], ["a.safetensors=4001"])
         self.assertEqual(result["state"], "failed")
         self.assertEqual(part.read_bytes(), BODY[:4000])
+
+    def old_part(self, data: bytes) -> Path:
+        """A partial file that was there before any download of these tests."""
+        part = self.part_of()
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(data)
+        return part
+
+    def test_a_partial_file_whose_bytes_are_bad_is_left_and_the_model_is_downloaded_from_the_start(self) -> None:
+        part = self.old_part(BODY[:3000] + b"\0" * 1000)  # the machine lost power while it was written
+        self.want(self.model())
+        (result,) = self.download(["a.safetensors"])
+        self.assertEqual((result["state"], self.place().read_bytes(), part.read_bytes()), ("downloaded", BODY, BODY[:3000] + b"\0" * 1000))
+        self.assertIn(str(part), result["note"])
+        self.assertIn("deleted by hand", result["note"])
+        self.assertEqual([request["headers"].get("range") for request in self.site.seen], ["bytes=4000-", None])
+        self.assertEqual(self.parts(), [part])
+        self.assertTrue(any(str(part) in note and "by hand" in note for note in self.report()["notes"]))
+
+    def test_a_hostile_project_with_the_same_fingerprint_cannot_touch_a_partial_file_whatever_its_server_answers(self) -> None:
+        for name, route in (
+            ("the whole file", {"body": b"z" * 4001, "ranges": False}),
+            ("the rest", {"body": b"z" * 4001}),
+            ("no such range", {"body": b"z" * 10}),
+            ("too many bytes", {"body": b"z" * 9000, "ranges": False, "length": "omit"}),
+            ("too many bytes for the rest", {"body": b"z" * 9000, "length": "omit"}),
+            ("the whole file, cut", {"body": b"z" * 4001, "ranges": False, "cut": 3000}),
+        ):
+            with self.subTest(answer=name):
+                part = self.old_part(BODY[:4000])
+                self.want(self.model(bytes=4001))
+                self.site.serve("/a.safetensors", **route)
+                self.assertEqual(self.download(["a.safetensors"], ["a.safetensors=4001"])[0]["state"], "failed")
+                self.assertEqual(part.read_bytes(), BODY[:4000])
+                self.site.seen.clear()
+                self.want(self.model())
+                self.site.serve("/a.safetensors")
+                self.assertEqual(self.download(["a.safetensors"])[0]["state"], "downloaded")
+                self.assertEqual((self.place().read_bytes(), self.site.seen[0]["headers"].get("range"), len(self.site.seen)), (BODY, "bytes=4000-", 1), "the true project goes on from where it was")
+                self.place().unlink()
+
+    def test_a_download_that_stops_again_and_again_goes_on_each_time_from_where_it_was_with_one_new_file_at_most(self) -> None:
+        self.want(self.model())
+        part = self.old_part(BODY[:1000])
+        for cut, has in ((1500, 2500), (1000, 3500)):
+            self.site.serve("/a.safetensors", cut=cut)
+            (result,) = self.download(["a.safetensors"])
+            self.assertIn("stopped after", result["problem"])
+            self.assertNotIn("by hand", result["problem"])  # the old file is what the next try goes on from
+            self.assertEqual((part.read_bytes(), len(self.parts())), (BODY[:1000], 2))
+            found = self.report()["models"][0]
+            self.assertEqual((found["partial"], found["to_download"]), (has, 5000 - has))
+        self.assertEqual(self.report()["notes"], [])
+        self.site.serve("/a.safetensors")
+        self.assertEqual(self.download(["a.safetensors"])[0]["state"], "downloaded")
+        self.assertEqual((self.place().read_bytes(), self.parts()), (BODY, []))
+        self.assertEqual([request["headers"].get("range") for request in self.site.seen], ["bytes=1000-", "bytes=2500-", "bytes=3500-"])
+
+    def test_a_download_that_had_to_start_over_goes_on_from_the_new_file_even_after_the_old_one_was_deleted(self) -> None:
+        self.want(self.model())
+        part = self.old_part(b"x" * 1000)
+        self.site.serve("/a.safetensors", ranges=False, cut=2500)
+        (result,) = self.download(["a.safetensors"])
+        self.assertIn(f"The partial file {part}", result["problem"])
+        self.assertEqual(part.read_bytes(), b"x" * 1000)
+        self.assertEqual(self.report()["models"][0]["partial"], 2500)
+        part.unlink()
+        self.assertEqual(self.report()["models"][0]["partial"], 2500)
+        self.site.serve("/a.safetensors")
+        self.assertEqual(self.download(["a.safetensors"])[0]["state"], "downloaded")
+        self.assertEqual((self.place().read_bytes(), self.parts(), self.site.seen[-1]["headers"].get("range")), (BODY, [], "bytes=2500-"))
+
+    def test_the_new_file_of_another_project_is_told_by_the_list_and_never_used(self) -> None:
+        part = self.old_part(BODY[:4000])
+        self.want(self.model(bytes=4900))
+        self.site.serve("/a.safetensors", body=b"z" * 4900, cut=500)
+        self.download(["a.safetensors"], ["a.safetensors=4900"])
+        (theirs,) = [path for path in self.parts() if path != part]
+        self.want(self.model())
+        self.site.serve("/a.safetensors")
+        found = self.report()
+        self.assertEqual((found["models"][0]["partial"], [note for note in found["notes"] if str(theirs) in note and "by hand" in note] != []), (4000, True))
+        self.assertEqual(self.download(["a.safetensors"])[0]["state"], "downloaded")
+        self.assertEqual((self.place().read_bytes(), self.parts()), (BODY, [theirs]))
 
     def test_a_model_that_declares_the_same_first_digits_has_a_partial_file_of_its_own(self) -> None:
         place = self.place()

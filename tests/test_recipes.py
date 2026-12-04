@@ -448,6 +448,29 @@ class Selecting(Case):
         with self.refused("approved picture", "which of them", "make the same ids"):
             self.plan()
 
+    def test_an_approved_picture_of_a_long_name_that_is_not_in_the_recipe_is_not_one_of_the_names_that_shorten_to_the_same(self) -> None:
+        first, second = self.LONG + "one", self.LONG + "two"
+        self.approve(first)
+        self.recipe(subjects=[{"name": second, "prompt": "q"}])
+        self.assertEqual({each["subject"] for each in self.plan()}, {second})
+        third = self.LONG + "six"
+        self.recipe(subjects=[{"name": second, "prompt": "q"}, {"name": third, "prompt": "q"}])
+        self.assertEqual({each["subject"] for each in self.plan()}, {second, third})
+        self.assertEqual({each["subject"] for each in self.plan(only_missing=False)}, {second, third})
+
+    def test_the_short_form_of_a_long_name_counts_for_the_only_subject_that_shortens_to_it(self) -> None:
+        self.recipe(subjects=[{"name": self.LONG + "one", "prompt": "p"}])
+        self.approve(rounds.slug(self.LONG))
+        self.assertEqual(self.plan(), [])
+
+    def test_a_name_that_is_written_otherwise_is_still_the_same_name(self) -> None:
+        for name, kept in (("red potion", "Red Potion"), (self.LONG + "one", (self.LONG + "one").title()), (self.LONG + "one", (self.LONG + "one").replace(" ", "-"))):
+            with self.subTest(name=name):
+                (self.project / "keepcool" / "registry.json").unlink(missing_ok=True)
+                self.recipe(subjects=[{"name": name, "prompt": "p"}])
+                self.approve(kept)
+                self.assertEqual(self.plan(), [])
+
     def test_a_registry_that_cannot_be_read_is_told_in_words(self) -> None:
         (self.project / "keepcool" / "registry.json").write_text("{", encoding="utf-8")
         with self.refused("registry.json", "not valid JSON"):

@@ -22,9 +22,13 @@ cannot cover something other than what was shown. What it does and does not trus
   is checked on the whole file before it is moved into place, and a model that is declared without one is not downloaded.
 - The size is checked as the file arrives, and the transfer stops as soon as it is more than declared.
 - The file is written next to its place, as <name>.<declared sha256>.part. A .part left by an interrupted download is resumed with a Range
-  request if the server answers with the rest, and started again if the server answers with the whole file. The finished
-  file is moved into place only if its fingerprint is right, and never over a file that is there. A wrong fingerprint
-  deletes the .part and says so.
+  request, and is only read: its name comes from a fingerprint that is public, so another project may have written it, or may
+  want it gone. The bytes that come after it go into one new file beside it, whose name says the address and the size they are
+  declared with, so that no other project writes into it: <name>.<declared sha256>.<address>.after-<bytes>.part. The two are joined only if
+  the fingerprint of both together is right. If it is not, or if the server sends the whole file instead of the rest, the
+  new file holds the model from its first byte (<name>.<declared sha256>.<address>.part), and the old one is left for the person to delete.
+  The finished file is moved into place only if its fingerprint is right, and never over a file that is there. Where no
+  .part was there before, a wrong fingerprint deletes what was downloaded and says so.
 - Two downloads of the same file at once: the second waits a little (locks.WAIT_S), then is refused.
 
 unused() says which models KeepCool downloaded that no project of this machine needs any more. It deletes nothing, ever.
@@ -179,6 +183,23 @@ def _part_of(place: Path, sha256: "str | None") -> Path:
     return place.with_name(f"{place.name}.{sha256}.part" if sha256 else f"{place.name}.part")
 
 
+def _new_parts(place: Path, model: _Model, have: int) -> "tuple[Path, Path]":
+    """The one new file that a download puts beside a partial file that was there before it: the one for the bytes after it, and the one for the whole model if it has to be started over.
+
+    Only one of the two is there at a time. Both names say the address and the size that the project declares, so a project that declares others never comes to them.
+    """
+    address = hashlib.sha256(f"{model.entry.get('url')}\n{model.bytes}".encode("utf-8")).hexdigest()[:16]
+    return place.with_name(f"{place.name}.{model.sha256}.{address}.after-{have}.part"), place.with_name(f"{place.name}.{model.sha256}.{address}.part")
+
+
+#: How the name of the file for the bytes after an old partial file ends; without it the name is that of the file for the whole model.
+_AFTER = re.compile(r"\.after-[0-9]+\.part\Z")
+
+
+def _bytes_of(path: Path) -> int:
+    return path.stat().st_size if path.is_file() else 0
+
+
 def _models_of(root: Path) -> "list[_Model]":
     path = root / "keepcool" / "keepcool.json"
     if not path.is_file():
@@ -215,19 +236,18 @@ def _remember(home: Path, items: "list[dict]") -> None:
         formats.write(path, "models", {"models": list(known.values())})
 
 
-def _fingerprint(path: Path, label: str) -> str:
-    """The SHA-256 of a file, as lowercase hexadecimal. A line of progress every few seconds, for the files that are big."""
+def _fingerprint(path: Path, label: str, *after: Path) -> str:
+    """The SHA-256 of a file (and of those that come after it, as if they were one), as lowercase hexadecimal. A line of progress every few seconds, for the files that are big."""
     digest, done, last = hashlib.sha256(), 0, time.monotonic()
-    with open(path, "rb") as source:
-        while True:
-            block = source.read(HASH_CHUNK)
-            if not block:
-                return digest.hexdigest()
-            digest.update(block)
-            done += len(block)
-            if time.monotonic() - last >= PROGRESS_S:
-                _say(f"{label}: computing the fingerprint, {_size(done)} read")
-                last = time.monotonic()
+    for each in (path, *after):
+        with open(each, "rb") as source:
+            while block := source.read(HASH_CHUNK):
+                digest.update(block)
+                done += len(block)
+                if time.monotonic() - last >= PROGRESS_S:
+                    _say(f"{label}: computing the fingerprint, {_size(done)} read")
+                    last = time.monotonic()
+    return digest.hexdigest()
 
 
 # What there is
@@ -237,8 +257,8 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
     """What each model the project needs looks like on this machine. Nothing is changed but what this machine remembers.
 
     For each model, in the order of keepcool.json: "file", "folder", "state" ("there", "missing", or "not usable" if its entry
-    cannot be understood, with "problems"), "bytes" (declared) and "size" (of the file there), "partial" (bytes of a .part
-    left by an interrupted download), "fingerprint" ("right" or "wrong" if one is declared and the file is there, else "not
+    cannot be understood, with "problems"), "bytes" (declared) and "size" (of the file there), "partial" (bytes that an
+    interrupted download left, in the .part and in the new file beside it), "fingerprint" ("right" or "wrong" if one is declared and the file is there, else "not
     declared" or null), "sha256" (the one computed, if it was), "license", "warnings" in words (a licence that is not for
     commercial use, or not known; a file that is not the declared one), "can_download" with "why_not" when it cannot, and
     "to_download" (the bytes still to fetch). Also "to_download_bytes" for all of them, and "notes".
@@ -280,6 +300,9 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
             else:
                 item["state"] = "missing"
                 item["partial"] = part.stat().st_size if part.is_file() else None
+                if model.bytes is not None and model.sha256 is not None and (item["partial"] or 0) < model.bytes:  # and what a download put beside it
+                    rest, whole = _new_parts(place, model, item["partial"] or 0)
+                    item["partial"] = _bytes_of(whole) or (item["partial"] or 0) + _bytes_of(rest) or item["partial"]
                 if model.bytes is not None:
                     kept = item["partial"] or 0
                     item["to_download"] = model.bytes - (kept if kept <= model.bytes else 0)  # one that is larger than the model is of no use, and is left as it is
@@ -295,6 +318,7 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
         notes.append(f"{unknown_size} missing model(s) have no declared size, so the total to download is more than it says.")
     _remember(home, remembered)
     notes += _old_partials(folder, models)
+    notes += _other_partials(folder, models)
     notes += _note_in_machine(home, root, [model.key for model in models if model.key])
     return {"project": str(root), "models_folder": str(folder), "models": found, "to_download_bytes": total, "notes": notes}
 
@@ -319,6 +343,29 @@ def _old_partials(folder: Path, models: "list[_Model]") -> "list[str]":
                 continue
             seen.add(path)
             notes.append(f"{path} ({_size(path.stat().st_size)}) is a partial download left by an earlier version of KeepCool. It is not resumed any more, and KeepCool does not delete it: delete it if you do not need it.")
+    return notes
+
+
+def _other_partials(folder: Path, models: "list[_Model]") -> "list[str]":
+    """One note for each partial file of a model of this project that no download of it goes on from: the partial file of a model that is in its place, and a new file that a download put beside one (_new_parts) and that is not the one it would use now."""
+    notes, seen = [], set()
+    for model in models:
+        if model.file is None or model.sha256 is None:
+            continue
+        place = model.place(folder)
+        part = _part_of(place, model.sha256)
+        rest, whole = _new_parts(place, model, _bytes_of(part))
+        used = set() if place.exists() else {part, whole if _bytes_of(whole) else rest}
+        named = re.compile(re.escape(f"{place.name}.{model.sha256}") + r"(\.[0-9a-f]{16}(\.after-[0-9]+)?)?\.part")
+        try:
+            names = sorted(path for path in place.parent.iterdir() if named.fullmatch(path.name))
+        except OSError:
+            continue
+        for path in names:
+            if path in seen or path in used or not path.is_file() or inside.is_link(path):
+                continue
+            seen.add(path)
+            notes.append(f"{path} ({_size(path.stat().st_size)}) is a partial download that no download of {model.key} goes on from now (the model is there, or another project or an earlier try left it). KeepCool does not delete it: delete it by hand if you do not need it.")
     return notes
 
 
@@ -473,48 +520,92 @@ def _download_one(model: _Model, models_folder: Path, home: Path) -> dict:
         with locks.alone(place):
             if place.exists():
                 return {"file": model.file, "folder": model.folder, "state": "already there", "path": str(place)}
-            have = part.stat().st_size if part.is_file() else 0
+            have = _bytes_of(part)
             if have > wanted:  # not deleted: the name of the partial file comes from a fingerprint that is public, so a project with the same fingerprint and a smaller declared size must not be able to destroy it
                 raise ModelsError(f"{label}: the partial file {part} is {have} bytes, which is more than the {wanted} declared for this model, so nothing was downloaded and the file was left as it is. If it is not wanted, delete it by hand and ask again.")
-            free = shutil.disk_usage(place.parent).free
-            if free < wanted - have:
-                raise ModelsError(f"{label}: not enough room: {_size(wanted - have)} more are needed in {place.parent} and {_size(free)} are free.")
-            fetched = have < wanted
-            if fetched:
-                _fetch(model.entry["url"], part, have, wanted, label)
-            sha = _fingerprint(part, label)
-            if sha != declared and not fetched:  # not deleted: this call put no byte in it, and its name comes from a public fingerprint, so another project that declares exactly its size must not be able to destroy it
-                raise ModelsError(f"{label}: the partial file {part} is as large as the {wanted} bytes declared for this model but its fingerprint is {sha}, not the declared {declared}, so nothing was put in place and the file was left as it is. If it is not wanted, delete it by hand and ask again.")
-            if sha != declared and have:  # not deleted: a file that was there before this call is cut back to the size it had, because its name comes from a public fingerprint and another project that declares a size a little larger must not be able to destroy it
-                _cut_back(part, have)
-                raise ModelsError(
-                    f"{label}: the fingerprint of what was downloaded is {sha}, not the declared {declared}: it is not the model that was declared "
-                    f"(or the download was damaged). The partial file was cut back to the {have} bytes it had before this call and was not deleted, and nothing was put in place."
-                )
-            if sha != declared:
-                _discard(part)
-                raise ModelsError(
-                    f"{label}: the fingerprint of what was downloaded is {sha}, not the declared {declared}: it is not the model that was declared "
-                    "(or the download was damaged). The partial file was deleted and nothing was put in place."
-                )
+            if have < wanted and (have or _bytes_of(_new_parts(place, model, have)[1])):
+                ready, sha, note = _go_on(model, place, part, have, label)
+            else:
+                ready, sha, note = part, _from_the_start(model, part, have, label), None
             try:
-                _move_in(part, place)
+                _move_in(ready, place)
             except FileExistsError:
-                raise ModelsError(f"{label}: a file appeared at {place} while it was downloaded, and it was left as it is. What was downloaded is at {part}.") from None
+                raise ModelsError(f"{label}: a file appeared at {place} while it was downloaded, and it was left as it is. What was downloaded is at {ready}.") from None
             found = place.stat()
             _remember(home, [{"file": model.file, "folder": model.folder, "sha256": sha, "bytes": found.st_size, "mtime_ns": found.st_mtime_ns, "downloaded": True, "downloaded_at": formats.timestamp()}])
-            return {"file": model.file, "folder": model.folder, "state": "downloaded", "path": str(place), "bytes": found.st_size, "sha256": sha}
+            return {"file": model.file, "folder": model.folder, "state": "downloaded", "path": str(place), "bytes": found.st_size, "sha256": sha, **({"note": note} if note else {})}
     except locks.Busy:
         raise ModelsError(f"{label}: somebody else is downloading it. Nothing was done.") from None
 
 
-def _cut_back(path: Path, size: int) -> None:
-    """Cuts a partial file back to the size it had before a call put more bytes after them."""
+def _room_for(place: Path, count: int, label: str) -> None:
+    free = shutil.disk_usage(place.parent).free
+    if free < count:
+        raise ModelsError(f"{label}: not enough room: {_size(count)} more are needed in {place.parent} and {_size(free)} are free.")
+
+
+def _from_the_start(model: _Model, part: Path, have: int, label: str) -> str:
+    """Downloads the whole model to a partial file that is not there (or takes one that has every byte already), and says its fingerprint, which is the declared one."""
+    wanted, declared = model.bytes, model.sha256
+    _room_for(part, wanted - have, label)
+    if not have:
+        _fetch(model.entry["url"], part, 0, wanted, label)
+    sha = _fingerprint(part, label)
+    if sha == declared:
+        return sha
+    if have:  # not deleted: this call put no byte in it, and its name comes from a public fingerprint, so another project that declares exactly its size must not be able to destroy it
+        raise ModelsError(f"{label}: the partial file {part} is as large as the {wanted} bytes declared for this model but its fingerprint is {sha}, not the declared {declared}, so nothing was put in place and the file was left as it is. If it is not wanted, delete it by hand and ask again.")
+    _discard(part)
+    raise ModelsError(
+        f"{label}: the fingerprint of what was downloaded is {sha}, not the declared {declared}: it is not the model that was declared "
+        "(or the download was damaged). The partial file was deleted and nothing was put in place."
+    )
+
+
+def _go_on(model: _Model, place: Path, part: Path, have: int, label: str) -> "tuple[Path, str, str | None]":
+    """Goes on from a partial file that was there before this call, which is only read: the file to move into place, its fingerprint, and what to tell the person about the old one if it is still there.
+
+    The bytes after it go into one new file (see _new_parts). Only if the two together have the declared fingerprint they are joined. If they do not, the old
+    bytes may be the bad ones, so the model is downloaded once more from its first byte, by itself; the old file is left as it is and its path is told.
+    """
+    wanted, declared = model.bytes, model.sha256
+    rest, whole = _new_parts(place, model, have)
+    left = f"The partial file {part} ({_size(have)}), which was there before, was left as it is: it can be deleted by hand." if have else ""
     try:
-        with open(path, "r+b") as file:
-            file.truncate(size)
-    except OSError:
-        pass
+        if not _bytes_of(whole):
+            got = _bytes_of(rest)
+            if got > wanted - have:
+                _discard(rest)
+                got = 0
+            _room_for(part, wanted - have - got, label)
+            written = rest
+            if have + got < wanted:
+                written = _fetch(model.entry["url"], rest, have + got, wanted, label) or rest
+            if written == rest:
+                sha = _fingerprint(part, label, rest)
+                if sha == declared:
+                    _room_for(part, _bytes_of(rest), label)
+                    with open(part, "ab") as out, open(rest, "rb") as more:  # what is joined is the declared model
+                        shutil.copyfileobj(more, out, HASH_CHUNK)
+                    _discard(rest)
+                    return part, sha, None
+                _say(f"{label}: the partial file and what was downloaded after it are not the declared model together: downloading it once more from the start")
+            _discard(rest)
+        if _bytes_of(whole) < wanted:
+            _room_for(part, wanted - _bytes_of(whole), label)
+            _fetch(model.entry["url"], whole, _bytes_of(whole), wanted, label)
+        sha = _fingerprint(whole, label)
+    except ModelsError as error:
+        raise ModelsError(f"{error} {left if _bytes_of(whole) else ''}".rstrip()) from None  # where the model is being started over the old file is of no use any more; until then it is what the download goes on from
+    if sha == declared:
+        if left:
+            _say(f"{label}: {left}")
+        return whole, sha, left or None
+    _discard(whole)
+    raise ModelsError(
+        f"{label}: the fingerprint of what was downloaded is {sha}, not the declared {declared}: it is not the model that was declared "
+        f"(or the download was damaged). What was downloaded was deleted and nothing was put in place. {left}".rstrip()
+    )
 
 
 def _discard(path: Path) -> None:
@@ -605,36 +696,37 @@ def _content_range(text: "str | None") -> "tuple[int, int, int] | None":
         return None
 
 
-def _fetch(url: str, part: Path, have: int, total: int, label: str) -> None:
-    """Brings the bytes of the file to part, from where it is already (have) to total, or raises ModelsError.
+def _fetch(url: str, part: Path, have: int, total: int, label: str) -> Path:
+    """Brings the bytes of the file after the first ones (have) to part, up to total, and says where they are, or raises ModelsError.
 
-    A server that answers a Range request with the rest, 206, is appended to; one that answers with the whole file, 200, is
-    started over; one that cannot satisfy the range, 416, has the .part deleted and is asked again for the whole.
+    A server that answers a Range request with the rest, 206, is appended to part. One that answers with the whole file, 200, is written
+    from its first byte to the file for the whole model that goes with part (part itself, unless it is one for the bytes after an old file); so is one
+    that cannot satisfy the range, 416, which is asked again for the whole.
     """
+    whole = part.with_name(_AFTER.sub(".part", part.name))
     response, connection = _open(url, have)
     try:
         if response.status == 416 and have:
             response.close()
             connection.close()
-            _discard(part)
-            return _fetch(url, part, 0, total, label)
+            return _fetch(url, whole, 0, total, label)
         if response.status == 206 and have:
             span = _content_range(response.getheader("Content-Range"))
             if span is None or span[0] != have or span[2] != total:
                 raise ModelsError(f"{label}: the server answered with another part of the file than the one asked for, so it was not used.")
-            mode = "ab"
+            target, mode = part, "ab"
         elif response.status == 200:
             length = response.getheader("Content-Length")
             if length is not None and length.strip() != str(total):
                 raise ModelsError(f"{label}: the server says the file is {length.strip()} bytes, and {total} are declared. Nothing was downloaded.")
-            mode, have = "wb", 0
+            target, mode, have = whole, "wb", 0
         else:
             hint = " Some models need a login on the site, which KeepCool never gives: download it by hand and put it in place." if response.status in (401, 403) else ""
             raise ModelsError(f"{label}: the server answered {response.status} {response.reason}.{hint}")
         bounded = response.getheader("Content-Length", "").strip() == str(total - have)  # the answer says how long it is, so that it is over when that many bytes are there
         written, last = have, time.monotonic()
         window_at, window_bytes = last, written
-        with open(part, mode) as out:
+        with open(target, mode) as out:
             while True:
                 try:
                     block = response.read1(CHUNK)  # what has arrived, not all of CHUNK: a server that drips must not keep this call waiting
@@ -648,8 +740,8 @@ def _fetch(url: str, part: Path, have: int, total: int, label: str) -> None:
                     window_at, window_bytes = time.monotonic(), written
                 if written + len(block) > total:
                     out.close()
-                    _discard(part)
-                    raise ModelsError(f"{label}: the server sent more than the {total} bytes declared, and the download was stopped. The partial file was deleted.")
+                    _discard(target)
+                    raise ModelsError(f"{label}: the server sent more than the {total} bytes declared, and the download was stopped. What was downloaded was deleted.")
                 out.write(block)
                 written += len(block)
                 if time.monotonic() - last >= PROGRESS_S:
@@ -659,6 +751,7 @@ def _fetch(url: str, part: Path, have: int, total: int, label: str) -> None:
                     break  # all that the server said it would send: read1 of Python 3.10 and 3.11 would wait for the end of the connection, up to the time limit
         if written < total:
             raise ModelsError(f"{label}: the download stopped after {_size(written)} of {_size(total)}. Run the same command again to go on from there.")
+        return target
     finally:
         response.close()
         connection.close()

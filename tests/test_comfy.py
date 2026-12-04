@@ -356,6 +356,32 @@ class TestSubmit(WithFake):
             self.comfy.submit(flow, round="r", project="p", item="i")
         self.assertEqual(posts(self.fake, "/prompt"), 0)
 
+    def test_a_job_that_is_sent_once_has_the_number_it_was_given(self) -> None:
+        self.assertEqual(self.comfy.submit(workflow(), round="r1", project="p", item="i", job="my-number", once=True), "my-number")
+        self.comfy.wait("my-number")
+
+    def test_a_job_that_is_sent_once_is_not_sent_again_when_the_answer_is_lost_even_if_the_server_forgot_it(self) -> None:
+        self.fake.drop_after_taking = 1
+        with self.assertRaises(Unreachable) as caught:
+            self.comfy.submit(workflow(), round="r1", project="p", item="i", once=True)
+        self.assertNotIsInstance(caught.exception, comfy.NotSent)
+        self.assertEqual(posts(self.fake, "/prompt"), 1)
+
+    def test_a_job_that_is_sent_once_is_followed_by_the_number_that_the_server_gives(self) -> None:
+        for answer, number in ((b'{"prompt_id": "theirs", "node_errors": {}}', "theirs"), (b'{"node_errors": {}}', None), (b'{"prompt_id": ""}', None), (b'{"prompt_id": 7}', None)):
+            self.fake.override["/prompt"] = (200, answer)
+            with self.subTest(answer=answer):
+                if number:
+                    self.assertEqual(self.comfy.submit(workflow(), round="r1", project="p", item="i", job="mine", once=True), number)
+                else:
+                    with self.assertRaises(ComfyError):
+                        self.comfy.submit(workflow(), round="r1", project="p", item="i", job="mine", once=True)
+
+    def test_a_request_to_a_port_where_nobody_listens_surely_did_not_go_out(self) -> None:
+        self.fake.stop()
+        with self.assertRaises(comfy.NotSent):
+            self.comfy.submit(workflow(), round="r1", project="p", item="i", once=True)
+
     def test_a_lost_answer_does_not_queue_the_job_twice(self) -> None:
         self.fake.drop_after_taking = 1  # the server queues the job and the connection is cut with no answer
         job = self.comfy.submit(workflow(), round="r", project="p", item="i")

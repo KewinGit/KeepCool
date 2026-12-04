@@ -1158,6 +1158,9 @@ def run_problem(document: dict) -> "str | None":
         problems.append('field "runner" must say the "pid" (a whole number), when the process "began" (a text) and a "token" (a text)')
     for position, one in enumerate(document["passes"]):
         problems += _pass_problems(position, one)
+    for position, entry in enumerate(document.get("sent", [])):
+        if type(entry.get("pass")) is not int or entry["pass"] < 1 or not _has_text(entry.get("item")) or not isinstance(entry.get("job"), str) or not isinstance(entry.get("out", ""), str):
+            problems.append(f'"sent"[{position}] must say the "pass" (a whole number from 1), the "item" and the "job" that was sent (texts), and may say in "out" (a text) why it surely made nothing')
     return "; ".join(problems) or None
 
 
@@ -1529,8 +1532,9 @@ KINDS: dict[str, Kind] = {
             check=plan_problem,
         ),
         # keepcool/generated/<plan id>/state.json in the project, outside git: how far the drawing of a plan got, pass by pass, so that a run
-        # that was stopped goes on from there. "runner" is the process that is drawing now, if one is.
-        Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object"}, object_lists=("passes",), check=run_problem),
+        # that was stopped goes on from there. "runner" is the process that is drawing now, if one is, and "sent" every job that was ever sent for
+        # the plan, which is what a yes is counted by: an entry is written before the job is sent and is never taken away.
+        Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object", "sent": "array"}, object_lists=("passes", "sent"), check=run_problem),
         # keepcool-env.json inside the separate environment of the pixel art chain (<.keepcool>/env): what was installed there and when.
         Kind(
             "pixelenv",

@@ -61,6 +61,8 @@ If a person marked a picture as almost right in a round that was drawn here, cor
 
 `generate run` and `generate redo` can be stopped (Ctrl-C, the session ending, a power cut) and run again with the same arguments: what was made is kept, and what was waiting is made. Say so, and run it again when the person wants it. If the card is busy it waits, and it says why when it gives up.
 
+A picture whose job was sent is never drawn again for the same yes. If it could not be fetched, the result names it in "not_had" and says in "to_go_on" what helps: first the same command again, which only looks for it (when it is found the round is made again with it), and then a new plan, which needs a new yes.
+
 ## Never
 
 - Never draw without a yes to the plan that was shown, and never with another number of images.

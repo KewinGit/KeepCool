@@ -673,8 +673,16 @@ def _already(home: Path, config: Settings, info: Any) -> dict:
     return {"started": False, "how": "already running" + (" (started by KeepCool)" if ours else ""), "address": config.address, "version": info.version, "pid": record["pid"] if ours else None, "log": record["log"] if ours else None, "waited_s": 0.0, "warnings": []}
 
 
-def ensure(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, poll_s: float = START_POLL_S) -> "tuple[Comfy, bool]":
-    """A client of the server of this machine, started if there was none, and whether this call started it."""
+def ensure(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, poll_s: float = START_POLL_S, start_it: bool = True) -> "tuple[Comfy, bool]":
+    """A client of the server of this machine, started if there was none, and whether this call started it.
+
+    With start_it false a server that is not running is a ServerError, and nothing is started.
+    """
+    if not start_it:
+        comfy = _comfy(settings(_home(home)).address)
+        if _answering(comfy) is None:
+            raise ServerError(f"ComfyUI is not running at {comfy.address}.")
+        return Comfy(comfy.address), False
     result = start(home, wait_s=wait_s, poll_s=poll_s)
     return Comfy(result["address"]), result["started"]
 

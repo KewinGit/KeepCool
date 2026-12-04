@@ -597,6 +597,16 @@ class Start(Case):
         self.assertTrue(server.is_alive(server.read_record(self.home)))
         self.assertTrue(server.status(self.home)["running"])
 
+    def test_ensure_can_be_asked_to_start_nothing(self) -> None:
+        address = self.configure(free_port())
+        with mock.patch.object(server, "start", side_effect=AssertionError("it was started")):
+            with self.assertRaises(ServerError) as caught:
+                server.ensure(self.home, start_it=False)
+            self.assertIn("not running", str(caught.exception))
+            with mock.patch.object(server, "_answering", return_value=object()):
+                comfy, started = server.ensure(self.home, start_it=False)
+        self.assertEqual((comfy.address, started), (address, False))
+
     def test_ensure_gives_a_client_and_says_whether_it_started_the_server(self) -> None:
         address = self.configure(free_port())
         comfy, started = server.ensure(self.home, wait_s=30, poll_s=0.05)

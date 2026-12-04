@@ -60,6 +60,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -572,20 +573,31 @@ def _approved(project: Path, family: str) -> "list[str]":
     return [entry["subject"] for entry in entries if family == entry["family"] or rounds.slug(family) == rounds.slug(entry["family"])]
 
 
+def _in_full(name: str) -> str:
+    """A name as its id would say it if an id could be as long as it likes: what tells two names that shorten to the same id apart."""
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", "-", plain).strip("-")
+
+
 def _is_approved(name: str, names: "list[str]", approved: "list[str]") -> bool:
     """Whether a subject of the recipe has an approved picture: the registry has one of its name as its id says it (the slug).
 
-    Where another subject of the recipe shortens to the same name, only the full name tells them apart: the picture counts for the subject whose full name the registry keeps.
-    A registry that has a picture of that short name and no full name of either subject cannot tell (that is a RecipeError that says so).
+    An id keeps only the beginning of a long name, so two names may shorten to the same one. Where the registry keeps a full name it is the full names
+    that are compared, whether the other subject is in the recipe or not. Where it keeps only the short form, and more than one subject of the
+    recipe shortens to it, nobody can tell of which one the picture is (that is a RecipeError that says so).
     """
     slug = rounds.slug(name)
     pair = [each for each in dict.fromkeys(names) if rounds.slug(each) == slug]
     kept = [each for each in approved if rounds.slug(each) == slug]
-    if len(pair) < 2:
-        return bool(kept)
-    if any(each not in pair for each in kept):
-        raise RecipeError(f'the subjects {" and ".join(formats._show(each) for each in pair)} make the same ids ("{slug}-<seed>"), and the registry has an approved picture that says only {formats._show(next(each for each in kept if each not in pair))}, so it cannot tell which of them it is a picture of. Say it in the recipe by giving one of them a name that differs in its first 60 characters.')
-    return name in kept
+    if name in kept:
+        return True
+    alike = [each for each in pair if _in_full(each) == _in_full(name)]
+    if len(alike) < 2 and any(_in_full(each) == _in_full(name) for each in kept):
+        return True
+    short = [each for each in kept if each not in pair and _in_full(each) == slug != _in_full(name)]
+    if short and len(pair) > 1:
+        raise RecipeError(f'the subjects {" and ".join(formats._show(each) for each in pair)} make the same ids ("{slug}-<seed>"), and the registry has an approved picture that says only {formats._show(short[0])}, so it cannot tell which of them it is a picture of. Say it in the recipe by giving one of them a name that differs in its first 60 characters.')
+    return bool(short)
 
 
 def _differences(job: dict, origin: Any) -> "list[str]":

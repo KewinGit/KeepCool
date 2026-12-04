@@ -16,24 +16,30 @@ Three commands, all printing JSON (progress goes to stderr, one line for each pi
   is sent when the one before it is done, so that there is never more than one of ours waiting, and never more than two even
   when an earlier run left one behind. Each job carries the name of the plan (and the label), because a round gets its number
   only at the end. Each picture is fetched into the folder of the plan, and the state is written after each (state.json), so
-  that a run that was stopped goes on from there: what was made is not made again, and a job that is still in the queue of the
-  server is waited for, not sent a second time. At the end the folder has a sources.json with the origin of every picture (what
+  that a run that was stopped goes on from there: what was made is not made again, and a job that was sent is looked for, not sent
+  a second time. At the end the folder has a sources.json with the origin of every picture (what
   recipes.origin_of says, with the plan, the version of ComfyUI and the seconds the picture took), and rounds.create makes the
   round from it, of the kind of the plan and the family of the recipe.
 - redo: draws again only some items of a round that nobody has seen, each with something changed (words added to the prompt or to
   the negative prompt, or a new seed), with the recipe, the workflow and the rest as they were, and makes the round that takes its
   place (rounds.create with replaces and redone). The other items come over as they are, with the same files and the same origins.
-  What was done is in the origin of each redone item. The pictures of all the passes of a plan together never go over the "at_most"
+  What was done is in the origin of each redone item. The jobs of all the passes of a plan together never go over the "at_most"
   of the plan, and a subject is redone twice at most, as rounds.py insists.
 
 A job that fails is told with its reason and the others go on; the round has the pictures that were made, and the result says
-what failed. A job that ran out of video memory gets the memory freed once and is tried again, then told. A job that the server lost
-(it was restarted, or the queue cleared) is sent again once. A server that stops answering ends the run, with the state kept.
-One yes to N pictures never sends more than N jobs, but for the sending again of a job that the server itself says ended badly, was removed
-or was interrupted (or lost, once). An item whose job may have ended well keeps the number of its job in the state for good: a picture that
-cannot be fetched (it is tried three times), or a job that nobody can follow (the history cannot be read, and the job is not in the queue), is
-told as not had, and every later run of the plan looks for that job first, and takes the picture if it is there; it is never drawn again for
-the same yes. A run that has nothing left to send and made nothing says so in plain words.
+what failed. A job that ran out of video memory gets the memory freed once and is tried again, then told. A server that stops
+answering ends the run, with the state kept.
+
+What a yes covers holds by one rule, in one place (reserve, the only way to send): before a job is sent, its number (chosen here, and sent with it) and that it
+was sent are written in the state, under its lock, in a list that only grows. A job is not sent if the list has as many as the "at_most" of the plan, whatever became
+of them, nor if it has one for the same item of the same pass that is not surely out: a job is out only when the server says that it ended badly, was removed, was
+interrupted or was not accepted, or when it never went out. So a first pass never draws more pictures than were said yes to, and a plan never sends more than its "at_most".
+
+An item whose job may have ended well is never sent again by any run. A picture that cannot be fetched (it is tried three times), a job that nobody can follow, or one
+that the server does not know any more (it forgets its jobs when it is restarted) is told as not had ("not_had"), with its number kept. Every later run
+of the plan, and the same redo again, look for it: if the server has it now it is fetched, and the round is made again with it, in place of the first if nobody saw
+that one and beside it otherwise; a plan that is done sends nothing for that, and starts no server. A redo of a round looks for what the run of its plan did not have, and says to run the plan again first if
+it can be had. If it cannot be had, "to_go_on" says what helps: the same command again, which only looks, and then a new plan.
 Ctrl-C and SIGTERM cancel the jobs of ours that are waiting or running and keep what is there, and the result says how to go on.
 
 Two runs of the same plan cannot go at once: the run puts its process in the state while it draws (the process number and the
@@ -63,12 +69,15 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
+import shlex
 import signal
 import statistics
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -90,6 +99,9 @@ LOOK_AGAIN_S = 2.0
 MOST_LOOKS = 3
 #: How many runs in a row may find the same job neither in the queue (which could be read) nor in a readable history before its picture is told as lost (it is looked for again at every later run all the same).
 MOST_UNSURE_RUNS = 3
+#: A job that was told to stop is looked at this often, this many times, to see that it really stopped: an interrupt takes effect at the next step of the job.
+STOP_LOOKS = 25
+STOP_LOOK_S = 0.2
 
 #: How many of the latest seconds-per-picture of the earlier rounds the estimate is made from.
 SAMPLES = 30
@@ -431,7 +443,7 @@ def _claimed(root: Path, state_path: Path, plan_id: str) -> Iterator[dict]:
             except FileNotFoundError:
                 state = {"plan": plan_id, "client": _client_name(plan_id), "passes": []}
             if state.get("client") != _client_name(plan_id):
-                raise GenerateError(f"the state of the plan {plan_id} (its state.json) names a client that is not the plan's: its jobs are not believed. Nothing was sent to the server. Delete the file to start the plan over, or make a new plan.")
+                raise GenerateError(f"the state of the plan {plan_id} (its state.json) names a client that is not the plan's: its jobs are not believed. Nothing was sent to the server. Make a new plan.")
             runner = state.get("runner")
             if runner is not None and _alive(runner):
                 raise GenerateError(f"another run of the plan {plan_id} is drawing now (process {runner['pid']}). Wait for it, or stop it, and run this again: it goes on from where that one is.")
@@ -472,23 +484,66 @@ def _terminating() -> Iterator[None]:
 
 
 def _committed(one: dict) -> int:
-    """How many pictures a pass takes from the yes: all of its items, or, if it was given up, those that were settled."""
+    """How many pictures a pass takes from the yes: all of its items, or, if it was given up, those that were settled and those whose job was sent and is not surely out."""
     if one["state"] == "abandoned":
-        return sum(1 for each in one["items"] if each["state"] in ("done", "failed"))
+        return sum(1 for each in one["items"] if each["state"] in ("done", "failed") or each.get("job"))
     return len(one["items"])
+
+
+def _sent(state: dict) -> "list[dict]":
+    """Every job that was ever sent for the plan, as the state lists them: the "pass" and the "item" it was for, its number ("job"), and, once it is sure that it made nothing, why ("out").
+
+    This list is what a yes is counted by. An entry is written before its job is sent, and none is ever taken away. It is made whole here
+    from what the items say: a state of before this list has no entries, so its items are counted (the jobs they have, and how often they were tried),
+    and an item that has a job, or a picture, always has an entry that is not out.
+    """
+    old = "sent" not in state
+    sent = state.setdefault("sent", [])
+    live = {(entry["pass"], entry["item"]) for entry in sent if "out" not in entry}
+    for one in state["passes"]:
+        for each in one["items"]:
+            has_one = bool(each.get("job")) or each["state"] in ("done", "queued")
+            tried = each.get("attempts")
+            if old and type(tried) is int:
+                sent += [{"pass": one["number"], "item": each["item"], "job": "", "out": "it was counted from a state that did not list its jobs"} for _ in range(min(tried, 1000) - has_one)]
+            if has_one and (one["number"], each["item"]) not in live:
+                sent.append({"pass": one["number"], "item": each["item"], "job": each.get("job", "")})
+    return sent
+
+
+def _live(sent: "list[dict]", one: dict, each: dict) -> "dict | None":
+    """The job of an item of a pass that may have made its picture, or may make it still: one that was sent and is not surely out."""
+    return next((entry for entry in sent if entry["pass"] == one["number"] and entry["item"] == each["item"] and "out" not in entry), None)
+
+
+def _used(state: dict) -> int:
+    """How many pictures of what the plan allows are taken: for each pass what it was made for, or the jobs that were sent for it if those are more."""
+    sent = _sent(state)
+    return sum(max(_committed(one), sum(1 for entry in sent if entry["pass"] == one["number"])) for one in state["passes"])
+
+
+def _not_had(one: dict) -> "list[dict]":
+    """The items of a pass whose job was sent, may have made the picture, and could not be had."""
+    return [each for each in one["items"] if each["state"] == "failed" and each.get("job")]
+
 
 
 # Drawing
 
 
+#: What is said of a picture whose job the server does not know any more. It may have been made, so it is never drawn again for the same yes.
+_NOWHERE = "the job of this picture is neither in the queue nor in the history of ComfyUI, which was probably restarted (or its queue or history was cleared). The picture may have been made before that, so nothing is sent again for it: it may be in the output folder of the server. A new plan draws it again after a new yes."
+
+
 class _Painter:
     """One pass of a run, being drawn: the jobs one at a time, the state kept after each, the pictures fetched into the folder of the pass."""
 
-    def __init__(self, root: Path, folder: Path, state: dict, state_path: Path, one: dict, client: comfy.Comfy, round_name: str, home: "str | Path | None", say: "Callable[[str], None]", pause_s: float) -> None:
+    def __init__(self, root: Path, folder: Path, state: dict, state_path: Path, one: dict, client: "comfy.Comfy | None", round_name: str, home: "str | Path | None", say: "Callable[[str], None]", pause_s: float, at_most: int = 0) -> None:
         self.root, self.folder, self.state, self.state_path, self.one = root, folder, state, state_path, one
         self.client, self.round_name, self.home, self.say, self.pause_s = client, round_name, home, say, pause_s
         self.jobs = {job["item"]: job for job in one["jobs"]}
         self.workflows: "dict[str, dict]" = {}
+        self.at_most = at_most  # the most jobs that may ever be sent for the plan: with none given, none
         self.version: "str | None" = None
         self.ended: "str | None" = None  # how the history says that a job ended badly, after ended_badly
 
@@ -506,63 +561,89 @@ class _Painter:
 
     def draw(self) -> None:
         """Draws what is waiting, and what is in the queue of the server from before. Raises KeyboardInterrupt, _Stopped."""
-        try:
+        self.version = None
+        if self.client is None:  # a pass that only puts a picture that was fetched in its round: there is nothing to draw
+            return
+        with contextlib.suppress(comfy.ComfyError):
             self.version = self.client.version().version
-        except comfy.ComfyError:
-            self.version = None
         items = self.one["items"]
         todo = [each for each in items if each["state"] in ("waiting", "queued") or (each["state"] == "failed" and self.one.get("retry"))]
         for place, each in enumerate(todo):
-            if each["state"] == "failed":  # an item that kept the number of its job is not drawn again: its job is looked for first
+            if each["state"] == "failed":
+                if each.get("job") and self.still_nowhere(each):
+                    continue
                 each.update(state="queued" if each.get("job") else "waiting")
-                if each["state"] == "waiting":
-                    each["attempts"] = 0
-                for name in ("reason", "freed", "lost"):
+                for name in ("reason", "freed", "over"):
                     each.pop(name, None)
             self.make(each)
             if self.pause_s > 0 and place < len(todo) - 1:
                 self.say(f"waiting {self.pause_s:g} seconds before the next picture")
                 time.sleep(self.pause_s)
 
+    def still_nowhere(self, each: dict) -> bool:
+        """Whether a job that was told as not had is still neither in the queue nor in the history, both of which could be read: then one look is enough, and it stays not had."""
+        try:
+            nowhere = self.client._where(each["job"])[0] is None and not self.adopt(each)
+        except comfy.ComfyError:
+            return False
+        if nowhere:
+            self.not_had(each, _NOWHERE)
+        return nowhere
+
     def make(self, each: dict) -> None:
+        """Draws the picture of an item, or looks for the job that was sent for it. An item that has a job is never sent again, unless it is sure that the job made nothing (out)."""
         job = self.jobs[each["item"]]
-        resumed = each["state"] == "queued"
-        looks = 0
+        if not each.get("job") and (live := _live(_sent(self.state), self.one, each)) is not None:  # the list of what was sent knows better than the item: that job is looked for
+            each.update(state="queued", job=live["job"] or "unknown")
+            self.save()
+        resumed = bool(each.get("job"))
+        looks, dropped = 0, False
         while True:
             try:
-                if each["state"] != "queued":
+                if not each.get("job"):
                     self.room()
                     self.card()
-                    resumed = self.send(job, each)
+                    resumed = self.adopt(each)
+                    if not resumed and not self.send(job, each):
+                        return
                 self.client.wait(each["job"])
                 self.collect(each, None if resumed else round(time.time() - each["submitted"], 2))
                 return
             except comfy.Failed as failure:
+                self.out(each, str(failure))
                 if failure.out_of_memory and not each.get("freed"):
                     each["freed"] = True
-                    self.forget_job(each)
                     self.free()
                     continue
                 self.fail(each, str(failure))
                 return
-            except comfy.Lost as lost:
-                if each.get("lost"):
-                    self.fail(each, f"{lost} It was lost twice.")
-                    return
-                each["lost"] = True
-                self.forget_job(each)
-                self.say(f"the job of {each['item']} was lost by the server: sending it again once")
             except comfy.Interrupted as interrupted:
+                ours = bool(each.get("taken_out"))
+                self.out(each, str(interrupted))
+                if ours:  # an earlier run stopped it itself, and did not wait to see it stop
+                    continue
                 self.fail(each, str(interrupted))
+                return
+            except comfy.Lost:
+                with contextlib.suppress(comfy.ComfyError):
+                    if self.adopt(each):
+                        continue
+                self.not_had(each, _NOWHERE)
                 return
             except comfy.Refused as refused:
                 self.fail(each, str(refused))
                 return
             except comfy.Unreachable as gone:
-                self.save()
-                raise _Stopped(str(gone)) from None
+                if not each.get("job") or not self.answers():
+                    self.save()
+                    raise _Stopped(str(gone)) from None
+                if not dropped:  # the server answers, so it is only this that gets no answer: once more, and then the job counts as one that cannot be followed
+                    dropped = True
+                    continue
+                self.settle(each, gone, sure=not resumed)
+                return
             except (comfy.ComfyError, recipes.RecipeError) as error:
-                if each["state"] == "queued" and each.get("job"):  # the job goes on at the server whatever it answered: look again, and take it out before calling it failed
+                if each.get("job"):  # the job goes on at the server whatever it answered: look again, and take it out before calling it failed
                     if looks < MOST_LOOKS:
                         looks += 1
                         self.say(f"the server could not be asked about {each['item']} ({error}): looking again")
@@ -581,13 +662,14 @@ class _Painter:
         """
         found = self.look_for(each, sure)
         if found == "out":
+            self.out(each, self.ended or str(error))
             self.fail(each, self.ended or str(error))
             return
         item = each["item"]
         if found == "gone":
             each["unsure"] = each.get("unsure", 0) + 1
             if each["unsure"] >= MOST_UNSURE_RUNS:
-                self.fail(each, f"the job of this picture was found {MOST_UNSURE_RUNS} runs in a row neither in the queue of the server nor in a history that could be read ({error}), so nobody can tell whether it ended well. It is told as lost, and nothing is sent again for it, so as not to draw it twice for one yes. Every later run of this plan looks for that job first; if the picture is still wanted and the server never has it, a new plan draws it again after a new yes.", keep_job=True)
+                self.not_had(each, f"the job of this picture was found {MOST_UNSURE_RUNS} runs in a row neither in the queue of the server nor in a history that could be read ({error}), so nobody can tell whether it ended well. It is told as lost, and nothing is sent again for it, so as not to draw it twice for one yes. Every later run of this plan looks for that job first; if the picture is still wanted and the server never has it, a new plan draws it again after a new yes.")
                 return
             what = f"it is not in the queue, and the history could not be read ({error}), so it may have ended well"
             then = f"(after {MOST_UNSURE_RUNS} runs in a row like this, the picture is told as lost)"
@@ -601,7 +683,7 @@ class _Painter:
         raise _Stopped(f"the server cannot say what became of the job of {item}: {what}. Nothing was drawn again for it, so as not to draw it twice for one yes. Run the same command again: it looks for that job first {then}.") from None
 
     def look_for(self, each: dict, sure: bool = False) -> str:
-        """Where the job of an item is, when it could not be followed: "out" (it was removed or interrupted, or the history says that it ended badly, and then self.ended says how), "gone" (the queue could be read and has no such job, and the history says nothing), "well" (the history says that it ended well), or "unread" (the queue could not be read, or the job is there and could not be taken out).
+        """Where the job of an item is, when it could not be followed: "out" (it was taken out of the queue, or the history says that it ended badly, and then self.ended says how), "gone" (the queue could be read and has no such job, and the history says nothing), "well" (the history says that it ended well), or "unread" (the queue could not be read, or the job is there and could not be taken out).
 
         Only "out" frees the item to be sent again: a job that is no longer in the queue and that no readable history speaks of may have ended well in the meantime. sure: this run sent the job just now.
         """
@@ -611,13 +693,11 @@ class _Painter:
             return "unread"
         if ours:
             try:
-                done = self.client.cancel(each["job"])
+                taken = self.take_out(each)
             except comfy.ComfyError:
                 return "unread"
-            if done in (comfy.REMOVED, comfy.INTERRUPTED):
-                return "out"
-            if done == comfy.LEFT_ALONE:
-                return "unread"
+            if taken is not None:
+                return "out" if taken else "unread"
         try:
             self.client.wait(each["job"], timeout_s=0, poll_s=0)  # the job is not in the queue: this is one look at the history (and at the queue, once more), no waiting
         except (comfy.Failed, comfy.Interrupted) as failure:
@@ -627,6 +707,33 @@ class _Painter:
             return "gone"
         return "well"
 
+    def take_out(self, each: dict) -> "bool | None":
+        """Takes the job of an item out of the server: True if it surely made nothing, False if it may have, None if it was not in the queue. ComfyError if the server cannot be asked.
+
+        That the server was told to stop it is not enough: it may have ended well just before, so it is looked for afterwards. A job that waited must be nowhere, and one that ran must be told by the history as stopped, which takes a moment.
+        """
+        done = self.client.cancel(each["job"])
+        if done == comfy.NOT_QUEUED:
+            return None
+        if done == comfy.LEFT_ALONE:
+            return False
+        each["taken_out"] = done
+        self.save()
+        for tried in range(STOP_LOOKS):
+            if tried:
+                time.sleep(STOP_LOOK_S)
+            where, entry = self.client._where(each["job"])
+            if where is None:
+                return done == comfy.REMOVED
+            if where == "done":
+                try:
+                    self.client._outcome(each["job"], entry)
+                except (comfy.Failed, comfy.Interrupted) as ended:
+                    self.ended = str(ended)
+                    return True
+                return False
+        return False
+
     def is_ours(self, each: dict) -> "bool | None":
         """Whether the server has a job with this id that this plan sent for this item: the id in a state file is not enough to touch a job. None if the queue could not be read."""
         try:
@@ -635,10 +742,22 @@ class _Painter:
             return None
         return any(there.id == each["job"] and there.ours and there.item == each["item"] for there in (*queue.running, *queue.pending))
 
-    def forget_job(self, each: dict) -> None:
-        each.pop("unsure", None)
-        each.pop("job", None)
-        each.pop("submitted", None)
+    def answers(self) -> bool:
+        """Whether the server answers when it is asked for its queue, whatever it says."""
+        try:
+            self.client.queue()
+        except comfy.Unreachable:
+            return False
+        except comfy.ComfyError:
+            pass
+        return True
+
+    def out(self, each: dict, how: str) -> None:
+        """The job of an item surely made nothing: the server says that it ended badly, that it was stopped or that it did not accept it, or it never went out. Only here an item loses the number of its job, and may be sent again."""
+        if (live := _live(_sent(self.state), self.one, each)) is not None:
+            live["out"] = how[:300] or "it made nothing"
+        for name in ("job", "submitted", "unsure", "taken_out"):
+            each.pop(name, None)
         each["state"] = "waiting"
         self.save()
 
@@ -661,25 +780,66 @@ class _Painter:
         if not done["free"]:
             raise _Stopped(f"the graphics card stayed busy for {done['waited_s']:g} seconds: {done['why']}")
 
-    def send(self, job: dict, each: dict) -> bool:
-        """Sends the job of an item, or takes the one that the server has already, from a run that was killed after sending it. True if the server had it."""
-        try:
-            queue = self.client.queue()
-        except comfy.Unreachable as gone:
-            raise _Stopped(str(gone)) from None
-        for there in (*queue.running, *queue.pending):
-            if there.ours and there.round == self.round_name and there.item == job["item"]:
+    def adopt(self, each: dict) -> bool:
+        """Takes the job that the server has in its queue for this item, under a number that the state does not know: sent by a run that was killed, or kept by a server that gives its own numbers. True if there is one."""
+        sent = _sent(self.state)
+        known = {entry["job"] for entry in sent}
+        for there in (*(queue := self.client.queue()).running, *queue.pending):
+            if there.ours and there.round == self.round_name and there.item == each["item"] and there.id not in known:
+                live = _live(sent, self.one, each)
+                if live is None:
+                    sent.append({"pass": self.one["number"], "item": each["item"], "job": there.id})
+                else:
+                    live["job"] = there.id
                 each.update(state="queued", job=there.id)
                 self.save()
                 return True
-        filled = recipes.fill(self.workflow_of(job), job)
-        try:
-            identifier = self.client.submit(filled, round=self.round_name, project=self.root, item=job["item"])
-        except comfy.Unreachable as gone:
-            raise _Stopped(str(gone)) from None
-        each.update(state="queued", job=identifier, submitted=time.time(), attempts=each.get("attempts", 0) + 1)
-        self.save()
         return False
+
+    def reserve(self, each: dict) -> "str | None":
+        """Writes in the state, before a job is sent, the number it will have and that it was sent. None if the yes does not cover one more job, and then the item is told so.
+
+        This is where a yes is counted, and the only place: the jobs ever sent for the plan never go over what the plan says at most, and a pass never has
+        more than one job for an item that is not surely out. So a first pass never draws more than the pictures that were said yes to.
+        """
+        try:
+            with locks.alone(self.state_path):
+                there = formats.read(self.state_path, "run")
+                if (there.get("runner") or {}).get("token") != (self.state.get("runner") or {}).get("token"):
+                    raise _Stopped("another run of this plan took over from this one, so this one sends nothing more.")
+                sent = _sent(self.state)
+                if len(sent) >= self.at_most:
+                    each["over"] = True
+                    self.fail(each, f"it was not sent: {len(sent)} jobs were sent for this plan already, with those that failed, and {self.at_most} is the most that the yes covers. A new plan draws it after a new yes.")
+                    return None
+                if _live(sent, self.one, each) is not None:
+                    raise GenerateError(f"a job was sent for {each['item']} already, and it may have made the picture: nothing was sent.")
+                number = str(uuid.uuid4())
+                sent.append({"pass": self.one["number"], "item": each["item"], "job": number})
+                each.update(state="queued", job=number, submitted=time.time(), attempts=each.get("attempts", 0) + 1)
+                self.save()
+                return number
+        except locks.Busy as error:
+            raise _Stopped(str(error)) from None
+
+    def send(self, job: dict, each: dict) -> bool:
+        """Sends the job of an item, once: nothing else sends one. False if the yes does not cover it. Whatever goes wrong afterwards, the item has the number of the job, unless it is sure that the job did not get there."""
+        filled = recipes.fill(self.workflow_of(job), job)
+        number = self.reserve(each)
+        if number is None:
+            return False
+        try:
+            answered = self.client.submit(filled, round=self.round_name, project=self.root, item=job["item"], job=number, once=True)
+        except comfy.Refused as refused:
+            self.out(each, str(refused))
+            raise
+        except comfy.NotSent as gone:
+            self.out(each, str(gone))
+            raise _Stopped(str(gone)) from None
+        if answered != number and (live := _live(_sent(self.state), self.one, each)) is not None:
+            live["job"] = each["job"] = answered
+            self.save()
+        return True
 
     def free(self) -> None:
         try:
@@ -690,7 +850,7 @@ class _Painter:
 
     def collect(self, each: dict, seconds: "float | None") -> None:
         """Fetches the picture of a job that ended well: tried up to MOST_LOOKS times, with a short pause. A picture that cannot be had is told as not had, and keeps its job."""
-        why: "comfy.ComfyError | None" = None
+        why = ""
         for tried in range(MOST_LOOKS):
             if tried:
                 self.say(f"{each['item']}: its picture could not be had ({why}): looking again")
@@ -698,7 +858,7 @@ class _Painter:
             try:
                 saved = self.client.pictures(each["job"])
                 if not saved:
-                    self.fail(each, "ComfyUI finished the job and saved no picture. The workflow needs a Save node.", keep_job=True)
+                    self.not_had(each, "ComfyUI finished the job and saved no picture. The workflow needs a Save node.")
                     return
                 chosen = picture_to_keep(saved)
                 if len(saved) > 1 and not tried:
@@ -708,21 +868,39 @@ class _Painter:
                 target = self.client.download(chosen, self.folder)
                 break
             except comfy.Unreachable:
-                raise
+                if not self.answers():
+                    raise
+                why = "the server, which answers otherwise, gave no answer when it was asked for it"
             except comfy.ComfyError as error:  # the job ended well and its picture cannot be had: that is the fate of this picture, not a reason to send the job again or to stop the others
-                why = error
+                why = re.sub(r"[;:] send the workflow again\.$", "", str(error)).rstrip(".")
         else:
-            self.fail(each, f"the job ended well at the server, but its picture could not be had ({why}). The server may have it in its own output folder. Its job number is kept, so a later run of this plan fetches it first and does not draw it again.", keep_job=True)
+            self.not_had(each, f"the job ended well at the server, but its picture could not be had ({why}). The server may have it in its own output folder. Its job number is kept, so the same command again looks for it and does not draw it again.")
             return
         each.update(state="done", file=target.relative_to(self.folder.resolve().parent).as_posix())
-        each.pop("unsure", None)
+        for name in ("unsure", "reason", "job", "submitted", "taken_out"):
+            each.pop(name, None)
         if seconds is not None:
             each["seconds"] = seconds
-        each.pop("job", None)
-        each.pop("submitted", None)
+        if self.one["state"] == "done":  # a pass whose round is made: it is made again with this picture, and nothing is sent for it
+            self.one.update(state="stopped", reopened=True)
         self.save()
         made = sum(1 for one in self.one["items"] if one["state"] == "done")
         self.say(f"{made} of {len(self.one['items'])} made: {each['item']}" + (f" ({seconds:g} s)" if seconds is not None else ""))
+
+    def look(self, each: dict) -> bool:
+        """One look for the job of an item that is not had, which sends nothing and does not wait for a job: True if its picture was fetched."""
+        try:
+            where, entry = self.client._where(each["job"])
+            if where != "done":
+                return False
+            self.client._outcome(each["job"], entry)
+            self.collect(each, None)
+        except (comfy.Failed, comfy.Interrupted) as ended:
+            self.out(each, str(ended))
+            self.fail(each, str(ended))
+        except comfy.ComfyError:
+            pass
+        return each["state"] == "done"
 
     def reduce(self, drawing_is_over: "Callable[[], None]") -> None:
         """Makes the pictures that were drawn small, if the pixel art settings of their jobs turn the chain on: once for the pass, after the last
@@ -771,26 +949,33 @@ class _Painter:
             warnings.extend(text for text in made["warnings"] if text not in warnings)
             self.save()
 
-    def fail(self, each: dict, reason: str, keep_job: bool = False) -> None:
-        """The item is told as failed. With keep_job its job may have ended well (its picture could not be had): the number stays in the state, and a later run looks for that job first instead of sending another."""
+    def fail(self, each: dict, reason: str) -> None:
+        """The item is told as failed: no job of it can have made the picture, and a later run may send it again."""
         each.update(state="failed", reason=reason)
-        each.pop("submitted", None)
-        if not keep_job:
-            each.pop("job", None)
-            each.pop("unsure", None)
         self.save()
         self.say(f"{each['item']} failed: {reason}")
 
-    def cancel(self) -> None:
-        """Takes our jobs that are waiting or running out of the server, and puts their items back to waiting. A job that has finished in the meantime stays queued: it is collected when the run goes on."""
+    def not_had(self, each: dict, reason: str) -> None:
+        """The item is told as failed, and keeps its job, which may have ended well: a later run looks for that job, and never sends another."""
+        each.pop("submitted", None)
+        self.fail(each, reason)
+
+    def cancel(self) -> "tuple[int, int]":
+        """Takes our jobs that are waiting or running out of the server, and puts their items back to waiting: how many, and how many others were sent and may be made all the same. One of those stays queued: it is looked for, and collected, when the run goes on."""
+        taken = left = 0
         for each in self.one["items"]:
-            if each["state"] == "queued" and each.get("job") and self.is_ours(each):
-                try:
-                    outcome = self.client.cancel(each["job"])
-                except comfy.ComfyError:
-                    continue
-                if outcome in (comfy.REMOVED, comfy.INTERRUPTED):
-                    self.forget_job(each)
+            if each["state"] != "queued" or not each.get("job"):
+                continue
+            out = False
+            if self.is_ours(each):
+                with contextlib.suppress(comfy.ComfyError):
+                    out = bool(self.take_out(each))
+            if out:
+                self.out(each, "it was taken out of the queue when the run was stopped")
+                taken += 1
+            else:
+                left += 1
+        return taken, left
 
 
 #: What a run says when the chain is on and this machine has no environment for it (the plan said so already).
@@ -900,6 +1085,8 @@ def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Paint
                     painter.say(f"the round {before.name}, made by a run that stopped, cannot be replaced ({str(error).strip()}), so it stays as it is and the new round with all the pictures is made beside it")
             if made_round is None:
                 made_round = rounds.create(root, kind=document["kind"], source=source, family=document["family"], label=document.get("label"), home=home, **create)
+        if one["action"] == "redo" and one.get("reopened") and create.get("replaces") == one.get("round"):
+            one["replaced_round"] = create["replaces"]
         if one["action"] == "run" and not one.get("replaced_round"):  # a run that stopped before its state was saved still replaced the round that the round it found says
             with contextlib.suppress(formats.FormatError, OSError):
                 if isinstance(replaces := rounds.read(made_round).get("replaces"), str):
@@ -909,7 +1096,8 @@ def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Paint
         painter.save()
         raise GenerateError(f"the pictures are in {folder}, but the round could not be made: {error} Run the same command again to try the round once more.") from None
     one.update(state="done", round=made_round.name, finished=formats.timestamp())
-    one.pop("retry", None)
+    for name in ("retry", "reopened"):
+        one.pop(name, None)
     painter.save()
     return made_round.name
 
@@ -921,7 +1109,7 @@ def _round_made(root: Path, document: dict, one: dict) -> "Path | None":
         if one["action"] == "run":
             same = set(origins) == done and all(origin.get("plan") == document["id"] and "pass" not in origin for origin in origins.values())
         else:
-            same = made.get("replaces") == one.get("of") and done <= set(origins) and all(origins[name].get("plan") == document["id"] and origins[name].get("pass") == one["number"] for name in done)
+            same = made.get("replaces") in (one.get("of"), one.get("round")) and done <= set(origins) and all(origins[name].get("plan") == document["id"] and origins[name].get("pass") == one["number"] for name in done)
         if same:
             return entry
     return None
@@ -974,7 +1162,114 @@ def _refuse_a_round_of_less(root: Path, folder: Path, earlier: dict, plan_id: st
     origins = {item["id"]: item.get("origin") for item in earlier["document"]["items"] if isinstance(item.get("origin"), dict)}
     done = {each["item"] for each in first["items"] if each["state"] == "done"}
     if _is_of_a_run(origins) and set(origins) < done:
-        raise GenerateError(f'the round "{earlier["name"]}" was made by a run of the plan {plan_id} that stopped, and {len(done) - len(origins)} more pictures were made since: run the plan again first, so that the round with all the pictures takes its place, and then redo.')
+        raise GenerateError(f'the round "{earlier["name"]}" was made by a run of the plan {plan_id}, and {len(done) - len(origins)} more pictures were made or fetched since: run the plan again first, so that the round with all the pictures takes its place, and then redo.')
+
+
+def _running_server(home: "str | Path | None") -> "comfy.Comfy | None":
+    """The server, if it is running: to look for a picture that is not had nothing is started, because a server that starts knows of no job."""
+    try:
+        if remote.in_use(home):
+            tunnel = remote.status(home)["tunnel"]
+            return comfy.Comfy(tunnel["address"]) if tunnel["answers"] else None
+        return server.ensure(home, start_it=False)[0]
+    except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError):
+        return None
+
+
+def _look_again(root: Path, folder: Path, document: dict, number: int, home: "str | Path | None", say: "Callable[[str], None]") -> "list[str]":
+    """Looks once for the pictures that are not had of a pass whose round is made, and fetches those that the server has: which. Sends nothing, and starts no server.
+
+    If one was fetched the pass is open again ("reopened"): a run of it makes the round again, with that picture.
+    """
+    client = _running_server(home)
+    if client is None:
+        return []
+    state_path = folder / "state.json"
+    with _claimed(root, state_path, document["id"]) as state:
+        one = next((each for each in state["passes"] if each["number"] == number), None)
+        if one is None or one["state"] != "done":
+            return []
+        client.client = _client_name(document["id"])
+        pass_folder = inside.place(root, folder / f"pass-{number}")
+        pass_folder.mkdir(exist_ok=True)
+        painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], number, document.get("label")), home, say, 0)
+        try:
+            with _terminating():
+                return [each["item"] for each in _not_had(one) if painter.look(each)]
+        except KeyboardInterrupt:
+            raise GenerateError("it was interrupted while it looked for the pictures that are not had. Nothing was sent: run the same command again.") from None
+
+
+def _run_command(document: dict) -> str:
+    return f"generate run --project <project> --plan {document['id']} --images {document['images']}"
+
+
+def _plan_command(document: dict, subjects: "list[str]") -> str:
+    """The command that plans these subjects again, with the options that the plan was made with (that it was made with --all is told by its subjects: one of them has an approved picture)."""
+    words = [word for subject in subjects for word in ("--subject", subject)]
+    lacking = (document.get("missing") or {}).get("subjects")
+    if isinstance(lacking, list) and any(subject not in lacking for subject in document["subjects"]):
+        words.append("--all")
+    if document["kind"] != "choose":
+        words += ["--kind", document["kind"]]
+    if document.get("label"):
+        words += ["--label", document["label"]]
+    return "python kc.py generate plan --project <project> --recipe " + " ".join(shlex.quote(word) for word in [document["recipe"], *words])
+
+
+def _redo_command(round_name: str, wanted: "dict[str, dict]", changes: "dict[str, dict]", given: "dict[str, dict[str, str]]") -> str:
+    """The command of a redo, with the words that were given for it."""
+    words = [word for identifier, said in wanted.items() for word in ("--redone", f"{identifier}={said['why']}")]
+    for option in ("how", "prompt", "negative"):
+        words += [word for identifier, text in given[option].items() for word in (f"--{option}", f"{identifier}={text}")]
+    words += [word for identifier, change in changes.items() if "seed" in change for word in ("--new-seed", identifier)]
+    return "generate redo --project <project> " + " ".join(shlex.quote(word) for word in ["--round", round_name, *words])
+
+
+def _what_helps(state: dict, document: dict, one: dict, again: str) -> str:
+    """What to do about the pictures of a pass that are not had: first the same command, which only looks for them, and then what draws them again."""
+    missing = _not_had(one)
+    it, is_, they = ("it", "is", "it") if len(missing) == 1 else ("them", "are", "they")
+    drawn_again = any(each["state"] == "failed" and not each.get("job") for each in one["items"]) and one["state"] != "done"
+    first = f"{again} (it only looks for what is missing, and draws nothing{' but what surely was not made' if drawn_again else ''})"
+    gone = f"If ComfyUI does not have {it} any more (it forgets its jobs when it is restarted; the {'picture' if len(missing) == 1 else 'pictures'} may still be in its output folder)"
+    if one["action"] == "run":
+        subjects = list(dict.fromkeys(job["subject"] for job in one["jobs"] if job["item"] in {each["item"] for each in missing}))
+        return f"{first}. {gone}, a new plan draws {it} again, after a new yes: {_plan_command(document, subjects)}"
+    left = max(0, document["at_most"] - _used(state))
+    if left >= len(missing):
+        return f"{first}. {gone}, a redo with another reason or another change draws {it} again: {they} {is_} then counted once more in the {document['at_most']} pictures that the plan allows, of which {left} {'is' if left == 1 else 'are'} left."
+    return f"{first}. {gone}, {it if len(missing) == 1 else 'they'} cannot be drawn again for this plan, which allows {document['at_most']} pictures and has {left} left: what is wrong stays in the round to be told there."
+
+
+def _told_not_had(state: dict, document: dict, one: dict, again: str) -> dict:
+    """What a result says when pictures are not had: which, and what helps. Nothing if there is none."""
+    missing = _not_had(one)
+    return {"not_had": [each["item"] for each in missing], "to_go_on": _what_helps(state, document, one, again)} if missing else {}
+
+
+def _already_done(state: dict, document: dict, one: dict, again: str) -> dict:
+    return {**_drawn(one, one.get("round"), {}), "already_done": True, **_told_not_had(state, document, one, again)}
+
+
+def _look_before_redo(root: Path, earlier: dict, wanted: "dict[str, dict]", home: "str | Path | None", say: "Callable[[str], None]") -> None:
+    """Before items of a round are redone, the pictures that the run of its plan did not have are looked for. GenerateError if one is had now (the run makes the round again with it), or if one of them is what is to be redone."""
+    items = {item["id"]: item for item in earlier["document"]["items"]}
+    for plan_id in sorted({plan for item in items.values() if isinstance(plan := (item.get("origin") or {}).get("plan"), str) and formats.PLAN_ID.match(plan)}):
+        try:
+            document, folder = read_plan(root, plan_id), _plan_folder(root, plan_id)
+            state = _read_state(inside.place(root, folder / "state.json"))
+        except (GenerateError, formats.FormatError, OSError):
+            continue  # a plan that is not there: what it means for the redo is told further on
+        first = next((one for one in (state or {}).get("passes", []) if one["action"] == "run"), None)
+        if state is None or first is None or first["state"] != "done" or not _not_had(first):
+            continue
+        had = _look_again(root, folder, document, first["number"], home, say)
+        if had:
+            raise GenerateError(f"{', '.join(had)}, which the run of the plan {plan_id} did not have, could be fetched now: run the plan again first ({_run_command(document)}; it draws nothing), so that the round is made again with {'it' if len(had) == 1 else 'them'}, and then redo.")
+        lacking = [each["item"] for each in _not_had(first) if each["item"] in wanted and each["item"] not in items]
+        if lacking:
+            raise GenerateError(f'the round "{earlier["name"]}" does not have {", ".join(lacking)}: a job was sent for it, and the picture is not had. To have it, run the same command again: {_what_helps(state, document, first, _run_command(document))}')
 
 
 def _rounds_with_origins(root: Path) -> "Iterator[tuple[Path, dict, dict[str, dict]]]":
@@ -1003,6 +1298,7 @@ def _stopped_result(one: dict, why: str, how: str) -> dict:
         "made": sum(1 for each in one["items"] if each["state"] == "done"),
         "failed": [{"item": each["item"], "reason": each.get("reason", "")} for each in one["items"] if each["state"] == "failed"],
         "waiting": sum(1 for each in one["items"] if each["state"] in ("waiting", "queued")),
+        "not_had": [each["item"] for each in _not_had(one)],
         "round": None,
         "server": _server_left(one, "the run is not finished, so the server is left as it is"),
         "to_go_on": how,
@@ -1066,11 +1362,12 @@ def _go(
     with _claimed(root, state_path, document["id"]) as state:
         existing, jobs, extra = prepare(state)
         if existing and existing["state"] == "done":
-            return {**_drawn(existing, existing.get("round"), {}), "already_done": True}
+            return _already_done(state, document, existing, how_to_go_on)
         resumed = bool(existing)
         one = existing or _make_pass(state, document, action, jobs, extra)
+        _sent(state)  # an older state is counted before anything changes in it
         one["state"] = "running"
-        if resumed:
+        if resumed and not one.get("reopened"):  # a pass that is open again only for a picture that was fetched draws nothing
             one["retry"] = True
         _put(root, state_path, "run", state)
         pass_folder = inside.place(root, folder / f"pass-{one['number']}")
@@ -1086,28 +1383,30 @@ def _go(
         with server.drawing(home), _terminating():
             painter = None
             try:
-                client, started, pid_there = _server(home, say, document["recipe"], root)
+                if one.get("reopened"):  # nothing is drawn, so no server is needed: one that runs says its version
+                    client, started, pid_there = _running_server(home), False, None
+                else:
+                    client, started, pid_there = _server(home, say, document["recipe"], root)
                 if started and remote.in_use(home):
                     one["server"] = {"started": True, "remote_pid": pid_there, "by": state["runner"]["token"]}  # the pid is the one over there: it is checked with the other machine at the end
                 elif started:
                     record = server.read_record(server._home(home)) or {}
                     one["server"] = {"started": True, "pid": record.get("pid"), "began": record.get("began"), "by": state["runner"]["token"]}  # which server it was: another one that is there days later is not this run's to stop
-                client.client = _client_name(document["id"])
-                painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s)
+                if client is not None:
+                    client.client = _client_name(document["id"])
+                painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s, document["at_most"])
                 painter.save()
                 painter.draw()
                 painter.reduce(end_server)
                 name = _finish(root, pass_folder, document, one, painter, entries(one, {"version": painter.version}), create(one), home, resumed)
             except KeyboardInterrupt:
-                if painter is not None:
-                    painter.cancel()
+                taken, left = painter.cancel() if painter is not None else (0, 0)
                 one["state"] = "stopped"
-                one["retry"] = True
                 _put(root, state_path, "run", state)
-                return _stopped_result(one, "it was interrupted (Ctrl-C or SIGTERM): what was made is kept, and what was waiting or running was taken out of the queue of ComfyUI", how_to_go_on)
+                why = "it was interrupted (Ctrl-C or SIGTERM): what was made is kept" + (", and what was waiting or running was taken out of the queue of ComfyUI" if taken else "")
+                return _stopped_result(one, why + (f". {left} {'job was' if left == 1 else 'jobs were'} sent and may be made all the same: the next run looks for {'it' if left == 1 else 'them'} first and does not send {'it' if left == 1 else 'them'} again" if left else ""), how_to_go_on)
             except _Stopped as reason:
                 one["state"] = "stopped"
-                one["retry"] = True
                 _put(root, state_path, "run", state)
                 return _stopped_result(one, str(reason), how_to_go_on)
             except GenerateError:
@@ -1116,18 +1415,19 @@ def _go(
                 _put(root, state_path, "run", state)
                 raise
         result = _drawn(one, name, {"folder": str(pass_folder), "resumed": resumed, "wall_s": round(time.monotonic() - began, 1)})
+        result.update(_told_not_had(state, document, one, how_to_go_on))
         if name is None:
-            not_had = sum(1 for each in one["items"] if each["state"] == "failed" and each.get("job"))
-            result.update(stopped=True, why="no picture was made", to_go_on=how_to_go_on, server=_server_left(one, "the run is not finished, so the server is left as it is"))
-            if not_had and not any(each["state"] == "failed" and not each.get("job") for each in one["items"]):  # nothing is left to send: a run of the same plan cannot help more than it did
-                result.update(
-                    why=f"no picture was made: {not_had} {'picture' if not_had == 1 else 'pictures'} could not be had. The server may have {'it' if not_had == 1 else 'them'} in its own output folder.",
-                    to_go_on=f"a new plan (python kc.py generate plan --project <project> --recipe {document['recipe']}) draws {'it' if not_had == 1 else 'them'} again, after a new yes.",
-                )
+            not_had = len(_not_had(one))
+            result.update(stopped=True, why="no picture was made", to_go_on=result.get("to_go_on", how_to_go_on), server=_server_left(one, "the run is not finished, so the server is left as it is"))
+            if not_had:
+                result["why"] = f"no picture was made: {not_had} {'picture' if not_had == 1 else 'pictures'} could not be had. The server may have {'it' if not_had == 1 else 'them'} in its own output folder."
+            elif all(each.get("over") for each in one["items"]):
+                subjects = list(dict.fromkeys(job["subject"] for job in one["jobs"]))
+                result.update(why="no picture was made, and the jobs that the yes covers were all sent", to_go_on=f"a new plan draws what is missing, after a new yes: {_plan_command(document, subjects)}")
         else:
             result["server"] = ended[0] if ended else _end_server(home, one, keep_when_auto if keep is None else keep, say, state["runner"]["token"])
         _put(root, state_path, "run", state)
-        result["spent"] = sum(_committed(each) for each in state["passes"])
+        result["spent"] = _used(state)
         result["at_most"] = document["at_most"]
         return result
 
@@ -1161,9 +1461,14 @@ def run(
     state_path = inside.place(root, folder / "state.json")
     state_now = _read_state(state_path)
     first = next((one for one in (state_now or {}).get("passes", []) if one["action"] == "run"), None)
+    how = f"run the same command again: {_run_command(document)}"
+    reopened = first is not None and bool(first.get("reopened"))
     if first is not None and first["state"] == "done":
-        return {**_drawn(first, first.get("round"), {}), "already_done": True}
-    jobs = _check_true(root, document)
+        reopened = bool(_not_had(first)) and bool(_look_again(root, folder, document, first["number"], home, say))
+        if not reopened:
+            state_now = _read_state(state_path) or state_now or {}
+            return _already_done(state_now, document, next(one for one in state_now["passes"] if one["action"] == "run"), how)
+    jobs = document["jobs"] if reopened else _check_true(root, document)  # a run that only puts a picture that was fetched in its round draws nothing, so the recipe may have changed since
 
     def prepare(state: dict) -> "tuple[dict, list[dict], dict]":
         there = next((one for one in state["passes"] if one["action"] == "run"), None)
@@ -1179,7 +1484,6 @@ def run(
             for job in [next(job for job in one["jobs"] if job["item"] == each["item"])]
         ]
 
-    how = f"run the same command again: generate run --project <project> --plan {plan_id} --images {images}"
     return _go(root, folder, document, "run", prepare, entries, lambda one: {}, keep_server, True, home, pause_s, say, how)
 
 
@@ -1197,7 +1501,7 @@ def _same_jobs(one: dict, jobs: "list[dict]", plan_id: str, seeds: bool = True) 
         return [(entry["item"], _digest({name: value for name, value in _essence(entry).items() if seeds or name != "seed"})) for entry in entries]
 
     if told(one.get("jobs")) != told(jobs) or [each.get("item") for each in one.get("items", [])] != [job["item"] for job in jobs]:
-        raise GenerateError(f"the state of the plan {plan_id} (its state.json) has a pass that is not the one that was agreed to: its pictures are not those of the plan. Nothing was sent to the server. Delete the file to start the plan over, or make a new plan.")
+        raise GenerateError(f"the state of the plan {plan_id} (its state.json) has a pass that is not the one that was agreed to: its pictures are not those of the plan. Nothing was sent to the server. Make a new plan.")
 
 
 def _read_state(path: Path) -> "dict | None":
@@ -1297,6 +1601,7 @@ def redo(
     except votes.VotesError as error:
         raise GenerateError(str(error)) from None
     wanted = rounds._wanted({identifier: {"why": why, **({"how": how[identifier]} if identifier in how else {})} for identifier, why in redone.items()})
+    _look_before_redo(root, earlier, wanted, home, say)
     try:
         passes = rounds._passes(earlier, wanted)
     except rounds.RoundError as error:
@@ -1341,6 +1646,12 @@ def redo(
         changed[identifier] = change
     request = _digest({"round": round_name, "redone": wanted, "prompt": prompt, "negative": negative, "new_seed": sorted(new_seed)})
     the_wanted = wanted
+    how_to_go_on = f"run the same redo again, with the same arguments, and it goes on from where it was: {_redo_command(round_name, wanted, changed, {'how': how, 'prompt': prompt, 'negative': negative})}"
+    state_now = _read_state(inside.place(root, folder / "state.json")) or {"passes": []}
+    mine = next((one for one in state_now["passes"] if one["action"] == "redo" and one.get("of") == round_name and one["state"] == "done" and one.get("digest") == request), None)
+    if mine is not None and _not_had(mine):
+        _same_jobs(mine, jobs, plan_id, seeds=False)
+        _look_again(root, folder, document, mine["number"], home, say)
 
     def prepare(state: dict) -> "tuple[dict, list[dict], dict]":
         for one in state["passes"]:
@@ -1352,7 +1663,7 @@ def redo(
             elif one["action"] == "redo" and one.get("of") == round_name and one["state"] == "done" and one.get("digest") == request:
                 _same_jobs(one, jobs, plan_id, seeds=False)
                 return one, [], {}
-        spent = sum(_committed(each) for each in state["passes"])
+        spent = _used(state)
         if spent + len(jobs) > document["at_most"]:
             raise GenerateError(
                 f"the plan {plan_id} allows {document['at_most']} pictures with the redoing, {spent} are used, and this would make {len(jobs)} more. "
@@ -1360,28 +1671,41 @@ def redo(
             )
         return {}, _copy(jobs), {"of": round_name, "digest": request, "changes": changed, "redone": the_wanted}
 
-    def made_from(one: dict) -> "dict[str, dict]":
-        return {each["item"]: each for each in one["items"] if each["state"] == "done"}
+    def made_from(one: dict) -> "tuple[dict, dict[str, dict]]":
+        """The round that the new one is made from and takes the place of, and the items of the pass that are put in it.
+
+        It is the round that is redone; but a pass that made its round, and is open again for a picture that was fetched since, takes the place of that round, unless it cannot
+        (somebody saw it, or another round took its place already).
+        """
+        made = {each["item"]: each for each in one["items"] if each["state"] == "done"}
+        if one.get("reopened") and one.get("round"):
+            with contextlib.suppress(rounds.RoundError, formats.FormatError, OSError):
+                its_round = rounds._replaceable(root, one["round"], home)
+                there = {item["id"]: item.get("origin") for item in its_round["document"]["items"]}
+                fresh = {name: each for name, each in made.items() if not (isinstance(there.get(name), dict) and there[name].get("plan") == plan_id and there[name].get("pass") == one["number"])}
+                rounds._passes(its_round, {name: wanted[name] for name in fresh})
+                if not any(other.get("replaces") == one["round"] for _, other, _ in _rounds_with_origins(root)):
+                    return its_round, fresh
+        return earlier, made
 
     def entries(one: dict, extra: dict) -> "list[dict]":
-        made = made_from(one)
+        base, made = made_from(one)
         out = []
         kept_folder = folder / f"pass-{one['number']}" / "kept"
-        for identifier, old in items.items():
+        for identifier, old in ((item["id"], item) for item in base["document"]["items"]):
             if identifier in made:
                 job = next(job for job in one["jobs"] if job["item"] == identifier)
                 out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], **_files_of(made[identifier]),
                             "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])})})
             else:
-                out.append(_kept(root, earlier["folder"], old, kept_folder, document["family"]))
+                out.append(_kept(root, base["folder"], old, kept_folder, document["family"]))
         return out
 
     def create(one: dict) -> dict:
-        made = made_from(one)
-        return {"replaces": round_name, "redone": {identifier: {**wanted[identifier], "how": wanted[identifier].get("how") or _how(one["changes"][identifier])} for identifier in wanted if identifier in made}}
+        base, made = made_from(one)
+        return {"replaces": base["name"], "redone": {identifier: {**wanted[identifier], "how": wanted[identifier].get("how") or _how(one["changes"][identifier])} for identifier in wanted if identifier in made}}
 
     keep = any(number < rounds.MOST_PASSES for number in passes.values())
-    how_to_go_on = "run the same redo again, with the same arguments: it goes on from where it was"
     return _go(root, folder, document, "redo", prepare, entries, create, keep_server, keep, home, pause_s, say, how_to_go_on)
 
 
