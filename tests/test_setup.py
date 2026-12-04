@@ -838,6 +838,17 @@ class Clean(Case):
         self.assertEqual(setup.clean(self.project, [], home=self.home, now=NOW)["leftovers"], 1)
         self.assertEqual(snapshot(self.project), before)
 
+    def test_clean_says_which_rounds_it_put_back_and_which_it_could_not(self) -> None:
+        self.done("potions-01")
+        (self.rounds / "potions-02").mkdir()  # the name is taken, so that one cannot be put back
+        for name in ("potions-01", "potions-02", "potions-03"):
+            (self.rounds / ".aside-abc" / name).mkdir(parents=True)
+            (self.rounds / ".aside-abc" / name / "x.png").write_bytes(b"x")
+        shutil.rmtree(self.rounds / "potions-01")
+        result = setup.clean(self.project, [], home=self.home, now=NOW)
+        self.assertEqual((result["put_back"], result["not_put_back"]), (["potions-01", "potions-03"], ["potions-02"]))
+        self.assertEqual(result["leftovers"], 1)
+
     def test_a_new_round_does_not_take_the_number_of_one_that_a_stopped_clean_left_aside(self) -> None:
         self.set_up()
         (self.rounds / ".aside-abc" / "potions-01").mkdir(parents=True)  # the votes of it are not here: another branch, say

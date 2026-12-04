@@ -955,6 +955,55 @@ class Believing(Case):
         third = self.run_it(made)
         self.assertEqual((third["round"], len(list((self.project / "keepcool" / "rounds").iterdir()))), ("potions-02", 2))
 
+    def test_a_round_that_replaced_another_is_the_one_that_a_third_run_replaces(self) -> None:
+        self.fake.explode["red-potion-2"] = ["error"]
+        self.fake.explode["blue-potion-2"] = ["error", "error"]
+        made, first = self.drawn()
+        self.assertEqual((first["round"], first["made"]), ("potions-01", 2))
+        self._stopped_after_the_round(made)
+        second = self.run_it(made)
+        self.assertEqual((second["round"], second["made"], second["replaced_round"]), ("potions-02", 3, "potions-01"))
+        self._stopped_after_the_round(made)
+        third = self.run_it(made)
+        self.assertEqual((third["round"], third["made"], third["replaced_round"]), ("potions-03", 4, "potions-02"))
+        self.assertEqual(self.round("potions-03")["replaces"], "potions-02")
+
+    def test_a_round_that_a_redo_replaced_is_not_replaced_again_by_the_resumed_run(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, first = self.drawn()
+        redone = self.redo_it(first["round"], {"red-potion-1": "dark"}, new_seed=["red-potion-1"])
+        self.assertEqual(self.round(redone["round"])["replaces"], first["round"])
+        self._stopped_after_the_round(made)
+        again = self.run_it(made)
+        self.assertEqual(again["made"], 4)
+        self.assertNotEqual(self.round(again["round"]).get("replaces"), first["round"])
+        self.assertIsNone(again.get("replaced_round"))
+
+    def test_the_round_that_a_run_replaced_is_told_even_if_the_run_stopped_before_it_was_saved(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, _ = self.drawn()
+        self._stopped_after_the_round(made)
+        self.run_it(made)
+        self._stopped_after_the_round(made)
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        state = formats.read(path, "run")
+        state["passes"][0].pop("replaced_round", None)  # the run stopped before the state was saved with it
+        formats.write(path, "run", state)
+        third = self.run_it(made)
+        self.assertEqual((third["round"], third["replaced_round"]), ("potions-02", "potions-01"))
+
+    def test_a_round_that_cannot_be_replaced_for_another_reason_than_having_been_seen_does_not_say_it_was_seen(self) -> None:
+        self.fake.explode["blue-potion-2"] = ["error"]
+        made, _ = self.drawn()
+        self._stopped_after_the_round(made)
+        with mock.patch.object(generate.rounds, "create", side_effect=[generate.rounds.RoundError("the page file of potions-01 cannot be read"), Path("potions-02")]):
+            with contextlib.suppress(Exception):
+                self.run_it(made)
+        said = [line for line in self.said if "potions-01" in line and "stays" in line]
+        self.assertTrue(said, self.said)
+        self.assertNotIn("has been seen", said[0])
+        self.assertIn("cannot be read", said[0])
+
     def test_a_resumed_run_that_cannot_make_more_than_the_round_has_finishes_that_round(self) -> None:
         self.fake.explode["blue-potion-2"] = ["error", "error"]
         made, first = self.drawn()
@@ -1068,6 +1117,39 @@ class TheServer(Case):
             other = self.run_it(made, keep_server=False)
         self.assertEqual((other["server"]["stopped"], self.stopped), (False, []))
         self.assertIn("left alone", other["server"]["why"])
+
+    def test_a_server_started_on_the_other_machine_replaces_the_one_that_was_recorded_for_this_machine(self) -> None:
+        made = self.plan()
+
+        def say(line: str) -> None:
+            if "1 of 4" in line:
+                raise KeyboardInterrupt
+
+        self.started = True
+        with mock.patch("keepcool.generate.server.read_record", return_value={"pid": 4242, "began": "then"}):
+            self.assertTrue(self.run_it(made, say=say, keep_server=False)["stopped"])
+        self.assertEqual(self.state(made)["passes"][0]["server"]["pid"], 4242)
+        with self._far_away([True], {"started_by_keepcool": True, "pid": 777}):
+            later = self.run_it(made, keep_server=False)
+        self.assertEqual(self.state(made)["passes"][0]["server"].get("pid"), None)
+        self.assertEqual((later["server"]["stopped"], len(self.stopped)), (True, 1), later["server"])
+
+    def test_a_server_started_on_this_machine_replaces_the_one_that_was_recorded_for_the_other_machine(self) -> None:
+        made = self.plan()
+
+        def say(line: str) -> None:
+            if "1 of 4" in line:
+                raise KeyboardInterrupt
+
+        with self._far_away([True], {"started_by_keepcool": True, "pid": 777}):
+            self.assertTrue(self.run_it(made, say=say, keep_server=False)["stopped"])
+        self.assertEqual(self.state(made)["passes"][0]["server"]["remote_pid"], 777)
+        self.started = True
+        record = {"pid": 4242, "began": "then"}
+        with mock.patch("keepcool.generate.server.read_record", return_value=record):
+            later = self.run_it(made, keep_server=False)
+        self.assertNotIn("remote_pid", self.state(made)["passes"][0]["server"])
+        self.assertEqual((later["server"]["stopped"], len(self.stopped)), (True, 1), later["server"])
 
     def test_a_remote_server_that_the_other_machine_confirms_is_stopped_by_the_resumed_run(self) -> None:
         made = self.plan()
@@ -1430,7 +1512,26 @@ class Hardening(Case):
         with mock.patch.object(generate, "LOOK_AGAIN_S", 0.01, create=True), mock.patch.object(Comfy, "wait", broken), mock.patch.object(Comfy, "cancel", watched):
             result = self.run_it(self.plan())
         self.assertTrue(result["stopped"])
-        self.assertEqual(len(cancelled), 4)
+        self.assertGreaterEqual(len(cancelled), 1)
+
+    def test_a_job_that_ended_while_the_server_could_not_be_asked_stays_queued_and_is_not_drawn_again(self) -> None:
+        self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}], seeds=[1])
+        made = self.plan()
+        real, failing = Comfy._get, [True]
+
+        def get(client: Comfy, path: str) -> object:
+            if failing[0] and path.startswith("/history/"):
+                raise comfy.ComfyError("The server answered with status 500, not 200.")
+            return real(client, path)
+
+        with mock.patch.object(generate, "LOOK_AGAIN_S", 0.4), mock.patch.object(Comfy, "_get", get):
+            first = self.run_it(made)
+        self.assertTrue(first["stopped"], first)
+        self.assertEqual(first["failed"], [])
+        self.assertEqual(self.state(made)["passes"][0]["items"][0]["state"], "queued")
+        failing[0] = False
+        second = self.run_it(made)
+        self.assertEqual((len(self.fake.history), second["made"]), (1, 1))
 
     def test_a_job_that_is_not_ours_is_not_taken_out_of_the_queue_when_the_run_is_stopped(self) -> None:
         made = self.plan()

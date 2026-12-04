@@ -459,6 +459,49 @@ class Review6(Case):
         self.assertTrue(answers(self.local))
         self.assertEqual(remote._read_record(self.home)["pid"], record["pid"])
 
+    def test_a_stop_closes_the_tunnel_when_the_server_over_there_was_not_started_by_keepcool(self) -> None:
+        remote.start(self.home, wait_s=60, poll_s=0.1)
+        record = remote._read_record(self.home)
+        server.stop(self.bhome)  # somebody ran comfy stop on the other machine: it has no server of KeepCool any more
+        done = remote.stop(self.home)
+        self.assertTrue(done["tunnel"]["closed"], done)
+        self.assertFalse(done["server"]["stopped"])
+        self.assertIn("KeepCool has not started a server", done["server"]["reason"])
+        until(lambda: server.process_began(record["pid"]) != record["began"], 10, "the tunnel to end")
+        self.assertIsNone(remote._read_record(self.home))
+
+    def test_a_stop_closes_the_tunnel_when_the_other_machine_cannot_be_reached_and_says_so(self) -> None:
+        remote.start(self.home, wait_s=60, poll_s=0.1)
+        record = remote._read_record(self.home)
+        self.state({"mode": "password"})
+        done = remote.stop(self.home)
+        self.assertTrue(done["tunnel"]["closed"], done)
+        self.assertFalse(done["server"]["stopped"])
+        self.assertIn("gpu-box", done["server"]["reason"])
+        until(lambda: server.process_began(record["pid"]) != record["began"], 10, "the tunnel to end")
+
+    def test_a_tunnel_opened_for_the_host_that_was_there_before_is_said_and_closed_by_stop(self) -> None:
+        remote.start(self.home, wait_s=60, poll_s=0.1)
+        record = remote._read_record(self.home)
+        self.configure(host="second-box")
+        problem = remote.status(self.home)["tunnel"]["problem"]
+        self.assertIn("gpu-box", problem)
+        self.assertNotIn("Another program", problem)
+        done = remote.stop(self.home)
+        self.assertTrue(done["tunnel"]["closed"], done)
+        until(lambda: server.process_began(record["pid"]) != record["began"], 10, "the tunnel to end")
+        self.assertIsNone(remote._read_record(self.home))
+
+    def test_a_start_after_the_host_changed_closes_the_old_tunnel_and_opens_one_for_the_new_host(self) -> None:
+        remote.start(self.home, wait_s=60, poll_s=0.1)
+        record = remote._read_record(self.home)
+        self.configure(host="second-box")
+        result = remote.start(self.home, wait_s=60, poll_s=0.1)
+        self.assertTrue(result["tunnel"]["opened"], result)
+        until(lambda: server.process_began(record["pid"]) != record["began"], 10, "the old tunnel to end")
+        self.assertEqual(remote._read_record(self.home)["host"], "second-box")
+        self.assertTrue(answers(self.local))
+
     def test_a_program_on_the_local_port_is_not_taken_for_the_comfyui_of_the_other_machine(self) -> None:
         real = fake_comfy.ThreadingHTTPServer
         with mock.patch.object(fake_comfy, "ThreadingHTTPServer", lambda address, handler: real(("127.0.0.1", self.local), handler)):

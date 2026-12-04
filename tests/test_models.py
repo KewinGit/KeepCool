@@ -303,10 +303,10 @@ class Listing(Case):
         self.want(self.model())
         place = self.place()
         place.parent.mkdir(parents=True, exist_ok=True)
-        old = {place.with_name(place.name + ".part"): 1234, place.with_name(place.name + ".12345678.part"): 5678}
+        old = {place.with_name(place.name + ".part"): 1234, place.with_name(place.name + ".12345678.part"): 5678, place.with_name(place.name + ".97ff8a35.part"): 91}
         for path, size in old.items():
             path.write_bytes(b"x" * size)
-        other = [place.with_name(place.name + ".abcdef12.part"), place.with_name(place.name + ".123456789.part"), place.with_name("another.safetensors.part")]
+        other = [place.with_name(place.name + ".ABCDEF12.part"), place.with_name(place.name + ".abcdefg1.part"), place.with_name(place.name + ".123456789.part"), place.with_name("another.safetensors.part")]
         for path in other:
             path.write_bytes(b"y")
         notes = self.report()["notes"]
@@ -573,14 +573,15 @@ class Downloading(Case):
         (result,) = self.download(["a.safetensors"])
         self.assertEqual((result["state"], self.site.seen, self.place().read_bytes()), ("downloaded", [], BODY))
 
-    def test_a_part_bigger_than_the_file_is_thrown_away(self) -> None:
+    def test_a_part_bigger_than_the_file_is_left_as_it_is_and_the_download_refuses_and_says_where_it_is(self) -> None:
         self.want(self.model())
         part = self.part_of()
         part.parent.mkdir(parents=True)
         part.write_bytes(BODY + b"more")
         (result,) = self.download(["a.safetensors"])
-        self.assertEqual(result["state"], "downloaded")
-        self.assertEqual([request["headers"].get("range") for request in self.site.seen], [None])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn(str(part), result["problem"])
+        self.assertEqual((part.read_bytes(), self.place().exists(), self.site.seen), (BODY + b"more", False, []))
 
     def test_a_download_that_stops_halfway_keeps_its_part_and_the_next_one_goes_on(self) -> None:
         self.want(self.model())
@@ -930,6 +931,26 @@ class Unused(Case):
             models.for_remote("download", home=self.home, models_folder=self.models)
         self.assertEqual(called.call_args.args[1:3], (["two.gguf"], ["two.gguf=20"]))  # the names and the yes came on standard input
         self.assertEqual([entry["file"] for entry in self.unused()["unused"]], ["one.safetensors", "three.safetensors"])
+
+    def test_a_list_of_models_kept_for_other_machines_that_is_damaged_means_nobody_can_tell(self) -> None:
+        self.needs(self.project)
+        self.needs(self.second)
+        (self.home / models.FOR_REMOTE_NOTE).write_text('{"format": "keepcool/remote_models", "version": 1, "models": ["unet/flux/two.g', encoding="utf-8")
+        found = self.unused()
+        self.assertEqual((found["can_tell"], found["unused"]), (False, None))
+        self.assertIn("cannot tell", found["message"])
+        self.assertIn(models.FOR_REMOTE_NOTE, found["message"])
+
+    def test_the_list_of_models_kept_for_other_machines_is_a_file_of_its_own_kind_and_grows(self) -> None:
+        models._remember_for_remote(self.home, [{"file": "two.gguf", "folder": "unet/flux"}])
+        models._remember_for_remote(self.home, [{"file": "one.safetensors", "folder": "checkpoints"}])
+        self.assertEqual(formats.read(self.home / models.FOR_REMOTE_NOTE, "remote_models")["models"], ["checkpoints/one.safetensors", "unet/flux/two.gguf"])
+
+    def test_a_damaged_list_of_models_kept_for_other_machines_is_put_aside_when_a_new_model_is_kept(self) -> None:
+        (self.home / models.FOR_REMOTE_NOTE).write_text("[\"unet/flux/two.g", encoding="utf-8")
+        models._remember_for_remote(self.home, [{"file": "one.safetensors", "folder": "checkpoints"}])
+        self.assertEqual(formats.read(self.home / models.FOR_REMOTE_NOTE, "remote_models")["models"], ["checkpoints/one.safetensors"])
+        self.assertTrue((self.home / (models.FOR_REMOTE_NOTE + ".damaged")).is_file())
 
     def test_what_no_project_needs_is_listed_with_where_it_is_and_what_it_weighs(self) -> None:
         self.needs(self.project, self.entry("one.safetensors", "checkpoints"))

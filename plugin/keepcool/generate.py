@@ -560,18 +560,18 @@ class _Painter:
                         continue
                     if not self.take_out(each, sure=not resumed):  # it may go on drawing at the server: calling it failed would draw it a second time
                         self.save()
-                        raise _Stopped(f"the server could not be asked about {each['item']} ({error}), and its job could not be taken out of the queue. Run the same command again: it looks for that job first.") from None
+                        raise _Stopped(f"the server could not be asked about {each['item']} ({error}), and its job could not be taken out of the queue (it may have ended well in the meantime). Run the same command again: it looks for that job first.") from None
                 self.fail(each, str(error))
                 return
 
     def take_out(self, each: dict, sure: bool = False) -> bool:
-        """Takes the job of an item out of the queue of the server, if it is one of ours (sure: this run sent it just now). False if that could not be done for certain."""
+        """Takes the job of an item out of the queue of the server, if it is one of ours (sure: this run sent it just now). False if that could not be done for certain: a job that the server says is no longer in its queue may have ended well in the meantime, so only a job that was removed or interrupted counts as out."""
         ours = sure or self.is_ours(each)
         if ours is None:
             return False
         if ours:
             try:
-                self.client.cancel(each["job"])
+                return self.client.cancel(each["job"]) in (comfy.REMOVED, comfy.INTERRUPTED)
             except comfy.ComfyError:
                 return False
         return True
@@ -824,10 +824,14 @@ def _finish(root: Path, folder: Path, document: dict, one: dict, painter: _Paint
                     made_round = rounds.create(root, kind=document["kind"], source=source, family=document["family"], label=document.get("label"), home=home, replaces=before.name, **create)
                     one["replaced_round"] = before.name
                     painter.say(f"a run that stopped had made the round {before.name} without the pictures that were made since: the new round takes its place")
-                except rounds.RoundError:  # somebody has seen it: it stays, and the new one is made beside it
-                    painter.say(f"the round {before.name}, made by a run that stopped, has been seen, so it stays as it is and the new round with all the pictures is made beside it")
+                except rounds.RoundError as error:  # it cannot be replaced (somebody has seen it, say): it stays, and the new one is made beside it
+                    painter.say(f"the round {before.name}, made by a run that stopped, cannot be replaced ({str(error).strip()}), so it stays as it is and the new round with all the pictures is made beside it")
             if made_round is None:
                 made_round = rounds.create(root, kind=document["kind"], source=source, family=document["family"], label=document.get("label"), home=home, **create)
+        if one["action"] == "run" and not one.get("replaced_round"):  # a run that stopped before its state was saved still replaced the round that the round it found says
+            with contextlib.suppress(formats.FormatError, OSError):
+                if isinstance(replaces := rounds.read(made_round).get("replaces"), str):
+                    one["replaced_round"] = replaces
     except (rounds.RoundError, formats.FormatError, OSError) as error:
         one["state"] = "stopped"
         painter.save()
@@ -856,10 +860,15 @@ def _round_of_less(root: Path, document: dict, one: dict) -> "Path | None":
     if one["action"] != "run":
         return None
     done = {each["item"] for each in one["items"] if each["state"] == "done"}
-    for entry, made, origins in _rounds_with_origins(root):
-        if origins and set(origins) < done and not made.get("replaces") and all(origin.get("plan") == document["id"] and "pass" not in origin for origin in origins.values()):
-            return entry
-    return None
+    found = list(_rounds_with_origins(root))
+    replaced = {made["replaces"] for _, made, _ in found if isinstance(made.get("replaces"), str)}  # a round that another one took the place of is not the one to replace: that one is, or what the person did to it (a redo) would be undone
+    best: "tuple[int, Path] | None" = None
+    for entry, made, origins in found:
+        if entry.name in replaced:
+            continue
+        if origins and set(origins) < done and all(origin.get("plan") == document["id"] and "pass" not in origin for origin in origins.values()) and (best is None or len(origins) > best[0]):
+            best = (len(origins), entry)
+    return best[1] if best else None
 
 
 def _rounds_with_origins(root: Path) -> "Iterator[tuple[Path, dict, dict[str, dict]]]":
@@ -973,10 +982,10 @@ def _go(
             try:
                 client, started, pid_there = _server(home, say, document["recipe"], root)
                 if started and remote.in_use(home):
-                    one.setdefault("server", {}).update(started=True, remote_pid=pid_there, by=state["runner"]["token"])  # the pid is the one over there: it is checked with the other machine at the end
+                    one["server"] = {"started": True, "remote_pid": pid_there, "by": state["runner"]["token"]}  # the pid is the one over there: it is checked with the other machine at the end
                 elif started:
                     record = server.read_record(server._home(home)) or {}
-                    one.setdefault("server", {}).update(started=True, pid=record.get("pid"), began=record.get("began"), by=state["runner"]["token"])  # which server it was: another one that is there days later is not this run's to stop
+                    one["server"] = {"started": True, "pid": record.get("pid"), "began": record.get("began"), "by": state["runner"]["token"]}  # which server it was: another one that is there days later is not this run's to stop
                 client.client = _client_name(document["id"])
                 painter = _Painter(root, pass_folder, state, state_path, one, client, _round_name(document["id"], one["number"], document.get("label")), home, say, pause_s)
                 painter.save()

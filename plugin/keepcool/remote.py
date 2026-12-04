@@ -341,7 +341,9 @@ def status(home: "str | Path | None" = None) -> dict:
     record = _read_record(home)
     ours = _ours(home, remote) is not None
     result["tunnel"].update(standing=ours, pid=record["pid"] if ours else None, answers=ours and _answers(remote) is not None)
-    if not ours and (found := _something_else_listens(remote)) is not None:
+    if (old := _other_tunnel(home, remote)) is not None:
+        result["tunnel"]["problem"] = f"A tunnel of KeepCool is open for {old.get('host')} (port {old.get('port')}, local port {old.get('local_port')}), not for {remote.host}: it was opened before the settings changed. `remote start` or `remote stop` closes it."
+    elif not ours and (found := _something_else_listens(remote)) is not None:
         result["tunnel"]["problem"] = str(found)
     return result
 
@@ -360,6 +362,10 @@ def start(home: "str | Path | None" = None, *, wait_s: float = server.START_WAIT
     if version is not None:
         pid = record["pid"]
         return {"started": False, "how": "already running", "address": remote.address, "version": version, "waited_s": 0.0, "warnings": [], "tunnel": {"opened": False, "pid": pid}}
+    if _other_tunnel(home, remote) is not None:  # opened for the host that was there before: it carries the other machine, and it holds the port
+        server.refuse_if_drawing(home)
+        _close(home)
+        record = None
     if record is None and (found := _something_else_listens(remote)) is not None:
         raise found
     began = time.monotonic()
@@ -375,11 +381,26 @@ def ensure(home: "str | Path | None" = None, **options: Any) -> "tuple[Comfy, bo
     return Comfy(result["address"]), bool(result["started"])
 
 
+def _other_tunnel(home: Path, remote: Remote) -> "dict | None":
+    """The record of a tunnel of KeepCool that is alive but is for another host or other ports than the ones now in the config (it was opened before the host was changed), else None."""
+    try:
+        record = _read_record(home)
+    except formats.FormatError:
+        return None
+    if record is None or not server.is_alive(record) or _ours(home, remote) is not None:
+        return None
+    return record
+
+
 def stop(home: "str | Path | None" = None) -> dict:
     """Asks the other machine to stop its server, and then closes the tunnel that was opened, and only that process.
 
-    The server over there is stopped by its own rules: only one that KeepCool started, and only with an empty queue. If it is
-    not stopped, RemoteError says why and the tunnel is left open: another session may be drawing through it.
+    The server over there is stopped by its own rules: only one that KeepCool started, and only with an empty queue. The tunnel
+    is left open (RemoteError says why) in two cases only: a run of this machine is drawing, or the other machine says that its
+    server has jobs, since a session may be drawing through the tunnel. In every other case the tunnel is closed: when the
+    other machine cannot be reached, has no server that KeepCool started or has refused for another reason, the answer says
+    so in "server". The note of a run that draws is kept on the machine of the run only: a "comfy stop" typed over there does
+    not know of a run that draws from here, so it may stop the server between two pictures.
     """
     home = server._home(home)
     remote = _need(home)
@@ -387,7 +408,14 @@ def stop(home: "str | Path | None" = None) -> dict:
     try:
         there = _kc(remote, ["comfy", "stop"])
     except RemoteError as error:
-        raise RemoteError(f"The server on {remote.host} was not stopped (the tunnel was left open): {error}") from None
+        if server.HAS_JOBS in str(error):
+            raise RemoteError(f"The server on {remote.host} was not stopped (the tunnel was left open): {error}") from None
+        there = {"stopped": False, "reason": f"the server on {remote.host} was not stopped: {error}"}
+    return {"tunnel": _close(home), "server": there}
+
+
+def _close(home: Path) -> dict:
+    """Ends the process of the tunnel that KeepCool recorded, if it is still the same process, and forgets the record."""
     record = _read_record(home)
     closed: dict = {"closed": False, "pid": None}
     if record is None:
@@ -402,7 +430,7 @@ def stop(home: "str | Path | None" = None) -> dict:
             time.sleep(0.1)
         _forget(home, record["pid"])
         closed.update(closed=server.process_began(record["pid"]) != record["began"], pid=record["pid"])
-    return {"tunnel": closed, "server": there}
+    return closed
 
 
 # The models, which are over there

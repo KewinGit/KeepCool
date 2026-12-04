@@ -684,9 +684,12 @@ def ensure(home: "str | Path | None" = None, *, wait_s: float = START_WAIT_S, po
 
 @contextlib.contextmanager
 def drawing(home: "str | Path | None" = None) -> Iterator[None]:
-    """For as long as it lasts, this process is one that draws, and no other process stops the server under it.
+    """For as long as it lasts, this process is one that draws, and no other process of this machine stops the server under it.
 
-    A run sends its pictures one at a time, so between two of them the queue is empty and says nothing.
+    A run sends its pictures one at a time, so between two of them the queue is empty and says nothing. The note is kept on this
+    machine only: when the server is on another machine, a "comfy stop" typed over there does not know of a run that draws from
+    here, and between two pictures it may stop the server. The run then stops with the server unreachable, and the same command
+    run again goes on from the pictures that are missing.
     """
     folder = _home(home) / DRAWING
     folder.mkdir(parents=True, exist_ok=True)
@@ -716,6 +719,10 @@ def others_drawing(home: "str | Path | None" = None) -> "list[int]":
     return sorted(set(found))
 
 
+#: How the refusal to stop a server that has jobs begins: the machine that asks over ssh tells this refusal from any other error by it.
+HAS_JOBS = "The server has jobs:"
+
+
 def refuse_if_drawing(home: "str | Path | None" = None) -> None:
     """ServerError if another process is drawing."""
     others = others_drawing(home)
@@ -726,7 +733,7 @@ def refuse_if_drawing(home: "str | Path | None" = None) -> None:
 def stop(home: "str | Path | None" = None) -> dict:
     """Stops the server that KeepCool started, and only that one: same pid and same beginning, with its children.
 
-    Not stopped when another run is drawing (see drawing()), when the queue has anything in it, whoever sent it, or when the queue
+    Not stopped when another run of this machine is drawing (see drawing(); a run that draws from another machine is not known here), when the queue has anything in it, whoever sent it, or when the queue
     cannot be read: a server that cannot be asked may be busy. A record of a process that is gone, or of a number that another program has now, is only removed.
     """
     home = _home(home)
@@ -744,7 +751,7 @@ def stop(home: "str | Path | None" = None) -> dict:
     except ComfyError as error:
         raise ServerError(f"The queue of the server at {record['address']} cannot be read ({error}), so it is not stopped: it may be busy, or still starting.") from None
     if counts["running"] or counts["pending"]:
-        raise ServerError(f"The server has jobs: {counts['running']} running and {counts['pending']} waiting ({counts['keepcool']} from KeepCool, {counts['others']} from other programs). It is not stopped while it has any.")
+        raise ServerError(f"{HAS_JOBS} {counts['running']} running and {counts['pending']} waiting ({counts['keepcool']} from KeepCool, {counts['others']} from other programs). It is not stopped while it has any.")
     _kill_tree(record["pid"])
     end = time.monotonic() + STOP_WAIT_S
     while process_began(record["pid"]) == record["began"] and time.monotonic() < end:

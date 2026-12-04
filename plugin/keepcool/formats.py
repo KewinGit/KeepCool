@@ -449,6 +449,18 @@ def registry_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+def _remote_models_problem(document: dict) -> "str | None":
+    """Each model is a text of the form folder/file; none twice."""
+    seen: "set[str]" = set()
+    for position, name in enumerate(document["models"]):
+        if not isinstance(name, str) or not name.strip():
+            return f'"models" item {position} must be a text like "checkpoints/model.safetensors" (folder/file), found {_spell(name)}'
+        if name in seen:
+            return f'"models" has {_show(name)} twice'
+        seen.add(name)
+    return None
+
+
 def _starter_problem(document: dict) -> "str | None":
     """Each starter rule has a key, its texts in every language and a way to act; no key twice."""
     problems, keys = [], {}
@@ -1365,6 +1377,8 @@ KINDS: dict[str, Kind] = {
         # drawing/<pid>-<random>.json in the user's .keepcool folder: a run that is drawing now, so that nobody stops the server under it. It is
         # told from another process that came to have its number by the moment it began, as the server is.
         Kind("drawing", 1, required={"pid": "integer", "began": "string", "started": "timestamp"}),
+        # models-for-remote.json in the user's .keepcool folder: the models that were downloaded for a project of another machine, as "folder/file" names, so that "unused" does not offer them for deletion.
+        Kind("remote_models", 1, required={"models": "array"}, check=_remote_models_problem),
         # approved.json in the user's .keepcool folder: the commands of projects that a person has said yes or no to.
         Kind("approved", 1, required={"commands": "array"}, object_lists=("commands",)),
         # data.json next to the page where commands are approved: the commands, with what each is for.

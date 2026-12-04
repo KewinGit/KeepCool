@@ -354,13 +354,14 @@ def _why_not(entry: dict, others: "list[dict]", days: float, now: datetime) -> "
 
 
 def clean(project: "str | Path", names: "list[str]", *, days: float = DAYS, home: "str | Path | None" = None, now: "datetime | None" = None) -> dict:
-    """Deletes exactly these rounds, each only if it is cleanable now. Returns {"cleaned", "leftovers", "bytes"}.
+    """Deletes exactly these rounds, each only if it is cleanable now. Returns {"cleaned", "leftovers", "put_back", "not_put_back", "bytes"}.
 
     If a name is not a round, or one round cannot go, SetupError says which and why, and nothing is deleted. The rounds
     are moved aside before they are deleted, and if one cannot be moved those that were are put back. What could not be
     deleted after that stays hidden under a ".cleaning-" name, is counted in "leftovers", and is tried again by the next
     call, which also removes the leftovers of earlier ones, whatever the names are (they may be empty), and puts back the
-    rounds that were left aside and never condemned. What cannot be put back is counted in "leftovers" too.
+    rounds that were left aside and never condemned. What cannot be put back is counted in "leftovers" too: "put_back" names the rounds that were put back,
+    and "not_put_back" those that could not be (a round of the same name is there already, or a program holds the files).
     """
     if not isinstance(names, (list, tuple)):
         raise SetupError(f"the rounds to clean must be a list of names, found {formats._spell(names)}.")
@@ -382,7 +383,15 @@ def clean(project: "str | Path", names: "list[str]", *, days: float = DAYS, home
 def _clean_alone(root: Path, folder: Path, asked: "list[str]", days: float, home: "str | Path | None", now: "datetime | None") -> dict:
     """clean() for who holds the lock of the rounds."""
     aside = [Path(entry.path) for entry in _scan(folder) if entry.name.startswith(".aside-") and _is_round_folder(entry)]
-    leftovers = sum(bool(_put_back(place)) for place in aside)
+    restored: "list[str]" = []
+    stuck: "list[str]" = []
+    leftovers = 0
+    for place in aside:
+        there = [entry.name for entry in _scan(place)]
+        left = _put_back(place)
+        leftovers += bool(left)
+        stuck += left
+        restored += [name for name in there if name not in left]
     found = {entry["name"]: entry for entry in weight(root, days=days, home=home, now=now)}
     unknown = [name for name in asked if name not in found]
     if unknown:
@@ -393,7 +402,7 @@ def _clean_alone(root: Path, folder: Path, asked: "list[str]", days: float, home
     leftovers += _sweep(folder)
     if asked:
         leftovers += bool(_remove_tree(_put_aside(folder, asked)))
-    return {"cleaned": [{key: found[name][key] for key in ("name", "bytes", "files")} for name in asked], "leftovers": leftovers, "bytes": sum(found[name]["bytes"] for name in asked)}
+    return {"cleaned": [{key: found[name][key] for key in ("name", "bytes", "files")} for name in asked], "leftovers": leftovers, "put_back": sorted(restored), "not_put_back": sorted(stuck), "bytes": sum(found[name]["bytes"] for name in asked)}
 
 
 def set_aside(project: "str | Path") -> "list[str]":

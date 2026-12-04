@@ -1051,5 +1051,18 @@ class CommandLine(Case):
         self.assertEqual([each["name"] for each in json.loads(done.stdout)["workflows"]], ["retouch", "text-to-image"])
 
 
+class ItemIds(unittest.TestCase):
+    def test_two_long_names_that_differ_only_after_the_cut_get_different_ids(self) -> None:
+        shared = "a very long name of a subject that goes on and on and on, far past the sixty characters of an id, "
+        first, second = recipes._item_id(shared + "with a red hat", 7), recipes._item_id(shared + "with a blue hat", 7)
+        self.assertNotEqual(first, second)
+        for one in (first, second):
+            self.assertLessEqual(len(one), 60)
+            self.assertTrue(one.endswith("-7"))
+
+    def test_a_short_name_is_its_slug_and_the_seed(self) -> None:
+        self.assertEqual(recipes._item_id("Red Potion", 3), "red-potion-3")
+
+
 if __name__ == "__main__":
     unittest.main()

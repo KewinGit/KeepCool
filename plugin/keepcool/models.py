@@ -35,6 +35,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -281,8 +282,10 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
                 item["partial"] = part.stat().st_size if part.is_file() else None
                 if model.bytes is not None:
                     kept = item["partial"] or 0
-                    item["to_download"] = model.bytes - (kept if kept <= model.bytes else 0)  # one that is larger than the model is of no use, and is replaced
+                    item["to_download"] = model.bytes - (kept if kept <= model.bytes else 0)  # one that is larger than the model is of no use, and is left as it is
                     total += item["to_download"]
+                    if kept > model.bytes:
+                        notes.append(f"{part}: a partial file of {kept} bytes, more than the {model.bytes} declared for {model.key}. It is left as it is and the download refuses until it is deleted by hand.")
         why = model.why_not_downloaded()
         item["can_download"] = item["state"] == "missing" and why is None
         item["why_not"] = why if item["state"] != "there" else None
@@ -297,7 +300,7 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
 
 
 def _old_partials(folder: Path, models: "list[_Model]") -> "list[str]":
-    """One note for each partial download that an earlier version left next to a model of this project: <name>.part or <name>.<8 digits>.part.
+    """One note for each partial download that an earlier version left next to a model of this project: <name>.part or <name>.<first 8 hexadecimal digits of the fingerprint>.part.
 
     They are not resumed any more (the name of a partial file now has the whole fingerprint), so they only take room. They are told, with their size, so that the person can delete them; KeepCool never does.
     """
@@ -306,7 +309,7 @@ def _old_partials(folder: Path, models: "list[_Model]") -> "list[str]":
         if model.file is None:
             continue
         place = model.place(folder)
-        old = re.compile(re.escape(place.name) + r"(\.\d{8})?\.part")
+        old = re.compile(re.escape(place.name) + r"(\.[0-9a-f]{8})?\.part")
         try:
             names = sorted(path for path in place.parent.iterdir() if old.fullmatch(path.name))
         except OSError:
@@ -471,9 +474,8 @@ def _download_one(model: _Model, models_folder: Path, home: Path) -> dict:
             if place.exists():
                 return {"file": model.file, "folder": model.folder, "state": "already there", "path": str(place)}
             have = part.stat().st_size if part.is_file() else 0
-            if have > wanted:
-                _discard(part)
-                have = 0
+            if have > wanted:  # not deleted: the name of the partial file comes from a fingerprint that is public, so a project with the same fingerprint and a smaller declared size must not be able to destroy it
+                raise ModelsError(f"{label}: the partial file {part} is {have} bytes, which is more than the {wanted} declared for this model, so nothing was downloaded and the file was left as it is. If it is not wanted, delete it by hand and ask again.")
             free = shutil.disk_usage(place.parent).free
             if free < wanted - have:
                 raise ModelsError(f"{label}: not enough room: {_size(wanted - have)} more are needed in {place.parent} and {_size(free)} are free.")
@@ -684,7 +686,10 @@ def unused(*, home: "str | Path | None" = None, models_folder: "str | Path | Non
         names = ", ".join(str(entry["project"]) for entry in unreadable)
         return {"can_tell": False, "unused": None, "unreadable": unreadable, "message": f"cannot tell which downloaded models are not needed any more: these projects cannot be read, and may need any of them: {names}."}
     found = []
-    for_remote = _remembered_for_remote(home)  # needed by a project on another machine, which this one cannot see
+    try:
+        for_remote = _remembered_for_remote(home)  # needed by a project on another machine, which this one cannot see
+    except (formats.FormatError, OSError) as error:
+        return {"can_tell": False, "unused": None, "unreadable": [], "message": f"cannot tell which downloaded models are not needed any more: the list of models kept for projects of other machines ({home / FOR_REMOTE_NOTE}) cannot be read ({error}), and may name any of them. Nothing is offered for deletion."}
     for entry in _known(home).values():
         if not entry["downloaded"] or _norm(f"{entry['folder']}/{entry['file']}") in needed | for_remote:
             continue
@@ -732,11 +737,12 @@ FOR_REMOTE_NOTE = "models-for-remote.json"
 
 
 def _remembered_for_remote(home: Path) -> "set[str]":
+    """The models kept for projects of other machines, as _norm names. A missing file is none; a file that is damaged is a FormatError, and nobody can tell then which models are kept."""
     try:
-        found = json.loads((home / FOR_REMOTE_NOTE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        found = formats.read(home / FOR_REMOTE_NOTE, "remote_models")
+    except FileNotFoundError:
         return set()
-    return {one for one in found if isinstance(one, str)} if isinstance(found, list) else set()
+    return {_norm(one) for one in found["models"]}
 
 
 def _remember_for_remote(home: Path, downloaded: "list[dict]") -> None:
@@ -745,8 +751,17 @@ def _remember_for_remote(home: Path, downloaded: "list[dict]") -> None:
     home.mkdir(parents=True, exist_ok=True)
     path = home / FOR_REMOTE_NOTE
     with locks.alone(path):
-        keys = _remembered_for_remote(home) | {_norm(f"{entry['folder']}/{entry['file']}") for entry in downloaded}
-        path.write_text(json.dumps(sorted(keys)), encoding="utf-8")
+        try:
+            before = formats.read(path, "remote_models")["models"]
+        except FileNotFoundError:
+            before = []
+        except formats.FormatError:  # a damaged note is not trusted, and not thrown away: what it said cannot be known, so it is put aside and a new one begins
+            before = []
+            aside = path.with_name(path.name + ".damaged")
+            with contextlib.suppress(OSError):
+                os.replace(path, aside)
+        names = {f"{entry['folder']}/{entry['file']}" for entry in downloaded}
+        formats.write(path, "remote_models", {"models": sorted({*before, *names})})
 
 
 #: How long the list of models that comes from another machine may be.
