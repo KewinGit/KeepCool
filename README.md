@@ -297,6 +297,55 @@ exact line on a local page, and is asked again when the line changes.
 project made by somebody else, read those scripts before you approve a line
 that runs them.
 
+## Sounds: measures and listening copies
+
+Sounds get the same treatment as pictures on the review page. The first step is
+a separate audio environment, made like the pixel art one only after your yes:
+`python plugin/kc.py audio setup` says what it would install (NumPy, SciPy,
+soundfile and pyloudnorm at pinned versions, each file checked against its hash,
+about 60 MB to download and 220 MB on disk, in `.keepcool/env-audio`) and
+`audio setup --yes` makes it. There is no torch, no librosa and no ffmpeg in it.
+The pinned libraries have wheels for Python 3.10 to 3.13 only; with a newer
+Python, setup says so before it makes anything. `audio use --python PATH` uses a
+Python that already has the libraries, and
+`audio status` says what is in use.
+
+`python plugin/kc.py audio measure --in A.wav --in B.mp3` reads WAV, FLAC, OGG
+(Vorbis or Opus) and MP3, mono or stereo, at any sample rate, and says for each
+file: duration, sample rate, channels, integrated loudness in LUFS (ITU-R
+BS.1770, through pyloudnorm), active RMS (the powers of the channels added, as BS.1770 does), sample peak and true peak (4 times
+oversampled) in dBFS, DC offset, the silences at the head, at the tail and
+inside, and the longest run of clipped samples. With `--pitch` it also gives
+the fundamental frequency (YIN: median, 10th and 90th percentile in Hz, and the
+voiced fraction); that is off by default because it is slower. A file that cannot
+be read is a problem of that file in the answer, and the others are still measured.
+
+The defaults, all of them settings (`--settings '{"target_lufs": -16}'`; `audio
+defaults` lists them with their meaning):
+
+| Measure | Default |
+|---|---|
+| integrated loudness | defined from 0.4 s; a shorter sound has the active RMS only |
+| active RMS | 10 ms frames within 30 dB of the loudest frame |
+| silence | samples under -60 dBFS (the loudest channel), runs of at least 100 ms |
+| clipping | samples at or above 0.999 of full scale, longest run of consecutive ones |
+| pitch | YIN, 50 to 1000 Hz, voiced when the normalised difference is under 0.15 |
+| longest file read | 600 s (a small compressed file can hold hours) |
+
+`python plugin/kc.py audio listen --in A.wav --out FOLDER` writes listening
+copies: each brought to -18 LUFS (loud enough on a phone speaker, with room for
+the peaks of game sounds, between broadcast at -23 and streaming at -14 to -16),
+and never raised past a true peak of -1 dBFS. If reaching the target would need
+more, the copy stops short and says "limited" and the level it reached. The level
+and the ceiling are checked on the file as written, because a lossy encoder moves
+both a little. A sound under 0.4 s is brought to the same number by its active RMS.
+Copies are MP3 (constant bitrate) when the libsndfile that soundfile carries can
+write it, otherwise 16 bit WAV, and a rate MP3 cannot hold becomes 48 kHz. The
+originals are never written to. Measures are deterministic. So are the copies:
+the same MP3 written twice, in two processes, was identical byte for byte here,
+but another libsndfile may encode other bytes for the same sound, so do not
+compare copies across machines.
+
 ## What is where
 
 | Place | What it holds | In git |
@@ -312,12 +361,14 @@ that runs them.
 |---|---|
 | `.claude-plugin/marketplace.json` | the marketplace that lists the plugin, so the repository installs as is |
 | `plugin/` | the plugin: manifest, skills (`kc-*`), agents, scripts and pages |
+| `plugin/audiolab/` | the audio program (sound measures, listening copies); runs in its own environment |
 | `tests/` | automated tests |
 
 ## Requirements
 
 Python 3.10 or newer. The core uses the standard library only. Pixel art uses
-Pillow and NumPy, put in a folder of their own only after your yes.
+Pillow and NumPy, put in a folder of their own only after your yes; sounds use
+NumPy, SciPy, soundfile and pyloudnorm, in another folder of their own, also after your yes.
 
 ## Tests
 

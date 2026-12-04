@@ -1017,6 +1017,9 @@ def _machine_problem(document: dict) -> "str | None":
     pixel = document.get("pixel")
     if isinstance(pixel, dict) and pixel.get("python") is not None and (not _has_text(pixel["python"]) or "\0" in pixel["python"]):
         problems.append(f'"pixel" field "python" must be the path of a Python, found {_show(pixel["python"])}')
+    audio = document.get("audio")
+    if isinstance(audio, dict) and audio.get("python") is not None and (not _has_text(audio["python"]) or "\0" in audio["python"]):
+        problems.append(f'"audio" field "python" must be the path of a Python, found {_show(audio["python"])}')
     return "; ".join(problems) or None
 
 
@@ -1673,7 +1676,7 @@ KINDS: dict[str, Kind] = {
             check=_config_problem,
         ),
         # config.json in the user's .keepcool folder: where ComfyUI is, how to start it, when to wait, local projects.
-        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string", "pixel": "object", "remote": "object"}, object_lists=("projects",), check=_machine_problem),
+        Kind("machine", 1, optional={"comfyui": "object", "load": "object", "projects": "array", "models_folder": "string", "pixel": "object", "audio": "object", "remote": "object"}, object_lists=("projects",), check=_machine_problem),
         # server.json in the user's .keepcool folder: the ComfyUI that KeepCool started. "began" is what the system says of the
         # moment the process began, kept as a text that is only compared (it is empty if the system would not say).
         Kind(
@@ -1861,6 +1864,12 @@ KINDS: dict[str, Kind] = {
             "pixelenv",
             1,
             required={"python": "string", "pillow": "string", "numpy": "string", "made": "timestamp", "requirements": "string"},
+        ),
+        # keepcool-env.json inside the separate environment of sounds (<.keepcool>/env-audio): what was installed there and when.
+        Kind(
+            "audioenv",
+            1,
+            required={"python": "string", "numpy": "string", "scipy": "string", "soundfile": "string", "pyloudnorm": "string", "libsndfile": "string", "made": "timestamp", "requirements": "string"},
         ),
         # .keepcool-pixel.json in a folder that the pixel art chain wrote into: the pictures it made there, by the SHA-256 of what it wrote, so
         # that a later run knows its own files from a file of somebody else and from one that somebody changed.

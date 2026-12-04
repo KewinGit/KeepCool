@@ -42,6 +42,7 @@ SAMPLES = {
         "projects": [{"path": "/work/game", "models": []}],
         "models_folder": "/work/comfyui/models",
         "pixel": {"python": "/work/venv/bin/python"},
+        "audio": {"python": "/work/audio-venv/bin/python"},
         "remote": {"host": "gpu-box", "python": "C:/Python/python.exe", "kc": "C:/KeepCool/kc.py", "port": 8188, "local_port": 8189, "system": "windows"},
     },
     "tunnel": {"pid": 4243, "began": "133800000000000000", "started": "2026-01-31T09:30:00Z", "host": "gpu-box", "port": 8188, "local_port": 8189, "log": "/home/me/.keepcool/tunnel.log", "command": ["ssh", "-N"]},
@@ -328,6 +329,7 @@ SAMPLES = {
         ]
     },
     "pixelenv": {"python": "3.12.4", "pillow": "12.3.0", "numpy": "2.2.6", "made": "2026-01-31T09:30:00Z", "requirements": "0" * 64},
+    "audioenv": {"python": "3.12.4", "numpy": "2.2.6", "scipy": "1.15.3", "soundfile": "0.13.1", "pyloudnorm": "0.2.0", "libsndfile": "1.2.2", "made": "2026-01-31T09:30:00Z", "requirements": "0" * 64},
     "pixelmade": {"files": {"red-potion-1.png": "a" * 64, "walk/001.png": "b" * 64}},
     "parts": {
         "parts": ["head", "sword"],

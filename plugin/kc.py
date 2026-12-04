@@ -24,6 +24,7 @@ COMMANDS = {
     "generate": "plan what to draw with ComfyUI, draw it after a yes, draw again what did not pass",
     "fix": "correct one picture outside a round: mark what is wrong, then retouch it, or correct what made it",
     "pixel": "pixel art: make large pictures small, compare the methods, set up what it needs",
+    "audio": "sounds: measures of audio files and listening copies at one loudness, set up what it needs",
     "methods": "open the page that compares the methods of reduction to pixel art, collect the one that was chosen",
 }
 
