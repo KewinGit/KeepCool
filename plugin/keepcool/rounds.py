@@ -167,6 +167,7 @@ class Item:
     frames: "list[tuple[Path, int]]" = field(default_factory=list)
     sheet: "dict | None" = None
     large: "Path | None" = None  # a larger version of the picture of file, which travels with the item
+    before: "dict | None" = None  # a picture to show next to this one, from a source that says "before": {"file": Path, "large": Path | None, "round", "entry"}
     id: "str | None" = None
     extra: dict = field(default_factory=dict)
     parts: "Path | None" = None  # the parts and points of the frames of an animation, in the format of parts.py
@@ -279,7 +280,7 @@ def _listed(folder: Path, entries: "list[dict]") -> "list[Item]":
     return items
 
 
-_KNOWN = ("id", "subject", "family", "file", "frames", "sheet", "ms", "type", "large", "parts")
+_KNOWN = ("id", "subject", "family", "file", "frames", "sheet", "ms", "type", "large", "parts", "before")
 
 #: What a larger version of a picture may be: a still that pixel art is made from, so not an animation, a drawing or a sound.
 LARGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -317,6 +318,8 @@ def _entry(folder: Path, entry: dict) -> Item:
         if item.file is not None and item.file.suffix.lower() != ".gif":
             raise RoundError('"parts" goes with an animation, and this item is not an animation')
         item.parts, item.parts_name = _parts_file(folder, entry["parts"]), entry["parts"]
+    if "before" in entry:
+        item.before = _given_before(folder, entry["before"], item.type)
     return item
 
 
@@ -336,6 +339,30 @@ def _parts_file(folder: Path, name: Any) -> Path:
         return path
     except RoundError as error:
         raise RoundError(f'"parts": {error}') from None
+
+
+def _given_before(folder: Path, given: Any, kind: str) -> dict:
+    """What a source says an item was before: {"file", "large"?, "round"?, "entry"?}, the pictures being files of the folder of the list.
+
+    It is for a picture drawn again to be shown next to the one it is drawn again from (rounds.py copies both into the round, where the
+    page shows them as the "before" of the item). Only a still can have it: a picture next to a picture.
+    """
+    if kind != "image":
+        raise RoundError('"before" goes with a picture, and not with an animation or a sound')
+    if not isinstance(given, dict) or "file" not in given:
+        raise RoundError('"before" must be an object with the "file" of what the item was before')
+    unknown = sorted(name for name in given if name not in ("file", "large", "round", "entry"))
+    if unknown:
+        raise RoundError(f'"before" has {", ".join(unknown)}, which it does not take: "file", "large", "round" and "entry"')
+    found: dict = {"file": _inside(folder, given["file"], image=True)}
+    if "large" in given:
+        found["large"] = _large(folder, given["large"])
+    for name in ("round", "entry"):
+        if name in given:
+            if not isinstance(given[name], str) or not given[name].strip() or "\0" in given[name]:
+                raise RoundError(f'"before": "{name}" must be a text that is not empty and has no NUL character in it')
+            found[name] = given[name]
+    return found
 
 
 def _large(folder: Path, name: Any) -> Path:
@@ -960,6 +987,16 @@ def _before(asked: dict, ready: Path, identifier: str) -> dict:
     return before
 
 
+def _before_of(given: dict, ready: Path, identifier: str) -> dict:
+    """What a source said an item was before, copied next to it as what a corrected item was: before/<id>.<ext>, and before/<id>-large.<ext>."""
+    before: dict = {name: given[name] for name in ("round", "entry") if name in given}
+    for name, to in (("file", f"before/{identifier}"), ("large", f"before/{identifier}-large")):
+        if name in given:
+            _put(ready / (to + given[name].suffix.lower()), given[name])
+            before[name] = to + given[name].suffix.lower()
+    return before
+
+
 def _make_work(rounds: Path) -> Path:
     """A new folder with a random name for the round while it is made: a plain mkdir, so that it has the permissions any folder of the project has."""
     for _ in range(10):
@@ -1043,6 +1080,8 @@ def _copy(items: "list[Item]", root: Path, ready: Path, origin: dict, asked: "di
         entry: dict = {"id": identifier, "type": item.type, "subject": item.subject, **item.extra}
         if asked is not None:
             entry["before"] = _before(asked[key], ready, identifier)
+        elif item.before is not None:
+            entry["before"] = _before_of(item.before, ready, identifier)
         try:
             frames = _frames(item)
         except pictures.PictureError as error:

@@ -327,6 +327,69 @@ def report(project: "str | Path", *, home: "str | Path | None" = None, models_fo
     return {"project": str(root), "models_folder": str(folder), "models": found, "to_download_bytes": total, "notes": notes}
 
 
+def _plain_name(name: Any) -> bool:
+    """Whether a model file name from a workflow is a relative path that stays under the folder it is looked for in."""
+    if not isinstance(name, str) or not name.strip() or "\0" in name or ":" in name or name.startswith(("/", "\\")):
+        return False
+    return ".." not in re.split(r"[\\/]", name)
+
+
+def _place_of(name: str, declared: "dict[str, _Model]", folder: Path) -> "tuple[Path, str] | None":
+    """Where the model file of this name is, and the folder (inside the models folder) it is counted in; None if it is nowhere.
+
+    A model that keepcool.json lists is where that says. Any other (a LoRA that the workflow loads, say) is the first of the folders
+    of the models folder that has a file of that name, in alphabetical order.
+    """
+    model = declared.get(name)
+    if model is not None and model.file is not None and model.folder is not None:
+        return model.place(folder), model.folder
+    if not _plain_name(name):
+        return None
+    try:
+        tops = sorted(each for each in folder.iterdir() if each.is_dir())
+    except OSError:
+        return None
+    for top in tops:
+        place = top / name
+        if place.is_file():
+            return place, top.name
+    return None
+
+
+def fingerprints(project: "str | Path", names: "list[str]", *, home: "str | Path | None" = None, models_folder: "str | Path | None" = None) -> "dict[str, str | None]":
+    """The SHA-256 of each model file named (as a workflow names it), for the files of this machine; None for one that is not a file here.
+
+    It serves the origin of a picture, which says which model files drew it. The fingerprint of a big file takes a while, so the one that
+    this machine remembers (models.json, kept with the size and the time of the file) is used while the file is as it was, and a new one is
+    computed, and remembered, only when the file is new or changed. It is the same memory report() uses, whether keepcool.json lists
+    the model or not. Nothing is downloaded or changed but that memory. ModelsError if no models folder is known.
+    """
+    root = _project(project)
+    home = Path(home) if home is not None else default_home()
+    folder = _models_folder(home, models_folder)
+    try:
+        declared = {model.file: model for model in _models_of(root) if model.file}
+    except ModelsError:
+        declared = {}
+    known, found, remembered = _known(home), {}, []
+    for name in dict.fromkeys(names):
+        where = _place_of(name, declared, folder)
+        if where is None or not where[0].is_file():
+            found[name] = None
+            continue
+        place, kept_in = where
+        stat = place.stat()
+        before = known.get(_norm(f"{kept_in}/{name}"))
+        if before is not None and before["bytes"] == stat.st_size and before["mtime_ns"] == stat.st_mtime_ns:
+            found[name] = before["sha256"]
+            continue
+        found[name] = _fingerprint(place, name)
+        if not formats.name_problem(name) and not formats.model_folder_problem(kept_in):  # what the memory cannot hold (a name with a folder in it) is computed again next time
+            remembered.append({"file": name, "folder": kept_in, "sha256": found[name], "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    _remember(home, remembered)
+    return found
+
+
 def _old_partials(folder: Path, models: "list[_Model]") -> "list[str]":
     """One note for each partial download that an earlier version left next to a model of this project: <name>.part or <name>.<first 8 hexadecimal digits of the fingerprint>.part.
 

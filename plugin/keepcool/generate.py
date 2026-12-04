@@ -52,6 +52,13 @@ The claim is made with the lock of the state held, and only for that moment, bec
 anything else out of the file for just as long. A run that was killed leaves a claim of a process that is gone, which counts for nothing. A process number means nothing on another machine that has the same project folder, so every write of the state checks, with the lock held,
 that the claim in the file is still this run's token: a run whose claim was taken over stops and writes no more, and the list of the jobs that were sent only ever grows (what the file lists and what the run has, together).
 
+Before and after: when the model files, the workflow or the version of ComfyUI that a recipe draws with are not those that drew the approved
+pictures of its family (beforeafter.py says how that is told and which pictures are chosen), the plan starts with a few of those pictures, drawn again with the
+seed, the words and the parameters of their origin and what is current for the rest. They are jobs of the plan, counted in its "images" and its "at_most", so the
+yes covers them; "compare" says what changed and which pictures; compare=False (--no-compare) leaves them out. Each lands in the round with a "before": the
+approved picture and its large one, copied into before/ of the round, which the page shows in its compare tab. The origin of every picture says the SHA-256 of each
+model file it used ("fingerprints", as the plan had them), and the version of ComfyUI that drew it.
+
 Pixel art: if the settings of a job (pixel.settings_for: its style, family, subject and recipe) turn the chain on, the pictures of a pass
 are made small once, after the last of them is drawn (so the graphics card is free, and a server that is to be stopped is stopped first) and
 before the round is made. The drawn picture stays in the folder of the pass and is the "large" of the item; the small one is written in
@@ -87,7 +94,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import comfy, formats, inside, locks, models, pixel, recipes, remote, rounds, rules, server, trust, votes
+from . import beforeafter, comfy, formats, inside, locks, models, pixel, recipes, remote, rounds, rules, server, trust, votes
 
 #: The folder of the plans, in the keepcool folder of the project. It is kept out of git (see setup.py).
 FOLDER = "generated"
@@ -169,8 +176,9 @@ def _text(value: Any, what: str) -> "str | None":
 
 
 def _essence(job: dict) -> dict:
-    """A job without what depends on the rounds there are now (what changed, since which round), which is not what is drawn."""
-    return {name: value for name, value in job.items() if name not in ("changes", "since")}
+    """A job without what depends on the rounds there are now (what changed, since which round), which is not what is drawn, and without the fingerprints
+    of its model files, which are what the files of this machine were when the plan was made (the origin of its picture says them) and not part of what the yes covers."""
+    return {name: value for name, value in job.items() if name not in ("changes", "since", "fingerprints")}
 
 
 def _pixel_of(root: Path, job: dict, memo: "dict | None" = None) -> dict:
@@ -319,25 +327,39 @@ def plan(
     *,
     subjects: "list[str] | None" = None,
     include_approved: bool = False,
-    kind: str = "choose",
+    kind: "str | None" = None,
     label: "str | None" = None,
     home: "str | Path | None" = None,
     models_folder: "str | Path | None" = None,
+    compare: bool = True,
+    version: "str | None" = None,
 ) -> dict:
     """Plans the drawing of a recipe, writes the plan, and returns it (with "path", and the jobs short: the file has them whole).
 
     The subjects are those named, or else all of the recipe; the ones that have an approved picture are left out unless
-    include_approved. kind is the kind of the round that comes of it. Nothing is asked of a server. A recipe that is not sound is
-    a RecipeError that says everything wrong; nothing to draw is a GenerateError.
+    include_approved. kind is the kind of the round that comes of it ("verdict" if the plan draws nothing but approved pictures again,
+    else "choose"). Nothing is asked of a server, but the version of ComfyUI, if one is running.
+
+    If what draws the pictures of the family has changed since the approved ones were drawn (a model file, the workflow, the version
+    of ComfyUI), a few approved pictures are drawn again, first, to be shown next to the old ones: they are jobs of the plan like the
+    others, counted in its images, and the plan says in "compare" what changed and which pictures. compare=False leaves them out.
+    version is the version of ComfyUI to compare, if it is not to be asked of the server that runs. A recipe that is not sound is a
+    RecipeError that says everything wrong; nothing to draw is a GenerateError.
     """
     root = _project(project)
-    if kind not in formats.ROUND_KINDS:
+    if kind is not None and kind not in formats.ROUND_KINDS:
         raise GenerateError(f'"{kind}" is not a kind of round. The kinds are: {", ".join(formats.ROUND_KINDS)}.')
     label = _text(label, "label")
     found = recipes.describe(root, recipe, subjects, only_missing=not include_approved)
-    jobs = found["jobs"]
+    normal = found["jobs"]
+    now, fingerprint_notes = _fingerprinter(root, home, models_folder)
+    proposal, compare_notes = _compare(root, recipe, found["family"], normal, now, version, home) if compare else (None, [])
+    again = proposal["jobs"] if proposal else []
+    jobs = [*again, *normal]
     if not jobs:
         raise GenerateError("there is nothing to draw: every subject asked for has an approved picture already. Name a subject with --subject, or ask for --all, to draw it again.")
+    for job in jobs:
+        job["fingerprints"] = {name: sha for name, sha in now(job["models"]).items() if sha}
     names = list(dict.fromkeys(job["subject"] for job in jobs))
     images = len(jobs)
     at_most = images * PASSES_ALLOWED
@@ -348,7 +370,7 @@ def plan(
         "created": formats.timestamp(),
         "recipe": recipe,
         "family": found["family"],
-        "kind": kind,
+        "kind": kind or ("verdict" if not normal else "choose"),
         "subjects": names,
         "images": images,
         "at_most": at_most,
@@ -360,13 +382,66 @@ def plan(
         "rules": _rules_adding_words(jobs),
         "changes": found["changes"],
         "missing": found["missing"],
-        "notes": [*found["notes"], *_pixel_notes(root, jobs, home)],
+        "notes": [*found["notes"], *compare_notes, *fingerprint_notes, *_pixel_notes(root, jobs, home)],
     }
+    if again:
+        document["compare"] = {"family": found["family"], "changed": proposal["changed"], "pictures": proposal["pictures"], "most": beforeafter.MOST_PER_RUN}
     if label:
         document["label"] = label
     folder = _make_folder(root, document)
     formats.create(folder / "plan.json", "plan", document)
-    return {**{name: value for name, value in document.items() if name != "jobs"}, "jobs": [{"item": job["item"], "subject": job["subject"], "seed": job["seed"]} for job in jobs], "path": str(folder / "plan.json")}
+    return {**{name: value for name, value in document.items() if name != "jobs"}, "jobs": [{"item": job["item"], "subject": job["subject"], "seed": job["seed"], **({"compare": job["compare"]["entry"]} if "compare" in job else {})} for job in jobs], "path": str(folder / "plan.json")}
+
+
+def _fingerprinter(root: Path, home: "str | Path | None", models_folder: "str | Path | None") -> "tuple[Callable[[list[str]], dict[str, str | None]], list[str]]":
+    """A function that says the fingerprints (SHA-256) of the model files named, as this machine has them, and the notes it leaves.
+
+    Each file is looked at once (models.fingerprints uses what the machine remembers while the file is as it was). A file that is not
+    here, or that cannot be looked at (the models are on another machine, no models folder is known), has None: its picture says
+    nothing of it, and a change of it is not seen.
+    """
+    memo: "dict[str, str | None]" = {}
+    notes: "list[str]" = []
+    state = {"usable": not (models_folder is None and remote.in_use(home))}
+
+    def fingerprints(names: "list[str]") -> "dict[str, str | None]":
+        todo = [name for name in dict.fromkeys(names) if name not in memo]
+        if todo and state["usable"]:
+            try:
+                memo.update(models.fingerprints(root, todo, home=home, models_folder=models_folder))
+            except models.ModelsError:  # no models folder: _models_info says it
+                state["usable"] = False
+            except (formats.FormatError, OSError) as error:
+                state["usable"] = False
+                notes.append(f"The fingerprints of the model files could not be taken, so the pictures do not say them: {error}")
+        for name in todo:
+            memo.setdefault(name, None)
+        return {name: memo[name] for name in names}
+
+    return fingerprints, notes
+
+
+def _compare(root: Path, recipe: str, family: str, taken: "list[dict]", now: "Callable[[list[str]], dict[str, str | None]]", version: "str | None", home: "str | Path | None") -> "tuple[dict | None, list[str]]":
+    """The approved pictures to draw again because what draws them changed (beforeafter.propose), or None if nothing did, and the notes.
+
+    What cannot be read (the registry, an approved picture) is a note and not a failure: the plan is made without them.
+    """
+
+    def running() -> "str | None":
+        if version is not None:
+            return version
+        client = _running_server(home)
+        if client is None:
+            return None
+        with contextlib.suppress(comfy.ComfyError):
+            return client.version().version
+        return None
+
+    try:
+        found = beforeafter.propose(root, recipe, family, taken, now, running)
+    except (recipes.RecipeError, formats.FormatError, OSError) as error:
+        return None, [f"The approved pictures could not be compared with what draws now, so none is drawn again: {error}"]
+    return (found if found["jobs"] else None), found["notes"]
 
 
 def _pixel_notes(root: Path, jobs: "list[dict]", home: "str | Path | None") -> "list[str]":
@@ -407,7 +482,10 @@ def read_plan(project: "str | Path", plan_id: str) -> dict:
 def _check_true(root: Path, document: dict) -> "list[dict]":
     """The jobs as they would be made now, if they are what the plan says; otherwise a GenerateError that says what changed."""
     try:
-        jobs = _fresh(root, document["recipe"], document["subjects"])
+        again = [job["compare"]["entry"] for job in document["jobs"] if "compare" in job]
+        drawn = list(dict.fromkeys(job["subject"] for job in document["jobs"] if "compare" not in job))
+        jobs = beforeafter.jobs_for(root, document["recipe"], again) if again else []  # first, as in the plan
+        jobs += _fresh(root, document["recipe"], drawn) if drawn else []
         parts = _parts(root, jobs)
     except (recipes.RecipeError, formats.FormatError, rules.RulesError, OSError) as error:
         raise GenerateError(f"the plan {document['id']} is not what would be drawn now: {error} Make a new plan and show it again.") from None
@@ -421,6 +499,15 @@ def _check_true(root: Path, document: dict) -> "list[dict]":
 
 
 # The state of a run
+
+
+def _with_fingerprints(jobs: "list[dict]", document: dict) -> "list[dict]":
+    """The jobs as they would be made now, with the fingerprints of their model files that the plan has: what the plan was made with is what the origin says."""
+    said = {job["item"]: job.get("fingerprints") for job in document["jobs"]}
+    for job in jobs:
+        if said.get(job["item"]):
+            job["fingerprints"] = dict(said[job["item"]])
+    return jobs
 
 
 def _client_name(plan_id: str) -> str:
@@ -1105,6 +1192,25 @@ def _origin(job: dict, each: dict, plan_id: str, version: "str | None", extra: "
     return origin
 
 
+def _approved_beside(root: Path, pass_folder: Path, job: dict) -> dict:
+    """The "before" of a picture that was drawn again: the files of the approved picture, copied into the folder of the pass (before/), for the round to show next to it."""
+    link = job["compare"]
+    before: dict = {"round": link["round"], "entry": link["entry"]}
+    for name, suffix in (("file", ""), ("large", "-large")):
+        if name not in link:
+            continue
+        try:
+            source = inside.place(root, root / link[name])
+        except inside.Outside as error:
+            raise GenerateError(f'the approved picture {formats._show(link["entry"])} has a file that is not in the project: {error}') from None
+        if not source.is_file():
+            raise GenerateError(f'the approved picture {formats._show(link["entry"])} has lost its file {link[name]}, so it cannot be shown next to the new one. Make a new plan.')
+        target = pass_folder / "before" / f"{job['item']}{suffix}{source.suffix.lower()}"
+        inside.copy(root, source, target)
+        before[name] = target.relative_to(pass_folder).as_posix()
+    return before
+
+
 def _round_name(plan_id: str, number: int, label: "str | None") -> str:
     """The name that the jobs of a pass carry on the server: the plan (and the pass after the first), and the label."""
     return plan_id + ("" if number == 1 else f"-pass{number}") + (f" {label}" if label else "")
@@ -1610,7 +1716,7 @@ def run(
         if not reopened:
             state_now = _read_state(state_path) or state_now or {}
             return _already_done(state_now, document, next(one for one in state_now["passes"] if one["action"] == "run"), how, _connect_command(home) if asked is None else None)
-    jobs = document["jobs"] if reopened else _check_true(root, document)  # a run that only puts a picture that was fetched in its round draws nothing, so the recipe may have changed since
+    jobs = document["jobs"] if reopened else _with_fingerprints(_check_true(root, document), document)  # a run that only puts a picture that was fetched in its round draws nothing, so the recipe may have changed since
 
     def prepare(state: dict) -> "tuple[dict, list[dict], dict]":
         there = next((one for one in state["passes"] if one["action"] == "run"), None)
@@ -1619,12 +1725,20 @@ def run(
         return (there or {}), [_copy(job) for job in jobs], {}
 
     def entries(one: dict, extra: dict) -> "list[dict]":
-        return [
-            {"id": each["item"], "subject": job["subject"], "family": document["family"], **_files_of(each), "origin": _origin(job, each, document["id"], extra["version"])}
-            for each in one["items"]
-            if each["state"] == "done"
-            for job in [next(job for job in one["jobs"] if job["item"] == each["item"])]
-        ]
+        out = []
+        for each in one["items"]:
+            if each["state"] != "done":
+                continue
+            job = next(job for job in one["jobs"] if job["item"] == each["item"])
+            entry = {"id": each["item"], "subject": job["subject"], "family": document["family"], **_files_of(each)}
+            if "compare" in job:  # drawn again to be shown next to the approved picture
+                told = next((picture for picture in document.get("compare", {}).get("pictures", []) if picture["item"] == job["item"]), {})
+                entry["before"] = _approved_beside(root, folder / f"pass-{one['number']}", job)
+                entry["origin"] = _origin(job, each, document["id"], extra["version"], {"compare": {**{name: job["compare"][name] for name in ("entry", "round", "item")}, "changed": told.get("changed", [])}})
+            else:
+                entry["origin"] = _origin(job, each, document["id"], extra["version"])
+            out.append(entry)
+        return out
 
     return _go(root, folder, document, "run", prepare, entries, lambda one: {}, keep_server, True, home, pause_s, say, how)
 
@@ -1697,6 +1811,7 @@ def _again(root: Path, origin: dict, item: str) -> dict:
         "workflow": origin["workflow"],
         "recipe": origin["recipe"],
         "nodes": now[0]["nodes"],
+        **({"fingerprints": dict(origin["fingerprints"])} if isinstance(origin.get("fingerprints"), dict) else {}),
     }
 
 
@@ -1763,6 +1878,9 @@ def redo(
     if pause_s < 0:
         raise GenerateError("the pause between two pictures is a number of seconds, not less than 0.")
     items = {item["id"]: item for item in earlier["document"]["items"]}
+    shown_beside = [identifier for identifier in wanted if isinstance((items[identifier].get("origin") or {}).get("compare"), dict)]
+    if shown_beside:
+        raise GenerateError(f'{", ".join(shown_beside)} {"was" if len(shown_beside) == 1 else "were"} drawn again to be shown next to an approved picture, with its seed and its words, so that only the change shows: a picture like that is not redone with other words or another seed. Say what the person decides about the change, or make a new plan.')
     plans = {(items[identifier].get("origin") or {}).get("plan") for identifier in wanted}
     if len(plans) != 1 or not isinstance(next(iter(plans)), str) or not formats.PLAN_ID.match(next(iter(plans))):
         raise GenerateError(f'the items to redo must have been drawn by one plan of KeepCool, and their origins say {", ".join(sorted(str(each) for each in plans))}. A picture that came from elsewhere is not drawn again here.')
@@ -1923,6 +2041,12 @@ def _kept(root: Path, round_folder: Path, old: dict, into: Path, family: str) ->
         target = into / old["id"] / "parts.json"
         inside.copy(root, source, target)
         entry["parts"] = target.relative_to(into.parent).as_posix()
+    before = old.get("before")
+    if isinstance(before, dict) and "file" in before and "almost" not in before and "frames" not in before:  # the approved picture that it was drawn again beside
+        entry["before"] = {name: before[name] for name in ("round", "entry") if name in before}
+        entry["before"]["file"] = copied(before["file"], "before-")
+        if before.get("large"):
+            entry["before"]["large"] = copied(before["large"], "before-large-")
     if isinstance(old.get("origin"), dict):
         entry["origin"] = {name: value for name, value in old["origin"].items() if name != "file"}
     return entry
@@ -1951,7 +2075,8 @@ def main(arguments: "list[str] | None" = None) -> int:
             one.add_argument("--recipe", required=True, help="the name of the recipe")
             one.add_argument("--subject", action="append", dest="subjects", help="plan only this subject; may be repeated")
             one.add_argument("--all", action="store_true", help="plan the subjects that have an approved picture as well")
-            one.add_argument("--kind", default="choose", choices=formats.ROUND_KINDS, help="the kind of the round that comes of it (default choose)")
+            one.add_argument("--kind", choices=formats.ROUND_KINDS, help="the kind of the round that comes of it (default choose; verdict if the plan only draws approved pictures again)")
+            one.add_argument("--no-compare", action="store_true", help="do not draw a few approved pictures again to show them next to the old ones, though the model, the workflow or ComfyUI changed")
             one.add_argument("--label", help="a few words about this plan; the round and the jobs carry them")
             one.add_argument("--models-folder", help="the models folder of ComfyUI, if the machine config does not say")
             continue
@@ -1973,7 +2098,7 @@ def main(arguments: "list[str] | None" = None) -> int:
     options = parser.parse_args(arguments)
     try:
         if options.action == "plan":
-            result = plan(options.project, options.recipe, subjects=options.subjects, include_approved=options.all, kind=options.kind, label=options.label, home=options.home, models_folder=options.models_folder)
+            result = plan(options.project, options.recipe, subjects=options.subjects, include_approved=options.all, kind=options.kind, label=options.label, home=options.home, models_folder=options.models_folder, compare=not options.no_compare)
         elif options.action == "run":
             result = run(options.project, options.plan, options.images, home=options.home, keep_server=_flags(options), pause_s=options.pause_s)
         else:

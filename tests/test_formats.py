@@ -296,6 +296,7 @@ SAMPLES = {
         "changes": {"since": None, "new": ["red potion"], "changed": {}, "same": [], "gone": []},
         "missing": {"count": 1, "subjects": ["red potion"]},
         "notes": [],
+        "compare": {"family": "potions", "changed": {}, "pictures": [], "most": 8},
     },
     "run": {
         "sent": [{"pass": 1, "item": "red-potion-1", "job": "j0", "out": "the job failed"}, {"pass": 1, "item": "red-potion-1", "job": "j1"}],

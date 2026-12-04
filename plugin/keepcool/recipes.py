@@ -811,7 +811,62 @@ def origin_of(job: dict) -> dict:
     if job["style"]:
         origin["style"] = job["style"]
     origin.update(prompt=job["prompt"], negative=job["negative"], rules=job["rules"], parameters=job["parameters"], models=job["models"], workflow=job["workflow"], recipe=job["recipe"])
+    if job.get("fingerprints"):
+        origin["fingerprints"] = dict(job["fingerprints"])  # the SHA-256 of each model file that was used, for those whose file was known
     return origin
+
+
+def again_jobs(project: "str | Path", recipe: str, origins: "list[dict]") -> "list[tuple[dict | None, str | None]]":
+    """The jobs that draw again the pictures that the origins describe, with what is current now, one answer for each origin, in order.
+
+    Each answer is (job, None) or (None, why not). The job has the seed, the prompt, the negative prompt, the rules and the parameters of
+    the origin, the style it was drawn with, and what is current of the rest: the recipe, the workflow (the file of that name as it is now), the
+    nodes, and the model files, which are those that the workflow loads now, so that what differs from the origin is only what was changed
+    since: the models, the workflow, the version of the server. The checkpoint is the one that the recipe names now (the recipe is the
+    place that says which model draws), and every other parameter is the origin's. A subject that the recipe does not have any more, or
+    that cannot be filled in, is told as the reason; a recipe that is not sound is a RecipeError.
+    """
+    work = _Work(project, recipe)
+    made = _each_subject(work)
+    global_problems = [(who, message) for who, message in work.problems if who is None]
+    if global_problems:
+        raise RecipeError(f'recipe "{recipe}": ' + " | ".join(_told(global_problems)))
+    whole = _whole_names(work.document)
+    answers: "list[tuple[dict | None, str | None]]" = []
+    for origin in origins:
+        subject, seed = origin.get("subject"), origin.get("seed")
+        jobs = made.get(subject) if isinstance(subject, str) else None
+        if jobs is None or work.workflow is None:
+            answers.append((None, f'the recipe "{recipe}" has no subject {formats._show(subject)} that can be drawn now'))
+            continue
+        if type(seed) is not int or not isinstance(origin.get("parameters"), dict) or not all(isinstance(origin.get(name), str) for name in ("prompt", "negative")):
+            answers.append((None, "its origin does not say the seed, the words and the parameters it was drawn with"))
+            continue
+        if isinstance(origin.get("style"), str) and work.style(origin["style"]) is None:
+            answers.append((None, f'the style "{origin["style"]}" is not there any more'))
+            continue
+        job = copy.deepcopy(next((each for each in jobs if each["seed"] == seed), jobs[0]))
+        parameters = copy.deepcopy(origin["parameters"])
+        if "checkpoint" in job["parameters"]:
+            parameters["checkpoint"] = job["parameters"]["checkpoint"]
+        else:
+            parameters.pop("checkpoint", None)
+        job.update(
+            item=_item_id(subject, seed, subject in whole),
+            seed=seed,
+            style=origin.get("style") if isinstance(origin.get("style"), str) else None,
+            prompt=origin["prompt"],
+            negative=origin["negative"],
+            rules=copy.deepcopy(origin["rules"]) if isinstance(origin.get("rules"), list) else [],
+            parameters=parameters,
+        )
+        try:
+            job["models"] = models_needed(fill(work.workflow, job), work.document)
+        except RecipeError as error:
+            answers.append((None, str(error)))
+            continue
+        answers.append((job, None))
+    return answers
 
 
 # Checking

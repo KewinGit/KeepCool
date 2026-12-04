@@ -1677,7 +1677,7 @@ KINDS: dict[str, Kind] = {
                 "estimate": "object",
                 "models": "object",
             },
-            optional={"label": "string", "rules": "array", "changes": "object", "missing": "object", "notes": "array"},
+            optional={"label": "string", "rules": "array", "changes": "object", "missing": "object", "notes": "array", "compare": "object"},
             choices={"kind": ROUND_KINDS},
             object_lists=("jobs", "rules"),
             check=plan_problem,
