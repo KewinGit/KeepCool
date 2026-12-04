@@ -35,6 +35,12 @@ const SHAPES = {
 /** An empty object that inherits nothing: what it is asked for under a name (an item called "constructor", say) is there only if it was put there. */
 export const bare = (from) => Object.assign(Object.create(null), from);
 
+/** Whether an item is a picture drawn again after what draws it changed, shown next to the approved one (not one that was corrected). */
+export const isChange = (item) => {
+  const compare = item && item.before ? own(item.origin, 'compare') : null;  // the same test as votes.compared: an object
+  return Boolean(compare) && typeof compare === 'object' && !Array.isArray(compare);
+};
+
 /** What an object holds under a name of its own, never something every object inherits. */
 export const own = (object, name) => (object && typeof object === 'object' && Object.hasOwn(object, name) ? object[name] : undefined);
 
@@ -154,7 +160,7 @@ export function bySubject(items, words) {
       item.name = item.title || readable(subject);
       const seed = item.origin && item.origin.seed;
       item.variant = item.variant || (seed != null ? words.seed(seed) : list.length > 1 && !item.title ? words.try(position + 1) : '');
-      if (item.before) item.variant = [item.variant, words.corrected].filter(Boolean).join(' · ');
+      if (item.before) item.variant = [item.variant, isChange(item) ? words.afterChange : words.corrected].filter(Boolean).join(' · ');
       item.full = item.variant ? `${item.name} · ${item.variant}` : item.name;
     });
   }

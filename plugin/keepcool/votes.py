@@ -11,6 +11,10 @@ the round itself is not in git and may be cleaned away. An item is:
 with only the fields that say something. The "hypotheses" on the rejects are written later, by Claude,
 and stay apart from what the person said.
 
+The answers of a round that holds pictures drawn again beside approved ones (an origin that says "compare") may also say "change": "kept" or
+"rejected", the one answer about the new combination of model files, workflow and ComfyUI. It is checked here and recorded when the answers are
+collected (review.py, beforeafter.record); the votes file does not repeat it.
+
 Of each reject a small picture is kept next to the votes, unless keepcool.json says "thumbnails": false. Of
 what is almost right, a copy with the marks drawn on it goes into the round, in marked/<id>.png, for who has
 to correct it: "marked" in the vote says where.
@@ -59,6 +63,11 @@ def _refuse_names(document: dict) -> None:
         frames = item.get("frames", [])
         if not isinstance(frames, list) or not all(isinstance(frame, dict) and isinstance(frame.get("file"), str) for frame in frames):
             raise VotesError(f"the item {item['id']!r} has frames that are not a list of files.")
+
+
+def compared(items: "list[dict]") -> "list[dict]":
+    """The items that were drawn again to be shown next to an approved picture: their origin says "compare"."""
+    return [item for item in items if isinstance(item.get("origin"), dict) and isinstance(item["origin"].get("compare"), dict)]
 
 
 def write(project: "str | Path", folder: "str | Path", answers_file: "str | Path | None" = None) -> Path:
@@ -132,6 +141,11 @@ def _checked(answers: dict, document: dict) -> "dict[str, dict]":
         raise VotesError('"items" must be a list of objects.')
     if not isinstance(answers.get("note", ""), str):
         raise VotesError('"note" must be a text.')
+    if "change" in answers:
+        if answers["change"] not in formats.CHANGE_DECISIONS:
+            raise VotesError(f'"change" must be one of {", ".join(formats.CHANGE_DECISIONS)}.')
+        if not compared(document["items"]):
+            raise VotesError('"change" answers the question about redrawn pictures, and this round has none.')
     said: "dict[str, dict]" = {}
     for entry in entries:
         identifier = entry.get("id")

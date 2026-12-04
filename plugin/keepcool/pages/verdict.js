@@ -2,7 +2,7 @@
 
 import { ask, chipRow, h, icon } from './kit.js';
 import { durationsOf, Player, Screen } from './motion.js';
-import { checksOf, correctedPart, noteField, redoneSection } from './page.js';
+import { changeSection, checksOf, correctedPart, noteField, redoneSection } from './page.js';
 import { sequencesOf } from './sequence.js';
 import { soundButton } from './sound.js';
 
@@ -160,6 +160,6 @@ export function buildVerdict(page, main) {
   };
 
   main.append(h('button', { class: 'btn vgo', type: 'button', onclick: allGood }, words.allGood), ...sequencesOf(page),
-    h('div', { class: 'cards' }, items.map(buildCard)), redoneSection(page), ...noteField(page), h('p', { class: 'hint' }, words.noteApprovesNothing));
+    h('div', { class: 'cards' }, items.map(buildCard)), changeSection(page), redoneSection(page), ...noteField(page), h('p', { class: 'hint' }, words.noteApprovesNothing));
   new ResizeObserver(() => { for (const { shown } of cards.values()) shown.layout(); }).observe(main);
 }

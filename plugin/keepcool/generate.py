@@ -355,7 +355,8 @@ def plan(
     found = recipes.describe(root, recipe, subjects, only_missing=not include_approved)
     normal = found["jobs"]
     now, fingerprint_notes = _fingerprinter(root, home, models_folder)
-    proposal, compare_notes = _compare(root, recipe, found["family"], normal, now, version, home) if compare else (None, [])
+    running = _once(lambda: (version, None) if version is not None else _asked_version(home))  # the version of the server is asked at most once for the whole plan
+    proposal, compare_notes = _compare(root, recipe, found["family"], normal, now, running) if compare else (None, [])
     again = proposal["jobs"] if proposal else []
     jobs = [*again, *normal]
     if not jobs:
@@ -386,7 +387,7 @@ def plan(
         "rules": _rules_adding_words(jobs),
         "changes": found["changes"],
         "missing": found["missing"],
-        "notes": [*found["notes"], *compare_notes, *fingerprint_notes, *_pixel_notes(root, jobs, home)],
+        "notes": [*found["notes"], *compare_notes, *_rejected_notes(root, found["family"], jobs, now, running), *fingerprint_notes, *_pixel_notes(root, jobs, home)],
     }
     if again:
         document["compare"] = {"family": found["family"], "changed": proposal["changed"], "pictures": proposal["pictures"], "most": beforeafter.MOST_PER_RUN}
@@ -425,20 +426,39 @@ def _fingerprinter(root: Path, home: "str | Path | None", models_folder: "str | 
     return fingerprints, notes
 
 
-def _compare(root: Path, recipe: str, family: str, taken: "list[dict]", now: "Callable[[list[str]], dict[str, str | None]]", version: "str | None", home: "str | Path | None") -> "tuple[dict | None, list[str]]":
+def _once(function: "Callable[[], Any]") -> "Callable[[], Any]":
+    """function, asked at most once: the same answer comes back the next time."""
+    memo: list = []
+
+    def once() -> Any:
+        if not memo:
+            memo.append(function())
+        return memo[0]
+
+    return once
+
+
+def _compare(root: Path, recipe: str, family: str, taken: "list[dict]", now: "Callable[[list[str]], dict[str, str | None]]", running: "Callable[[], tuple[str | None, str | None]]") -> "tuple[dict | None, list[str]]":
     """The approved pictures to draw again because what draws them changed (beforeafter.propose), or None if nothing did, and the notes.
 
     What cannot be read (the registry, an approved picture) is a note and not a failure: the plan is made without them.
     """
-
-    def running() -> "tuple[str | None, str | None]":
-        return (version, None) if version is not None else _asked_version(home)
-
     try:
         found = beforeafter.propose(root, recipe, family, taken, now, running)
     except (recipes.RecipeError, formats.FormatError, OSError) as error:
         return None, [f"The approved pictures could not be compared with what draws now, so none is drawn again: {error}"]
     return (found if found["jobs"] else None), found["notes"]
+
+
+def _rejected_notes(root: Path, family: str, jobs: "list[dict]", now: "Callable[[list[str]], dict[str, str | None]]", running: "Callable[[], tuple[str | None, str | None]]") -> "list[str]":
+    """The warnings for a combination that a person rejected after it was shown next to the approved pictures (beforeafter.rejected_notes). The plan is made all the same.
+
+    What cannot be read (combinations.json) is a note and not a failure.
+    """
+    try:
+        return beforeafter.rejected_notes(root, family, jobs, now, running)
+    except (formats.FormatError, OSError) as error:
+        return [f"What was decided about earlier changes could not be read, so a rejected combination is not warned of: {error}"]
 
 
 def _asked_version(home: "str | Path | None") -> "tuple[str | None, str | None]":

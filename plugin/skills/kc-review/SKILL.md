@@ -32,6 +32,12 @@ Do this when the person says they have answered, or when the session starts with
 
 Say, in one short paragraph, what was chosen: how many were liked and approved, how many rejected, how many almost right, and the note if there is one. No table, no list of every picture.
 
+If the result has a `"change"` part, the round held pictures that were drawn again with what draws them now (after a model file, the workflow or ComfyUI changed), next to the approved ones, and the page asked once for the whole round: does the new combination hold? The page labels those pairs "before the change" and "after the change". `"answer"` is `"kept"` or `"rejected"`, or null if the person did not answer; `"approved"` is how many of the `"of"` redrawn pictures the person approved. Say what happened in a line:
+- kept: the combination is written in `keepcool/combinations.json`. It is not proposed again, and a later change is compared again with the approved pictures. The pictures drawn again are approved or not like any other, by the choices on each.
+- rejected: the same record, as rejected. It is not proposed again, but every plan that would draw with it says so in a warning and still draws. Nothing is blocked and nothing is undone. If `"approved"` is more than 0, point out the contradiction to the person: they said the combination does not hold and approved pictures drawn with it, and those approvals replace the older approved pictures of their subjects. Ask which of the two they meant, and do not decide it.
+- no answer and `"decided"` is there: the combination was decided in an earlier round that this one was made from (`"decision"`, `"decided"`, `"round"`): say that, nothing more is recorded, and the page did not ask again.
+- no answer and no `"decided"`: nothing is recorded. If `"approved"` is 0, the next plan proposes the same pictures again; if the person approved the redrawn pictures, those approvals already stand in for the older ones, so say that nothing is proposed again for them, and that the combination is still undecided.
+
 ## Corrections: what was almost right
 
 Each item in "corrections" is something the person marked as almost right: a copy of the picture with their marks drawn on it ("marked") and a text if they wrote one. Do these without asking again, and say how many.

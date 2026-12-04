@@ -1,7 +1,7 @@
 /* The large view of an item: its tabs, the buttons to judge it, the frames one by one, and the drawing of
 what is almost right. It opens over the page and goes from one item to the next. */
 
-import { chipRow, h, icon, justLongPressed } from './kit.js';
+import { chipRow, h, icon, isChange, justLongPressed } from './kit.js';
 import { Player, Screen } from './motion.js';
 import { PlaceScreen } from './place.js';
 import { soundButton } from './sound.js';
@@ -130,6 +130,7 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
   function compareView() {
     const { before } = item();
     const asked = before.almost || {};
+    const changed = isChange(item());  // drawn again after a change, and not corrected: the captions say so
     const old = new Screen({ ...item(), file: before.file, frames: before.frames || null });
     const fresh = new Screen(item());
     const players = [[old, before.frames], [fresh, item().frames]].filter(([, frames]) => (frames || []).length > 1)
@@ -138,8 +139,8 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
     const said = [asked.text, ...(asked.reasons || []).map((code) => (page.chips.find((chip) => chip.code === code) || { name: code }).name)].filter(Boolean).join(' · ');
     return {
       element: h('div', { class: 'duo' },
-        h('figure', {}, h('div', { class: 'media' }, old.element, over), h('figcaption', {}, words.before)),
-        h('figure', {}, h('div', { class: 'media' }, fresh.element), h('figcaption', {}, words.after))),
+        h('figure', {}, h('div', { class: 'media' }, old.element, over), h('figcaption', {}, changed ? words.beforeChange : words.before)),
+        h('figure', {}, h('div', { class: 'media' }, fresh.element), h('figcaption', {}, changed ? words.afterChange : words.after))),
       controls: said ? [h('p', { class: 'mut small' }, `${words.asked}: ${said}`)] : [],
       ready: Promise.all([old.ready, fresh.ready]).then(() => { for (const player of players) player.play(); }),
       fit(x, y) {

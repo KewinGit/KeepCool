@@ -2,7 +2,7 @@
 
 import { chipRow, h, icon, longPress } from './kit.js';
 import { Player, Screen } from './motion.js';
-import { checksOf, correctedPart, noteField, redoneSection } from './page.js';
+import { changeSection, checksOf, correctedPart, noteField, redoneSection } from './page.js';
 import { PlaceScreen } from './place.js';
 import { sequencesOf } from './sequence.js';
 import { soundButton } from './sound.js';
@@ -69,7 +69,7 @@ export function buildChoose(page, main) {
     grids.set(subject.subject, grid);
     first.append(h('section', { class: 'subj' }, h('header', {}, h('h2', {}, subject.title), subject.items.length > 1 ? h('small', {}, words.tries(subject.items.length)) : ''), grid));
   }
-  first.append(redoneSection(page), ...noteField(page));
+  first.append(changeSection(page), redoneSection(page), ...noteField(page));
 
   function showReasons(item) {
     hideReasons();

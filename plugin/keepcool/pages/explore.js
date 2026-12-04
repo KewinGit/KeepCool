@@ -2,7 +2,7 @@
 
 import { h, icon, longPress } from './kit.js';
 import { Player, Screen } from './motion.js';
-import { checksOf, noteField, redoneSection } from './page.js';
+import { changeSection, checksOf, noteField, redoneSection } from './page.js';
 import { sequencesOf } from './sequence.js';
 import { playInARow, Sound, soundWave } from './sound.js';
 
@@ -97,7 +97,7 @@ export function buildExplore(page, main) {
       sounds.length ? h('div', { class: 'sgrid' }, sounds.map((sound) => soundCard(sound.item, sound))) : '',
       pictures.length ? h('div', { class: 'grid' }, pictures.map((item) => pictureTile(item, pictures))) : ''));
   }
-  main.append(...[redoneSection(page), ...noteField(page)].filter(Boolean));
+  main.append(...[changeSection(page), redoneSection(page), ...noteField(page)].filter(Boolean));
 
   page.refresh = () => {
     for (const paint of painters) paint();

@@ -1,7 +1,7 @@
 /* What every round page is made of: the head, the bar at the bottom, the note, the pictures redone before
 showing, the choices with their draft, and what was sent once it is sent. */
 
-import { ask, bare, bySubject, h, icon, reasonChips } from './kit.js';
+import { ask, bare, bySubject, h, icon, isChange, reasonChips } from './kit.js';
 import { Screen } from './motion.js';
 import { languageOf, textsFor } from './texts.js';
 import { readState, Sync } from './sync.js';
@@ -12,7 +12,10 @@ import { buildVerdict } from './verdict.js';
 
 const BUILDERS = { choose: buildChoose, explore: buildExplore, verdict: buildVerdict };
 
-const EMPTY = { choices: {}, approved: {}, reasons: {}, marks: {}, flags: {}, notes: {}, note: '', step: 1 };
+const EMPTY = { choices: {}, approved: {}, reasons: {}, marks: {}, flags: {}, notes: {}, note: '', step: 1, change: '' };
+
+/** What can be said of a change: the combination that drew the pictures shown beside the approved ones holds or not. */
+const CHANGE_ANSWERS = ['kept', 'rejected'];
 
 /** What is kept by the id of an item. They inherit nothing, so that an item called "constructor" is not found in them before it is put there. */
 const BY_ITEM = ['choices', 'approved', 'reasons', 'marks', 'flags', 'notes'];
@@ -28,6 +31,7 @@ class Choices {
     Object.assign(this, JSON.parse(JSON.stringify(EMPTY)));
     for (const name of Object.keys(EMPTY)) if (draft && draft[name] !== undefined) this[name] = draft[name];
     for (const name of BY_ITEM) this[name] = bare(this[name]);
+    if (!CHANGE_ANSWERS.includes(this.change)) this.change = '';
   }
 
   asDraft() {
@@ -68,6 +72,11 @@ class Choices {
     this.onChange();
   }
 
+  setChange(value) {
+    this.change = CHANGE_ANSWERS.includes(value) && this.change !== value ? value : '';
+    this.onChange();
+  }
+
   clear() {
     this.load(null);
     this.onChange();
@@ -92,6 +101,7 @@ function answersOf(page) {
   }
   const answers = { round: page.data.round.round, kind: page.data.round.kind, items: entries };
   if (choices.note.trim()) answers.note = choices.note.trim();
+  if (choices.change && !page.data.decided && items.some(isChange)) answers.change = choices.change;
   return answers;
 }
 
@@ -140,6 +150,35 @@ export function redoneSection(page) {
     })));
 }
 
+/** Once for the round, if it holds pictures drawn again next to approved ones: does the new combination (model files, workflow, ComfyUI) hold? */
+export function changeSection(page) {
+  const { words, choices } = page;
+  const shown = page.items.filter(isChange);
+  if (!shown.length) return '';
+  const parts = [...new Set(shown.flatMap((item) => item.origin.compare.changed || []))].map((part) => (words.changeParts || {})[part]).filter(Boolean);
+  const { decided } = page.data;  // decided in an earlier round (this one was made from it): the pairs show, the question is not asked again
+  if (decided) {
+    return h('section', { class: 'chg decided', 'aria-label': words.changeAsk },
+      h('h2', {}, words.changeAsk), h('p', {}, words.changeDecided(decided.decision, decided.round, decided.decided.slice(0, 10))));
+  }
+  const buttons = new Map();
+  const paint = () => {
+    for (const [value, button] of buttons) button.setAttribute('aria-pressed', String(choices.change === value));
+    why.textContent = choices.change === 'kept' ? words.changeKeptWhy : choices.change === 'rejected' ? words.changeRejectedWhy : '';
+  };
+  const answer = (value, label) => {
+    const button = h('button', { class: 'btn', type: 'button', 'aria-pressed': 'false', onclick: () => { choices.setChange(value); paint(); } }, label);
+    buttons.set(value, button);
+    return button;
+  };
+  const why = h('p', { class: 'mut small', role: 'status' });
+  const section = h('section', { class: 'chg', 'aria-label': words.changeAsk },
+    h('h2', {}, words.changeAsk), h('p', {}, words.changeLead(parts)),
+    h('div', { class: 'row' }, answer('kept', words.changeYes), answer('rejected', words.changeNo)), why);
+  paint();
+  return section;
+}
+
 export function noteField(page) {
   const { words, choices } = page;
   const field = h('textarea', { id: 'note', placeholder: words.noteHint, oninput: () => { choices.note = field.value; page.saved(); } });
@@ -147,12 +186,13 @@ export function noteField(page) {
   return [h('label', { class: 'fl', for: 'note' }, words.note), field];
 }
 
-/** For what was corrected: what had been asked, and the way to see it before and after. */
+/** For what was corrected, or drawn again after a change: what had been asked, or what the pair is, and the way to see it before and after. */
 export function correctedPart(page, item, items) {
   if (!item.before) return '';
   const asked = (item.before.almost || {}).text;
+  const said = isChange(item) ? page.words.changeLine : asked ? `${page.words.asked}: ${asked}` : '';
   return h('button', { class: 'cmp', type: 'button', onclick: () => page.big(item, { items, tab: 'compare' }) }, icon('pencil'),
-    h('span', {}, h('b', {}, page.words.compare), asked ? `${page.words.asked}: ${asked}` : ''));
+    h('span', {}, h('b', {}, page.words.compare), said));
 }
 
 /** The automatic checks that did not pass on an item. */
@@ -203,10 +243,12 @@ function sentView(page, state, here) {
         h('div', {}, h('b', {}, item.full), said.map((line) => h('span', { class: 'mut' }, line))));
     }))));
   const note = answers.note ? [h('h2', { class: 'fl' }, words.note), h('p', { class: 'quote' }, answers.note)] : [];
+  const change = answers.change === 'kept' ? words.changeSentKept : answers.change === 'rejected' ? words.changeSentRejected : '';
   return h('div', { class: 'page' },
     h('header', {}, h('p', { class: 'kline' }, ['KeepCool', page.data.project, page.data.round.round].filter(Boolean).join(' · ')), h('h1', {}, page.data.title)),
     h('div', { class: 'sentbanner', role: 'status' }, h('b', {}, words.sentTitle + '.'), ' ', here ? words.sentLead : words.sentOther),
-    sections.length ? sections : h('p', { class: 'empty' }, note.length ? words.noChoices : words.nothingSent), note);
+    change ? h('p', { class: 'sentchange' }, h('b', {}, change)) : '',
+    sections.length ? sections : h('p', { class: 'empty' }, note.length || change ? words.noChoices : words.nothingSent), note);
 }
 
 function messageView(title, lead, words) {

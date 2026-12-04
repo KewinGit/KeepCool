@@ -74,6 +74,14 @@ def build(
     for name, value in (("places", places), ("checks", checks), ("redone", redone)):
         if value:
             view[name] = value
+    from . import beforeafter  # here, not at the top: beforeafter reaches pixel and trust, which use this module
+
+    try:  # pictures drawn again beside approved ones, whose combination a person decided already: the page shows the pairs and does not ask again
+        decided = beforeafter.decided_for_items(project, document.get("family"), document["items"])
+    except (formats.FormatError, OSError):
+        decided = None
+    if decided:
+        view["decided"] = decided
     for asset in sorted(ASSETS.iterdir()):
         if asset.is_file():
             inside.copy(project, asset, folder / asset.name)

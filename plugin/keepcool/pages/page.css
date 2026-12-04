@@ -157,6 +157,16 @@ html{scroll-padding-bottom:120px} /* a picture that Tab reaches is not left unde
 .cmp svg{flex:none;color:var(--almost)}
 .cmp span{min-width:0}
 .cmp b{display:block}
+.chg{margin:18px 0 8px;padding:12px 14px;border:1.5px solid var(--almost);border-radius:8px}
+.chg h2{margin:0 0 6px;font-size:18px}
+.chg p{margin:0 0 8px;overflow-wrap:anywhere}
+.chg .row{display:flex;flex-wrap:wrap;gap:8px}
+.chg .row .btn{flex:1 1 160px}
+.chg .btn[aria-pressed=true]{color:var(--on);border-color:transparent}
+.chg .btn[aria-pressed=true]:first-child{background:var(--ok)}
+.chg .btn[aria-pressed=true]:last-child{background:var(--no)}
+.sentchange{margin:10px 0}
+.chg.decided{border-color:var(--mut)}
 /* verdict */
 .cards{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start}
 @media(min-width:760px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}

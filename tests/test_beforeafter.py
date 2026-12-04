@@ -327,6 +327,7 @@ class Again(Case):
     def test_what_is_decided_is_asked_in_one_place(self) -> None:
         self.approved_set()
         self.change_the_checkpoint()
+        formats.write(self.project / "keepcool" / "combinations.json", "combinations", {"decisions": [{"family": "potions", "combination": {"models": {"alpha.safetensors": None}, "workflow": "0" * 64}, "decision": "kept", "decided": "2026-02-01T09:30:00Z", "round": "potions-01"}]})
         with mock.patch.object(beforeafter, "is_decided", return_value=True) as asked:
             self.assertNotIn("compare", self.plan())
         self.assertTrue(asked.called)

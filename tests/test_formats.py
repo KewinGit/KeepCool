@@ -137,6 +137,7 @@ SAMPLES = {
         "reasons": ["dull glass"],
         "places": {"red-potion-1": {"file": "places/red-potion-1.png"}},
         "checks": {"red-potion-1": [{"text": "two objects"}]},
+        "decided": {"decision": "kept", "decided": "2026-01-31T09:30:00Z", "round": "potions-01"},
         "redone": [{"subject": "red-potion", "file": "images/old.png", "why": "two objects"}],
     },
     "votes": {
@@ -314,6 +315,17 @@ SAMPLES = {
             {"number": 1, "action": "run", "state": "done", "items": [{"item": "red-potion-1", "state": "done", "file": "pass-1/a.png", "seed": 1, "job": "j1"}], "jobs": [{"item": "red-potion-1", "seed": 1}], "round": "potions-01", "started": "2026-01-31T09:31:00Z", "finished": "2026-01-31T09:32:00Z", "label": "first try"}
         ],
         "runner": {"pid": 4242, "began": "133800000000000000", "token": "abc"},
+    },
+    "combinations": {
+        "decisions": [
+            {
+                "family": "potions",
+                "combination": {"models": {"alpha.safetensors": "a" * 64, "style.safetensors": None}, "workflow": "b" * 64, "comfyui": "0.4.2"},
+                "decision": "kept",
+                "decided": "2026-01-31T09:30:00Z",
+                "round": "potions-02",
+            }
+        ]
     },
     "pixelenv": {"python": "3.12.4", "pillow": "12.3.0", "numpy": "2.2.6", "made": "2026-01-31T09:30:00Z", "requirements": "0" * 64},
     "pixelmade": {"files": {"red-potion-1.png": "a" * 64, "walk/001.png": "b" * 64}},

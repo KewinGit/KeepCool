@@ -33,7 +33,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import checks, formats, inside, locks, pages, pageserver, rounds, scenes, trust, votes
+from . import beforeafter, checks, formats, inside, locks, pages, pageserver, rounds, scenes, trust, votes
 from .votes import VotesError
 
 #: How long open_page waits for the server to say where the page is, before it gives up and stops it.
@@ -333,7 +333,15 @@ def _collect_one(project: Path, document: dict) -> dict:
         earlier = formats.read(target, "votes").get("sent")
         if earlier != received["sent"]:
             raise ReviewError(f"its votes are there already, from answers sent at {earlier}, and these were sent at {received['sent']}: nothing was changed.") from None
-    return _told(project, document, formats.read(target, "votes"))
+    voted = formats.read(target, "votes")
+    told = _told(project, document, voted)
+    if votes.compared(voted["items"]):  # pictures drawn again beside approved ones: the person was asked whether the new combination holds
+        answer = received["answers"].get("change")
+        again = [item for item in votes.compared(voted["items"]) if item.get("approved")]
+        told["change"] = {"answer": answer, "recorded": len(beforeafter.record(project, voted, answer, received["sent"])) if answer else 0, "approved": len(again), "of": len(votes.compared(voted["items"]))}
+        if not answer:  # the combination may have been decided in an earlier round that this one was made from
+            told["change"]["decided"] = beforeafter.decided_for_items(project, voted.get("family"), voted["items"])
+    return told
 
 
 def _told(project: Path, document: dict, voted: dict) -> dict:

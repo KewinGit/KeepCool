@@ -600,6 +600,35 @@ def registry_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+#: What a person decided about a combination that changed (keepcool/combinations.json).
+CHANGE_DECISIONS = ("kept", "rejected")
+
+
+def combinations_problem(document: dict) -> "str | None":
+    """Each decision names the family, the combination it is about (the fingerprints of the model files, the workflow, the version of ComfyUI), what was decided, when, and in which round."""
+    problems = []
+    for position, decision in enumerate(document["decisions"]):
+        found = [f'field "{name}" is missing or is not a text' for name in ("family", "round") if not _has_text(decision.get(name))]
+        if decision.get("decision") not in CHANGE_DECISIONS:
+            found.append(f'field "decision" must be one of {", ".join(CHANGE_DECISIONS)}, found {_show(decision.get("decision"))}')
+        if not _is_timestamp(decision.get("decided")):
+            found.append(f'field "decided" must be {_spell_type("timestamp")}, found {_show(decision.get("decided"))}')
+        combination = decision.get("combination")
+        if not isinstance(combination, dict):
+            found.append(f'field "combination" must be an object, found {_spell(combination)}')
+        else:
+            models = combination.get("models")
+            if not isinstance(models, dict) or not all(_has_text(name) and (sha is None or _has_text(sha)) for name, sha in models.items()):
+                found.append('"combination" needs "models": an object of model file names, each with its fingerprint or null')
+            if not _has_text(combination.get("workflow")):
+                found.append('"combination" needs "workflow": the SHA-256 of the workflow, as a text')
+            if "comfyui" in combination and not _has_text(combination["comfyui"]):
+                found.append('"comfyui" of "combination" must be a text')
+        if found:
+            problems.append(f"decision {position}: " + "; ".join(found))
+    return "; ".join(problems) or None
+
+
 def _remote_models_problem(document: dict) -> "str | None":
     """Each model is a text of the form folder/file; none twice."""
     seen: "set[str]" = set()
@@ -1709,7 +1738,7 @@ KINDS: dict[str, Kind] = {
             "view",
             1,
             required={"title": "string", "project": "string", "language": "string", "round": "object"},
-            optional={"lead": "string", "reasons": "array", "places": "object", "checks": "object", "redone": "array"},
+            optional={"lead": "string", "reasons": "array", "places": "object", "checks": "object", "redone": "array", "decided": "object"},
             object_lists=("redone",),
         ),
         # keepcool/votes/<round>.json in the project: what the person chose, and the unconfirmed hypotheses on the rejects.
@@ -1747,6 +1776,9 @@ KINDS: dict[str, Kind] = {
         Kind("registry", 1, required={"approved": "array"}, object_lists=("approved",), check=registry_problem),
         # <family>.json in the folder the project exports to: the sheet picture of a family of approved animations, and where each frame and signal is in it.
         Kind("sheet", 1, required={"image": "string", "cell": "array", "columns": "integer", "origin": "array", "animations": "object"}, check=sheet_problem),
+        # keepcool/combinations.json in the project: what a person decided about each combination that changed (model files, workflow, version of
+        # ComfyUI) once the pictures it drew were shown next to the approved ones: kept or rejected, when, and in which round.
+        Kind("combinations", 1, required={"decisions": "array"}, object_lists=("decisions",), check=combinations_problem),
         # pages/<id>.json in the user's .keepcool folder: one file per open page, rewritten whole at every change of
         # state, so that another tool can list the pages and show them elsewhere.
         Kind(
