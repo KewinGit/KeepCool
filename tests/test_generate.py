@@ -528,7 +528,7 @@ class PixelArt(Case):
         for item in self.round("potions-01")["items"]:
             self.assertEqual((folder / item["file"]).read_bytes(), GREEN_PNG)
             self.assertNotEqual((folder / item["large"]).read_bytes(), GREEN_PNG)
-            self.assertEqual(item["origin"]["pixel"], {"method": "dominant", "steps": ["reduce"], "settings": pixel.settings_digest(self.ON, "potions"), "numbers": {"reduce": {"did": True}}})
+            self.assertEqual(item["origin"]["pixel"], {"method": "dominant", "steps": ["reduce"], "settings": pixel.settings_digest(self.ON, "potions"), "numbers": {"reduce": {"did": True}}, "used": self.ON})
         pass_folder = self.project / "keepcool" / "generated" / made["id"] / "pass-1"
         self.assertEqual(len(list((pass_folder / "small").glob("*.png"))), 4)
         self.assertEqual(len(list(pass_folder.glob("*.png"))), 4)  # the drawn ones are where they were

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from keepcool import beforeafter, formats, generate, models, recipes, rounds
+from keepcool import beforeafter, formats, generate, models, recipes, rounds, server
 from keepcool.generate import GenerateError
 
 from .pictures_for_tests import BLUE, RED, png
@@ -55,6 +55,16 @@ class Folder(unittest.TestCase):
         (self.models / "checkpoints" / "alpha.safetensors").write_bytes(b"another one")
         self.assertEqual(self.fingerprints("alpha.safetensors"), {"alpha.safetensors": sha(b"another one")})
 
+    def test_a_model_with_a_folder_in_its_name_is_remembered_whichever_way_it_is_written(self) -> None:
+        (self.models / "checkpoints" / "sdxl").mkdir()
+        (self.models / "checkpoints" / "sdxl" / "x.safetensors").write_bytes(b"in a folder")
+        for name in ("sdxl/x.safetensors", "sdxl\\x.safetensors"):
+            self.assertEqual(self.fingerprints(name), {name: sha(b"in a folder")})
+            with mock.patch.object(models, "_fingerprint", side_effect=AssertionError("read again")):
+                self.assertEqual(self.fingerprints("sdxl/x.safetensors", name), {"sdxl/x.safetensors": sha(b"in a folder"), name: sha(b"in a folder")})
+        (self.models / "checkpoints" / "sdxl" / "x.safetensors").write_bytes(b"changed in its folder")
+        self.assertEqual(self.fingerprints("SDXL\\x.safetensors" if False else "sdxl\\x.safetensors"), {"sdxl\\x.safetensors": sha(b"changed in its folder")})
+
     def test_a_model_that_keepcool_json_lists_uses_the_fingerprint_that_the_report_remembered(self) -> None:
         formats.write(self.project / "keepcool" / "keepcool.json", "config", {"models": [{"file": "alpha.safetensors", "folder": "checkpoints", "sha256": sha(b"alpha"), "bytes": 5}]})
         models.report(self.project, home=self.home, models_folder=self.models)
@@ -84,13 +94,15 @@ class Case(GenerateCase):
     def approve(self, round_name: str, item_id: str, **origin: object) -> dict:
         """Puts a picture of a round in the registry, as approving it does (by hand: what is under test is what comes after)."""
         item = self.items(round_name)[item_id]
-        target = self.project / "keepcool" / "approved" / "potions" / item_id
+        again = sum(1 for each in self.approved if each["item"] == item_id)  # the same item approved again, from a round that drew it again
+        folder_name = item_id if not again else f"{item_id}-{again + 1}"
+        target = self.project / "keepcool" / "approved" / "potions" / folder_name
         target.mkdir(parents=True)
         files = {}
         for name in ("file", "large"):  # every approved picture has its large one, which is the same picture here
             shutil.copyfile(self.folder_of(round_name) / item["file"], target / f"{name}.png")
-            files[name] = f"keepcool/approved/potions/{item_id}/{name}.png"
-        entry = {"id": f"potions/{item_id}", "family": "potions", "subject": item["subject"], "type": "image", "round": round_name, "item": item_id, "files": files,
+            files[name] = f"keepcool/approved/potions/{folder_name}/{name}.png"
+        entry = {"id": f"potions/{folder_name}", "family": "potions", "subject": item["subject"], "type": "image", "round": round_name, "item": item_id, "files": files,
                  "origin": {**item["origin"], **origin}, "approved": f"2026-02-{len(self.approved) + 1:02d}T09:30:00Z", "product": None}
         self.approved.append(entry)
         formats.write(self.project / "keepcool" / "registry.json", "registry", {"approved": self.approved})
@@ -186,10 +198,29 @@ class Recognising(Case):
 
     def test_a_server_that_is_not_running_says_nothing_of_its_version_and_the_plan_says_so(self) -> None:
         self.approved_set()
-        with mock.patch.object(generate, "_running_server", return_value=None):
+        with mock.patch.object(generate.server, "ensure", side_effect=server.ServerError("ComfyUI is not running at http://127.0.0.1:8188.")):
             made = self.plan()
         self.assertNotIn("compare", made)
-        self.assertTrue(any("version" in note for note in made["notes"]), made["notes"])
+        self.assertTrue(any("version of ComfyUI could not be asked" in note and "is not running" in note for note in made["notes"]), made["notes"])
+
+    def test_something_that_is_not_comfyui_on_the_port_is_not_told_as_a_server_that_is_not_running(self) -> None:
+        self.approved_set()
+        other = server.ServerError("Something answers at http://127.0.0.1:8188, but it is not ComfyUI (404). Another program uses this port.")
+        with mock.patch.object(generate.server, "ensure", side_effect=other):
+            made = self.plan()
+        note = next(note for note in made["notes"] if "version" in note)
+        self.assertIn("could not be asked", note)
+        self.assertIn("not ComfyUI", note)
+        self.assertNotIn("is not running", note)
+
+    def test_a_style_that_is_not_a_text_in_an_origin_does_not_break_the_plan(self) -> None:
+        self.approved_set()
+        self.approved[3]["origin"]["style"] = ["flat"]
+        self.approved[2]["origin"]["style"] = None
+        self.save_registry()
+        self.change_the_checkpoint()
+        made = self.plan()
+        self.assertEqual([each["item"] for each in made["compare"]["pictures"]], ["red-potion-2"])
 
     def test_an_approval_from_before_the_fingerprints_is_the_baseline(self) -> None:
         self.approved_set()
@@ -247,15 +278,167 @@ class Recognising(Case):
         self.approved_set()
         self.change_the_checkpoint()
         made = self.plan(subjects=["red potion"], include_approved=True)
-        self.assertEqual([job["item"] for job in made["jobs"]], ["blue-potion-2", "blue-potion-1", "red-potion-1", "red-potion-2"])
-        self.assertEqual([job.get("compare") is not None for job in made["jobs"]], [True, True, False, False])
+        self.assertEqual([job["item"] for job in made["jobs"]], ["blue-potion-2", "red-potion-1", "red-potion-2"])
+        self.assertEqual([job.get("compare") is not None for job in made["jobs"]], [True, False, False])
 
     def test_a_subject_that_the_recipe_has_not_any_more_is_not_drawn_again(self) -> None:
         self.approved_set()
         self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}, {"name": "green potion", "prompt": "a green potion"}])
         self.change_the_checkpoint()
         made = self.plan()
-        self.assertEqual({each["item"] for each in made["compare"]["pictures"]}, {"red-potion-1", "red-potion-2"})
+        self.assertEqual({each["item"] for each in made["compare"]["pictures"]}, {"red-potion-2"})
+
+
+class Again(Case):
+    """What was approved and drawn again is not drawn again for ever."""
+
+    def drawn_and_approved_again(self) -> dict:
+        self.approved_set()
+        self.change_the_checkpoint()
+        made = self.plan()
+        result = self.run_it(made)
+        for item_id in made["compare"]["pictures"]:
+            self.approve(result["round"], item_id["item"])
+        return result
+
+    def test_the_pictures_that_were_drawn_again_and_approved_are_not_drawn_again_on_the_next_plan(self) -> None:
+        self.drawn_and_approved_again()
+        made = self.plan()
+        self.assertNotIn("compare", made)
+        self.assertEqual(made["subjects"], ["green potion"])
+
+    def test_only_the_latest_approval_of_a_subject_is_looked_at_though_it_does_not_say_what_it_was_drawn_beside(self) -> None:
+        self.drawn_and_approved_again()
+        for entry in self.approved[4:]:
+            entry["origin"].pop("compare")
+        self.save_registry()
+        self.assertNotIn("compare", self.plan())
+
+    def test_an_older_approval_is_superseded_by_a_later_one_of_its_subject_or_one_that_names_it(self) -> None:
+        entries = [
+            {"id": "a1", "subject": "x", "origin": {}},
+            {"id": "a2", "subject": "x", "origin": {}},
+            {"id": "b", "subject": "y", "origin": {}},
+            {"id": "c", "subject": "z", "origin": {"compare": {"entry": "b"}}},
+            {"id": "d", "subject": "w"},
+        ]
+        self.assertEqual(beforeafter._superseded(entries), {"a1", "b"})
+
+    def test_what_is_decided_is_asked_in_one_place(self) -> None:
+        self.approved_set()
+        self.change_the_checkpoint()
+        with mock.patch.object(beforeafter, "is_decided", return_value=True) as asked:
+            self.assertNotIn("compare", self.plan())
+        self.assertTrue(asked.called)
+        self.assertFalse(beforeafter.is_decided(self.project, "potions", self.approved[0], {"models": []}))
+
+
+class Stale(Case):
+    def test_a_model_file_that_changed_after_the_plan_makes_the_plan_stale_and_says_which(self) -> None:
+        made = self.plan()
+        self.checkpoint.write_bytes(b"alpha, overwritten after the plan")
+        self.refused(lambda: self.run_it(made), "alpha.safetensors", "not the one that the plan was made with", "new plan")
+        self.assertEqual(self.fake.asked_for(), [])
+
+    def test_a_model_file_that_is_as_it_was_is_drawn_with_and_said(self) -> None:
+        made = self.plan()
+        result = self.run_it(made)
+        self.assertEqual(next(iter(self.items(result["round"]).values()))["origin"]["fingerprints"], {"alpha.safetensors": sha(b"alpha, the first")})
+
+    def test_an_approved_file_that_changed_at_the_same_place_makes_the_plan_stale(self) -> None:
+        self.approved_set()
+        self.change_the_checkpoint()
+        made = self.plan()
+        (self.project / self.approved[3]["files"]["file"]).write_bytes(png(BLUE))
+        self.refused(lambda: self.run_it(made), "not what would be drawn now")
+
+    def test_an_approved_file_that_changes_while_it_is_copied_is_not_shown(self) -> None:
+        self.approved_set()
+        self.change_the_checkpoint()
+        made = self.plan()
+        job = formats.read(made["path"], "plan")["jobs"][0]
+        (self.project / job["compare"]["file"]).write_bytes(png(BLUE))
+        self.refused(lambda: generate._approved_beside(self.project, self.project / "keepcool" / "generated" / "x", job), "another file")
+
+
+class PixelSteps(Case):
+    OLD = {"size": {"height": 2}, "steps": {"reduce": {"method": "dominant"}}}
+    NEW = {"size": {"height": 4}, "steps": {"reduce": {"method": "dominant"}}}
+
+    def style(self, settings: dict) -> None:
+        self.put("styles", "flat", {"prompt": "flat colours", "negative": "photo", "pixel": settings}, "style")
+
+    def jobs(self, made: dict) -> "dict[str, dict]":
+        return {job["item"]: job for job in formats.read(made["path"], "plan")["jobs"]}
+
+    def test_a_picture_drawn_again_is_made_small_as_the_approved_one_was_though_the_style_says_other_steps_now(self) -> None:
+        self.approved_set()
+        for entry in self.approved:
+            entry["origin"]["pixel"] = {"method": "dominant", "steps": ["reduce"], "settings": "x", "used": self.OLD}
+        self.save_registry()
+        self.style(self.NEW)
+        self.change_the_checkpoint()
+        made = self.plan()
+        jobs = self.jobs(made)
+        self.assertEqual(jobs["blue-potion-2"]["pixel_settings"], self.OLD)
+        self.assertNotIn("pixel_settings", jobs["green-potion-1"])
+        self.assertEqual(generate._pixel_of(self.project, jobs["blue-potion-2"]), self.OLD)
+        self.assertEqual(generate._pixel_of(self.project, jobs["green-potion-1"]), self.NEW)
+
+    def test_a_picture_that_was_not_made_small_is_not_made_small_now(self) -> None:
+        self.approved_set()
+        self.style(self.NEW)
+        self.change_the_checkpoint()
+        jobs = self.jobs(self.plan())
+        self.assertEqual(jobs["blue-potion-2"]["pixel_settings"], {})
+        self.assertEqual(generate._pixel_of(self.project, jobs["blue-potion-2"]), {})
+
+    def test_settings_that_cannot_be_had_again_are_told_in_the_plan_and_the_picture_is_not_drawn_again(self) -> None:
+        self.approved_set()
+        self.style(self.OLD)
+        for entry in self.approved:
+            entry["origin"]["pixel"] = {"method": "dominant", "steps": ["reduce"], "settings": "a fingerprint of settings that are gone"}
+        self.save_registry()
+        self.change_the_checkpoint()
+        made = self.plan()
+        self.assertNotIn("compare", made)
+        self.assertTrue(any("pixel art settings" in note and "blue-potion-2" in note for note in made["notes"]), made["notes"])
+
+    def test_settings_that_are_the_same_as_the_fingerprint_says_are_used_as_they_are(self) -> None:
+        from keepcool import pixel
+
+        self.approved_set()
+        self.style(self.OLD)
+        for entry in self.approved:
+            entry["origin"]["pixel"] = {"method": "dominant", "steps": ["reduce"], "settings": pixel.settings_digest(self.OLD, "potions")}
+        self.save_registry()
+        self.change_the_checkpoint()
+        made = self.plan()
+        self.assertEqual(len(made["compare"]["pictures"]), 2)
+        self.assertNotIn("pixel_settings", self.jobs(made)["blue-potion-2"])
+
+
+class ManyStyles(Case):
+    def drawn_and_approved(self, subjects: "list[dict]", seeds: "list[int]") -> None:
+        for name in {subject["style"] for subject in subjects}:
+            self.put("styles", name, {"prompt": f"style {name}", "negative": "photo"}, "style")
+        self.recipe(subjects=subjects, seeds=seeds)
+        result = self.run_it(self.plan())
+        self.assertFalse(result["stopped"], result)
+        for item_id in self.items(result["round"]):
+            self.approve(result["round"], item_id)
+        self.change_the_checkpoint()
+
+    def test_one_picture_for_each_style_when_there_is_more_than_one(self) -> None:
+        self.drawn_and_approved([{"name": f"{name}{number}", "prompt": f"a {name}", "style": name} for name in ("flat", "round") for number in (1, 2)], [1, 2])
+        made = self.plan()
+        self.assertEqual(sorted(each["style"] for each in made["compare"]["pictures"]), ["flat", "round"])
+        self.assertEqual(made["images"], 2)
+
+    def test_never_more_than_eight_in_a_run(self) -> None:
+        self.drawn_and_approved([{"name": f"potion{number}", "prompt": "a potion", "style": f"style{number}"} for number in range(10)], [1])
+        made = self.plan()
+        self.assertEqual((len(made["compare"]["pictures"]), made["images"], made["at_most"]), (8, 8, 24))
 
 
 class Choosing(unittest.TestCase):

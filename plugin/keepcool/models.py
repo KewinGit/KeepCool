@@ -334,25 +334,28 @@ def _plain_name(name: Any) -> bool:
     return ".." not in re.split(r"[\\/]", name)
 
 
-def _place_of(name: str, declared: "dict[str, _Model]", folder: Path) -> "tuple[Path, str] | None":
-    """Where the model file of this name is, and the folder (inside the models folder) it is counted in; None if it is nowhere.
+def _place_of(name: str, declared: "dict[str, _Model]", folder: Path) -> "tuple[Path, str, str] | None":
+    """Where the model file of this name is, the folder (inside the models folder) it is counted in and its own name; None if it is nowhere.
+
+    A name with a folder in it (sdxl/x.safetensors, or SDXL\\x.safetensors as ComfyUI names it on Windows) is counted in the folder with that part added.
 
     A model that keepcool.json lists is where that says. Any other (a LoRA that the workflow loads, say) is the first of the folders
     of the models folder that has a file of that name, in alphabetical order.
     """
     model = declared.get(name)
     if model is not None and model.file is not None and model.folder is not None:
-        return model.place(folder), model.folder
+        return model.place(folder), model.folder, model.file
     if not _plain_name(name):
         return None
+    parts = name.replace("\\", "/").split("/")
     try:
         tops = sorted(each for each in folder.iterdir() if each.is_dir())
     except OSError:
         return None
     for top in tops:
-        place = top / name
+        place = top.joinpath(*parts)
         if place.is_file():
-            return place, top.name
+            return place, "/".join([top.name, *parts[:-1]]), parts[-1]
     return None
 
 
@@ -377,15 +380,15 @@ def fingerprints(project: "str | Path", names: "list[str]", *, home: "str | Path
         if where is None or not where[0].is_file():
             found[name] = None
             continue
-        place, kept_in = where
+        place, kept_in, own = where
         stat = place.stat()
-        before = known.get(_norm(f"{kept_in}/{name}"))
+        before = known.get(_norm(f"{kept_in}/{own}"))
         if before is not None and before["bytes"] == stat.st_size and before["mtime_ns"] == stat.st_mtime_ns:
             found[name] = before["sha256"]
             continue
         found[name] = _fingerprint(place, name)
-        if not formats.name_problem(name) and not formats.model_folder_problem(kept_in):  # what the memory cannot hold (a name with a folder in it) is computed again next time
-            remembered.append({"file": name, "folder": kept_in, "sha256": found[name], "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+        if not formats.name_problem(own) and not formats.model_folder_problem(kept_in):  # what the memory cannot hold is computed again next time
+            remembered.append({"file": own, "folder": kept_in, "sha256": found[name], "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns})
     _remember(home, remembered)
     return found
 

@@ -15,6 +15,8 @@ What it guarantees:
   version counts as the same. A fingerprint or a version that is not known now says nothing either.
 - Two pictures of each family are chosen, the latest approved, of different subjects when there are enough; one picture for each style
   when the pictures that changed have more than one style. Never more than MOST_PER_RUN in a run.
+- Only the latest approval of a subject is looked at, and one that a later approval says it was drawn again beside is not: the registry
+  keeps old approvals, and a change that was drawn again and approved is not proposed again (is_decided is where a recorded verdict will be asked).
 - A picture is drawn again with the seed, the words, the parameters and the style of its origin, and with what is current for the rest
   (recipes.again_jobs says exactly what), so that what differs is what changed.
 
@@ -23,10 +25,12 @@ Standard library only.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 from pathlib import Path
 from typing import Any, Callable
 
-from . import formats, inside, recipes, rounds
+from . import formats, inside, pixel, recipes, rounds
 
 #: How many pictures are drawn again for one family, and in one run, at the most.
 PER_FAMILY = 2
@@ -49,6 +53,8 @@ def _usable(root: Path, entry: dict, recipe: str) -> "dict | None":
         return None
     if not isinstance(origin.get("subject"), str) or type(origin.get("seed")) is not int:
         return None
+    if "style" in origin and not isinstance(origin["style"], str):
+        return None
     for name in ("file", "large"):
         if name in files:
             try:
@@ -70,12 +76,65 @@ def _approved(root: Path, family: str) -> "list[dict]":
     return sorted(wanted, key=lambda entry: str(entry.get("approved", "")))
 
 
-def _link(entry: dict) -> dict:
-    """What a redone picture says of the approved one it is shown next to: the files are those of the registry, from the folder of the project."""
+def _link(root: Path, entry: dict) -> dict:
+    """What a redone picture says of the approved one it is shown next to: the files are those of the registry, from the folder of the project,
+    with the SHA-256 of each, so that a file that was changed at the same place is not shown as the picture that was approved."""
     found = {"entry": entry["id"], "round": entry["round"], "item": entry["item"], "file": entry["files"]["file"]}
     if isinstance(entry["files"].get("large"), str):
         found["large"] = entry["files"]["large"]
+    for name in ("file", "large"):
+        if name in found:
+            found[f"{name}_sha256"] = hashlib.sha256((root / found[name]).read_bytes()).hexdigest()
     return found
+
+
+def is_decided(project: "str | Path", family: str, entry: dict, changes: dict) -> bool:
+    """Whether a person already said what they think of this change for this approved picture, so that it is not proposed again.
+
+    Nothing records that yet (what the verdict of a before-and-after decides, and how a kept or rejected combination is written down and
+    recalled, is for the task of the verdict), so the answer is always "not decided". It is the one place that record will be asked.
+    """
+    return False
+
+
+def _superseded(entries: "list[dict]") -> "set[str]":
+    """The ids of the approved pictures that a later approval stands in for: any of the same subject that came after (a change that was drawn
+    again for a subject and approved is shown for it), and any that a later approval says in its origin that it was drawn again beside.
+
+    The registry keeps every approval, and only the latest of a subject is what the project has. The entries are oldest first.
+    """
+    latest: "dict[str, str]" = {}
+    gone: "set[str]" = set()
+    for entry in entries:
+        latest[entry["subject"]] = entry["id"]
+        origin = entry.get("origin")
+        beside = origin.get("compare") if isinstance(origin, dict) else None
+        if isinstance(beside, dict) and isinstance(beside.get("entry"), str):
+            gone.add(beside["entry"])
+    gone.update(entry["id"] for entry in entries if latest[entry["subject"]] != entry["id"])
+    return gone
+
+
+def _pixel_as_drawn(root: Path, origin: dict, job: dict) -> "str | None":
+    """Makes the job small as the approved picture was (job["pixel_settings"]); the reason, in words, if that cannot be done any more.
+
+    A picture whose origin keeps the settings it was made small with is made small with those. A picture that was not made small is not now.
+    One whose origin keeps only a fingerprint of the settings can use the settings of today only if they have that fingerprint.
+    """
+    made = origin.get("pixel")
+    if not isinstance(made, dict):
+        job["pixel_settings"] = {}
+        return None
+    if isinstance(made.get("used"), dict):
+        job["pixel_settings"] = copy.deepcopy(made["used"])
+        return None
+    try:
+        current, _ = pixel.settings_for(root, job["style"], job["family"], job["subject"], job["recipe"]["name"])
+    except (pixel.PixelError, formats.FormatError, OSError):
+        current = {}
+    if pixel.is_on(current, job["family"]) and pixel.settings_digest(current, job["family"]) == made.get("settings"):
+        return None
+    return "it was made small with pixel art settings that are not those of the style and the recipe now, and its origin does not keep them, so the same cannot be done again"
 
 
 def _changes(job: dict, origin: dict, now: "Callable[[list[str]], dict[str, str | None]]", version: "str | None") -> dict:
@@ -157,35 +216,42 @@ def propose(
     family: str,
     taken: "list[dict]",
     now: "Callable[[list[str]], dict[str, str | None]]",
-    version: "Callable[[], str | None]",
+    version: "Callable[[], tuple[str | None, str | None]]",
 ) -> dict:
     """The approved pictures of the family to draw again, and what changed: {"jobs", "pictures", "changed", "notes"}; "jobs" is empty if nothing did.
 
     taken are the jobs that the plan draws anyway: a subject that is among them is not drawn again here. now(names) says the fingerprints
-    of the model files of this machine ({name: sha256 or None}); version() the version of the server that will draw, or None if it is not
-    known (it is asked only if an approved picture says one). The jobs say "compare" (what registry.json says of the approved picture).
+    of the model files of this machine ({name: sha256 or None}); version() the version of the server that will draw and why it is not known if it
+    is not: (version, None) or (None, why) (it is asked only if an approved picture says one). The jobs say "compare" (what registry.json says of the approved picture).
     """
     root = Path(project).resolve()
     notes: "list[str]" = []
     drawn = {job["subject"] for job in taken}
-    found = [(entry, origin) for entry in _approved(root, family) if (origin := _usable(root, entry, recipe)) is not None and origin["subject"] not in drawn]
+    every = _approved(root, family)
+    gone = _superseded(every)
+    found = [(entry, origin) for entry in every if entry["id"] not in gone and (origin := _usable(root, entry, recipe)) is not None and origin["subject"] not in drawn]
     if not found:
         return {"jobs": [], "pictures": [], "changed": {}, "notes": notes}
     answers = recipes.again_jobs(root, recipe, [origin for _, origin in found])
     running: "str | None" = None
+    why_not: "str | None" = None
     asked = False
     changed: "list[dict]" = []
     for (entry, origin), (job, _) in zip(found, answers):
         if job is None:
             continue
         if not asked and isinstance(origin.get("comfyui"), str):
-            running, asked = version(), True
+            (running, why_not), asked = version(), True
         found_changes = _changes(job, origin, now, running)
-        if found_changes:
-            job["compare"] = _link(entry)
+        if found_changes and not is_decided(root, family, entry, found_changes):
+            problem = _pixel_as_drawn(root, origin, job)
+            if problem:
+                notes.append(f"The approved picture {formats._show(entry['id'])} is not drawn again: {problem}.")
+                continue
+            job["compare"] = _link(root, entry)
             changed.append({"job": job, "entry": entry, "origin": origin, "changes": found_changes})
     if asked and running is None:
-        notes.append("ComfyUI is not running, so its version was not compared with the one that drew the approved pictures: start it (python kc.py comfy start) and make the plan again to compare it too.")
+        notes.append(f"The version of ComfyUI could not be asked of the server ({why_not}), so it was not compared with the one that drew the approved pictures: start ComfyUI (python kc.py comfy start) and make the plan again to compare it too.")
     seen_items: "set[str]" = {job["item"] for job in taken}
     unique = []
     for each in reversed(changed):  # of two approvals of the same subject and seed, the latest
@@ -223,6 +289,9 @@ def jobs_for(project: "str | Path", recipe: str, entries: "list[str]") -> "list[
     for (entry, origin), (job, why) in zip(wanted, recipes.again_jobs(root, recipe, [origin for _, origin in wanted])):
         if job is None:
             raise recipes.RecipeError(f"the approved picture {formats._show(entry['id'])} cannot be drawn again: {why}")
-        job["compare"] = _link(entry)
+        problem = _pixel_as_drawn(root, origin, job)
+        if problem:
+            raise recipes.RecipeError(f"the approved picture {formats._show(entry['id'])} cannot be drawn again: {problem}")
+        job["compare"] = _link(root, entry)
         jobs.append(job)
     return jobs

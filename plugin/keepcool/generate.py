@@ -186,6 +186,8 @@ def _pixel_of(root: Path, job: dict, memo: "dict | None" = None) -> dict:
 
     Settings that cannot be read count as off here (the recipe was read already, so this is rare): a picture is never lost for them.
     """
+    if "pixel_settings" in job:  # a picture drawn again to be shown next to an approved one: what its origin says was done, not what the style says now
+        return job["pixel_settings"] if pixel.is_on(job["pixel_settings"], job["family"]) else {}
     key = (job["style"], job["family"], job["subject"], job["recipe"]["name"])
     if memo is not None and key in memo:
         return memo[key]
@@ -365,6 +367,8 @@ def plan(
     at_most = images * PASSES_ALLOWED
     parts = _parts(root, jobs)
     info = _models_info(root, jobs, home, models_folder)
+    if models_folder is not None:
+        info["models_folder"] = str(models_folder)  # the run looks at the model files again, where the plan did
     document: dict = {
         "id": "",
         "created": formats.timestamp(),
@@ -427,21 +431,29 @@ def _compare(root: Path, recipe: str, family: str, taken: "list[dict]", now: "Ca
     What cannot be read (the registry, an approved picture) is a note and not a failure: the plan is made without them.
     """
 
-    def running() -> "str | None":
-        if version is not None:
-            return version
-        client = _running_server(home)
-        if client is None:
-            return None
-        with contextlib.suppress(comfy.ComfyError):
-            return client.version().version
-        return None
+    def running() -> "tuple[str | None, str | None]":
+        return (version, None) if version is not None else _asked_version(home)
 
     try:
         found = beforeafter.propose(root, recipe, family, taken, now, running)
     except (recipes.RecipeError, formats.FormatError, OSError) as error:
         return None, [f"The approved pictures could not be compared with what draws now, so none is drawn again: {error}"]
     return (found if found["jobs"] else None), found["notes"]
+
+
+def _asked_version(home: "str | Path | None") -> "tuple[str | None, str | None]":
+    """The version of the ComfyUI that runs and answers, and why it could not be had if it could not (the server is not running, something else answers there, the tunnel is closed)."""
+    try:
+        if remote.in_use(home):
+            tunnel = remote.status(home)["tunnel"]
+            if not tunnel["answers"]:
+                return None, "the tunnel to the other machine does not answer"
+            client = comfy.Comfy(tunnel["address"])
+        else:
+            client = server.ensure(home, start_it=False)[0]
+        return client.version().version, None
+    except (server.ServerError, comfy.ComfyError, formats.FormatError, OSError) as error:
+        return None, str(error).strip()
 
 
 def _pixel_notes(root: Path, jobs: "list[dict]", home: "str | Path | None") -> "list[str]":
@@ -501,12 +513,25 @@ def _check_true(root: Path, document: dict) -> "list[dict]":
 # The state of a run
 
 
-def _with_fingerprints(jobs: "list[dict]", document: dict) -> "list[dict]":
-    """The jobs as they would be made now, with the fingerprints of their model files that the plan has: what the plan was made with is what the origin says."""
-    said = {job["item"]: job.get("fingerprints") for job in document["jobs"]}
+def _with_fingerprints(root: Path, jobs: "list[dict]", document: dict, home: "str | Path | None") -> "list[dict]":
+    """The jobs as they would be made now, with the fingerprints of their model files as the files are now, which is what the origin of a picture says.
+
+    The files are looked at again here (what this machine remembers makes that cheap). A file that is not the one the plan was made with is a plan that
+    is not true any more: GenerateError, which says which file. A file that cannot be looked at now keeps what the plan said of it.
+    """
+    said = {job["item"]: job.get("fingerprints") or {} for job in document["jobs"]}
+    folder = (document["models"] or {}).get("models_folder")
+    now, _ = _fingerprinter(root, home, folder)
+    changed: "list[str]" = []
     for job in jobs:
-        if said.get(job["item"]):
-            job["fingerprints"] = dict(said[job["item"]])
+        found = now(job["models"])
+        for name, sha in found.items():
+            if sha and said.get(job["item"], {}).get(name) not in (None, sha) and name not in changed:
+                changed.append(name)
+        kept = {name: found.get(name) or sha for name, sha in said.get(job["item"], {}).items()}
+        job["fingerprints"] = {**{name: sha for name, sha in found.items() if sha}, **kept} if said.get(job["item"]) else {name: sha for name, sha in found.items() if sha}
+    if changed:
+        raise GenerateError(f"the plan {document['id']} is not what would be drawn now: the model file{'s' if len(changed) > 1 else ''} {', '.join(changed)} {'are' if len(changed) > 1 else 'is'} not the one that the plan was made with. A yes covers exactly what was shown, so make a new plan and show it again.")
     return jobs
 
 
@@ -1142,7 +1167,7 @@ class _Painter:
                     continue
                 each.pop("pixel_refused", None)
                 each["small"] = Path(small[Path(name).stem]).relative_to(self.folder.parent).as_posix()
-                each["pixel"] = {**pixel.applied(settings, job["family"]), "numbers": _copy(made["numbers"].get(name, {}))}
+                each["pixel"] = {**pixel.applied(settings, job["family"]), "numbers": _copy(made["numbers"].get(name, {})), "used": _copy(settings)}
             warnings.extend(text for text in made["warnings"] if text not in warnings)
             self.save()
 
@@ -1205,6 +1230,8 @@ def _approved_beside(root: Path, pass_folder: Path, job: dict) -> dict:
             raise GenerateError(f'the approved picture {formats._show(link["entry"])} has a file that is not in the project: {error}') from None
         if not source.is_file():
             raise GenerateError(f'the approved picture {formats._show(link["entry"])} has lost its file {link[name]}, so it cannot be shown next to the new one. Make a new plan.')
+        if hashlib.sha256(source.read_bytes()).hexdigest() != link.get(f"{name}_sha256"):
+            raise GenerateError(f'the approved picture {formats._show(link["entry"])} has another file {link[name]} than the one the plan was made with. Make a new plan.')
         target = pass_folder / "before" / f"{job['item']}{suffix}{source.suffix.lower()}"
         inside.copy(root, source, target)
         before[name] = target.relative_to(pass_folder).as_posix()
@@ -1716,7 +1743,7 @@ def run(
         if not reopened:
             state_now = _read_state(state_path) or state_now or {}
             return _already_done(state_now, document, next(one for one in state_now["passes"] if one["action"] == "run"), how, _connect_command(home) if asked is None else None)
-    jobs = document["jobs"] if reopened else _with_fingerprints(_check_true(root, document), document)  # a run that only puts a picture that was fetched in its round draws nothing, so the recipe may have changed since
+    jobs = document["jobs"] if reopened else _with_fingerprints(root, _check_true(root, document), document, home)  # a run that only puts a picture that was fetched in its round draws nothing, so the recipe may have changed since
 
     def prepare(state: dict) -> "tuple[dict, list[dict], dict]":
         there = next((one for one in state["passes"] if one["action"] == "run"), None)
