@@ -26,6 +26,7 @@ export function buildVerdict(page, main) {
     const toggle = (value) => () => {
       const now = choices.get(item.id) === value;
       if (value === 'approve' && !now && !page.seriesRoom(item)) { page.seriesFull(item); return; }  // a series is approved together, and its places are taken
+      if (value === 'approve' && !now) page.unapproveOthers(item);  // one voice for each subject
       choices.set(item.id, now ? null : value);
     };
     const button = (name, shape, label, onclick) => h('button', { type: 'button', 'data-a': name, 'aria-pressed': 'false', 'aria-label': `${label}: ${item.full}`, onclick }, icon(shape), label);
@@ -144,11 +145,14 @@ export function buildVerdict(page, main) {
     const checked = rest.filter((item) => checksOf(page, item.id).length).length;
     if (!await ask(words.allGoodAsk(rest.length), { lines: [checked ? words.allGoodChecked(checked) : ''], yes: words.approveAll, no: words.cancel })) return;
     let left = 0;
+    let voices = 0;
     for (const item of rest) {
       if (!page.seriesRoom(item)) { left += 1; continue; }  // what a series has no place for is not approved
+      if (page.oneVoice(item) && !page.isApproved(item.id) && items.some((other) => other.subject === item.subject && page.oneVoice(other) && page.isApproved(other.id))) { voices += 1; continue; }  // one voice for each subject: the first stays
       choices.choices[item.id] = 'approve';
     }
     if (left) ask(words.seriesLeft(left), { yes: words.ok });
+    if (voices) ask(words.voiceLeft(voices), { yes: words.ok });
     page.saved();
     page.refresh();
   }

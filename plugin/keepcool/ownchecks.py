@@ -140,6 +140,15 @@ def problems(name: Any, given: Any) -> "list[str]":
     return found
 
 
+def pitch_band_problems(given: Any, where: str) -> "list[str]":
+    """What is wrong with a band of pitch given outside a rule (the band of a voice recipe), which is the "with" of sound-pitch: the same parameters, the same limits.
+
+    `where` replaces the place that the messages of a rule name ("field \"acts\"")."""
+    if not isinstance(given, dict):
+        return [f"{where} must be an object like {{\"between_hz\": [100, 200]}} or {{\"around_hz\": 150, \"semitones\": 4}}, found {_shown(given)}"]
+    return [found.replace('field "acts"', where, 1) for found in problems("sound-pitch", given)]
+
+
 def _is_name(value: Any) -> bool:
     return isinstance(value, str) and bool(_NAME.fullmatch(value))
 

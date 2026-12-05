@@ -70,7 +70,7 @@ class ASingleSound(Case):
         pitch = {"median_hz": 180.5, "p10_hz": 150.0, "p90_hz": 240.0, "voiced": 0.8}
         self.measured(folder, "hello", {**MEASURES, "pitch": pitch})
         self.store(folder, "hello")
-        self.assertEqual(self.registry()[0]["sound"]["measures"]["pitch"], pitch)
+        self.assertEqual(self.registry()[0]["sound"]["measures"]["pitch"], {**pitch, "spread_semitones": 8.137})  # worked out from the percentiles when the measures were made without it
 
     def test_what_the_round_does_not_say_is_not_made_up_and_a_sound_is_not_a_loop_unless_said(self) -> None:
         folder = self.round([{"file": "tick.wav", "subject": "tick"}])

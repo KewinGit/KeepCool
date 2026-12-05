@@ -330,12 +330,27 @@ async function start() {
   page.seriesLine = (item) => { const size = page.seriesOf(item); return size ? seriesText(words, size, page.approvedIn(item)) : ''; };
   /** Says why a sound cannot be approved: a series is approved together, and its places are taken. */
   page.seriesFull = (item) => ask(words.seriesFull(page.seriesOf(item)), { yes: words.ok });
+  /** A voice that is not part of a series: its candidates are alternatives, and one is approved for each subject. */
+  page.oneVoice = (item) => item.type === 'audio' && Boolean(item.sound) && item.sound.genre === 'voice' && !page.seriesOf(item);
+  page.isApproved = (id) => page.choices.get(id) === 'approve' || (page.choices.get(id) === 'like' && Boolean(page.choices.approved[id]));
+  /** Approving a candidate of a voice takes the approval away from the other candidates of its subject, like a radio button. True if one was taken away. */
+  page.unapproveOthers = (item) => {
+    if (!page.oneVoice(item)) return false;
+    let taken = false;
+    for (const other of page.items) {
+      if (other.id === item.id || other.subject !== item.subject || !page.oneVoice(other) || !page.isApproved(other.id)) continue;
+      if (page.choices.get(other.id) === 'approve') page.choices.set(other.id, null);
+      else delete page.choices.approved[other.id];
+      taken = true;
+    }
+    return taken;
+  };
   page.send = () => send(page);
   page.big = (item, options = {}) => {
     const view = openBig({
       items: options.items || [item], index: options.items ? options.items.indexOf(item) : 0, frame: options.frame, draw: options.draw, tab: options.tab,
       page: {
-        words, chips: page.chips, places: data.places, verdicts: page.verdicts, checks: (id) => checksOf(page, id), seriesRoom: (item) => page.seriesRoom(item), seriesFull: (item) => page.seriesFull(item),
+        words, chips: page.chips, places: data.places, verdicts: page.verdicts, checks: (id) => checksOf(page, id), seriesRoom: (item) => page.seriesRoom(item), seriesFull: (item) => page.seriesFull(item), unapproveOthers: (item) => page.unapproveOthers(item),
         get: (id) => page.choices.get(id), set: (id, value) => page.choices.set(id, value),
         reasons: (id) => page.choices.reasons[id] || [], setReasons: (id, chosen) => page.choices.setReasons(id, chosen),
         marks: (id) => page.choices.marks[id], setMarks: (id, marks) => page.choices.setMarks(id, marks),

@@ -275,10 +275,10 @@ python kc.py export --project . --all --sound-format wav --bits 24 --target-lufs
 
 **What the registry keeps.** When `approve store` keeps a sound, its entry in
 `registry.json` says what the round said of it, under `sound`: `genre`, `loop`
-(false unless the item says so), `measures` and `provenance`. The measures are the
+(false unless the item says so), `voice` (for a voice only), `measures` and `provenance`. The measures are the
 ones the page of the round made when it was opened (`listening/listening.json`:
 `duration_s`, `loudness_lufs`, `active_rms_dbfs`, `true_peak_dbfs`, and `pitch` for a
-voice), and only if they were made from this very file; a round whose page was never
+voice: `median_hz`, `p10_hz`, `p90_hz`, `spread_semitones` and `voiced`), and only if they were made from this very file; a round whose page was never
 opened has none, and the entry says no measures. For a series, `sound` has the genre
 and the loop, and each member of `files.series` has its own `measures` and `provenance`.
 The registry is version 3 when an entry has a `sound`, version 2 when it has only a
@@ -386,6 +386,7 @@ same sound, so do not compare exports across machines.
   at its seam (the note of the variant says so): use OGG or WAV for loops.
 - `genre`, `seed` and `provenance` come from the registry (null where the sound has none,
   for instance a registry written before they were kept). `notes` are texts, for a person.
+- A voice (`genre` `voice`) has two more fields, `voice` and `pitch` (see "Designing a voice").
 
 With `"on_approval": true` the sounds of a family are exported as well when one is approved;
 the approval is kept whatever the export says (`export_problem` in the answer of
@@ -566,6 +567,7 @@ left alone. All of them are optional:
 | `loop` | true when the sound is made to loop |
 | `loudness` | the target in LUFS (from -70 to 0) |
 | `series` | a whole number N: the variants of a subject are then a series of N that are approved together (a game plays one of them at random), instead of alternatives of which one is approved. The page asks for them together, and they are kept as one series (see "The round of sounds"); exporting them comes later |
+| `voice` | for a voice made by a command of the project: who speaks, the line that is said, and optionally the language, the number of candidates and a band of pitch (see "Designing a voice") |
 
 A recipe on one of these workflows is written in version 2 of the recipe
 format. A recipe of pictures stays in version 1, and a recipe written before
@@ -700,16 +702,16 @@ The plan says which command it runs and whether it is approved. **The command ru
 as for any command of the project): a line that is not approved is never run, and the run says so before it makes anything; a line that changed is asked again.
 It runs without a shell, in the folder that `keepcool.json` gives it, the program is found in the `PATH` as for the commands of rounds, and git is only read.
 
-### The contract (version 1)
+### The contract (versions 1 and 2)
 
 For each sound the command is given **one JSON file, by its path**: the `{job}` of its line (and the variable `KEEPCOOL_JOB`). A path in the line, and not the
 standard input, because the line of a command has its places for paths already (`{out}` is the folder, as for the sources of rounds), a tool that reads a
-file needs no special case, and the file can be kept and looked at when a sound is wrong. The file is a data file of the kind `soundjob`; its version, 1, is the version
-of this contract:
+file needs no special case, and the file can be kept and looked at when a sound is wrong. The file is a data file of the kind `soundjob`; its version is the version
+of this contract: 1, or 2 for the job of a voice, which has the `voice` field and nothing else new (a job of any other sound is still written as version 1):
 
 | Field | What it says |
 |---|---|
-| `format`, `version` | `"keepcool/soundjob"` and the version of the contract (1). A later version adds fields and changes none |
+| `format`, `version` | `"keepcool/soundjob"` and the version of the contract (1, or 2 when there is a `voice`). A later version adds fields and changes none |
 | `item` | the id of the sound in the round, such as `pickup-2` |
 | `recipe` | `{"name", "family", "sound", "parameters"}`: the name of the recipe, its family, what it says of the sound (`genre`, `duration`, `loop`, `loudness`, `series`; only those it says) and its `parameters` (the style, the recipe and the subject added up, the narrowest winning). The parameters are the command's own and are only here: a parameter called `variant` is `recipe.parameters.variant`, never the top-level `variant` below |
 | `subject` | the name of the subject |
@@ -718,6 +720,7 @@ of this contract:
 | `prompt`, `negative` | the words of the style, the subject and the rules that hold for sounds (kind `audio`, this genre), as for ComfyUI; a redo adds its words here |
 | `rules` | which rule gave which words: `[{"id", "scope", "prompt"?, "negative"?}]`, so that the command can tell its own words from those of a rule |
 | `out` | the folder to write into: empty, and its own. It is also `{out}` in the line and `KEEPCOOL_OUT` |
+| `voice` | only in the job of a voice (version 2): `{"description", "text", "language"?, "candidates"?, "band"?}`, see "Designing a voice". It is not repeated in `recipe.sound` |
 
 The command writes into `out`:
 
@@ -761,6 +764,78 @@ with wave.open(str(out / "beep.wav"), "wb") as made:
 The origin of each sound says the command (its name and its line as it was), the variant and the seed, so that `generate redo` makes a sound again the same way
 (a new seed, or words added to the prompt). A redo is refused if the line of the command, or the recipe, changed since the sound was made: make a new plan.
 A sound made by a command is not drawn again beside an approved one when something changes (there are no model files to compare).
+
+## Designing a voice
+
+KeepCool does not make voices and never makes one speak: no voice model comes with it, and none is run by it. A project that wants a voice for a character has a
+voice service of its own (a program, or a script that calls one), declared as a command in `keepcool.json` like any command that makes sounds (see "Sounds made by a
+command of the project"; it runs only after you approved its exact line). What KeepCool adds is the round around it: it asks the command for several candidates, measures
+the pitch of each, shows them to be listened to at one loudness, keeps the one you approve and hands its sample, with how it was asked for, to the project.
+A ComfyUI workflow for voices is not part of this.
+
+**The recipe** says who speaks and what is said, in a `voice` object on the recipe or on a subject (a subject's fields win, one by one, so the recipe can say the line
+once and each subject says who speaks). The recipe has a `generator`, and its genre is `voice` (it is set by itself when `voice` is there). `voice` is optional: a recipe of the genre `voice` without it is a recipe of sounds like any other (the sounds are of genre `voice`, with no description, no band and no voice block in the job); the design described here applies when `voice` is there:
+
+```json
+{"format": "keepcool/recipe", "version": 2,
+ "family": "voices", "generator": {"command": "make-voice"},
+ "voice": {"text": "Who goes there?", "language": "en", "candidates": 6,
+           "band": {"between_hz": [120, 200]}},
+ "subjects": [
+   {"name": "granny", "prompt": "an old woman, warm and tired",
+    "voice": {"description": "an old woman, warm, a little hoarse"}},
+   {"name": "squire", "prompt": "a young man, nervous",
+    "voice": {"description": "a young man, light and quick", "band": {"around_hz": 160, "semitones": 3}}}]}
+```
+
+| Field of `voice` | What it says |
+|---|---|
+| `description` | required: who speaks (age, timbre, character), in the words the voice service understands |
+| `text` | required: the short line that every candidate says. It is the same for all, so that the candidates can be compared |
+| `language` | optional: a language tag (`en`, `pt-BR`), for a voice service that needs to be told |
+| `candidates` | optional: how many candidates a round has. With it a recipe needs no `seeds` (the candidates are seeds 1 to N); with `seeds` they must be as many. Up to 32 |
+| `band` | optional: where the median pitch should be, as the `with` of the check `sound-pitch`: `between_hz` (`[low, high]`), or `around_hz` with `semitones` (1 if not said), and `most_spread` if the spread should be limited too |
+
+The prompt of a subject is as for any sound: the words that the rules of sounds add to, which the command may use or not. `recipe check` says what is wrong, for
+instance a voice without its description or text, a band that says both forms, a number of candidates that does not match the seeds, or a `voice` on a recipe with a workflow.
+
+**What the command is given.** The job of a voice is the job of any sound made by a command (see its contract above), in version 2, with the voice at the top:
+
+```json
+{"format": "keepcool/soundjob", "version": 2, "item": "granny-3", "subject": "granny", "variant": 3, "seed": 3,
+ "recipe": {"name": "voices", "family": "voices", "sound": {"genre": "voice"}, "parameters": {}},
+ "prompt": "an old woman, warm and tired", "negative": "", "rules": [], "out": "/tmp/keepcool-sound-x/out",
+ "voice": {"description": "an old woman, warm, a little hoarse", "text": "Who goes there?", "language": "en", "candidates": 6,
+           "band": {"between_hz": [120, 200]}}}
+```
+
+The command makes one sound that says `voice.text` in the voice that `voice.description` says, a different candidate for each `seed`, and writes it and its
+`provenance.json` into `out`, as for any sound. The `band` is told to the command but it does not have to keep to it: KeepCool measures the result.
+
+**The band and the marks.** KeepCool measures the pitch of every candidate (the audio environment, `audio measure --pitch`: the median, the 10th and 90th percentile,
+the spread between them in semitones and the fraction of the sound that has a pitch) when the page is opened, and shows it next to the voice, with the description. If a
+recipe states a `band`, it acts as the check `sound-pitch` for the candidates that say it: a candidate whose median is out of the band, or that has no steady pitch, is
+marked (the rule in the page is "The band of pitch of the voice recipe"; the reviewer agent reads the mark with its numbers). A recipe's band looks at the median only,
+since speech wanders more than a note does, unless it says `most_spread`. A rule of the project may give a band too (`"keepcool": "sound-pitch"`, with `"kinds": ["audio"]`
+and `"genres": ["voice"]`): the two do not exclude each other. Like every check it only marks: a candidate out of its band is still in the round, is listened to like the
+others and may be approved.
+
+**What is approved and exported.** One voice is approved for each subject in a round: the candidates are alternatives. On the page, approving a candidate takes the approval
+away from the others of its subject (and "all good" does not approve several of one subject, and says so). If several candidates of one subject still arrive at `approve store`
+(an answer written by hand), none of them is kept and each is told as a problem that names them all: nothing says which one is meant. Across rounds, the newest approved voice
+of a subject is the current one (the export takes the latest). A recipe that says `series` N approves N of them together instead (a crowd, say). The registry entry of the voice has, under
+`sound`, `genre` `voice`, `voice` (`description`, `text`, `language` if there was one) and `measures` (length, loudness, true peak and `pitch` with `median_hz`,
+`p10_hz`, `p90_hz`, `spread_semitones` and `voiced`) and `provenance`. The export of sounds (`<family>.sounds.json`) says the same for each variant of a voice, so that the
+project can use the exported file as the reference sample of its own voice service:
+
+```json
+{"file": "voices.sounds/granny.ogg", "genre": "voice", "duration_s": 0.8, "...": "...",
+ "voice": {"description": "an old woman, warm, a little hoarse", "text": "Who goes there?", "language": "en"},
+ "pitch": {"median_hz": 180.2, "p10_hz": 179.8, "p90_hz": 180.5, "spread_semitones": 0.021, "voiced_fraction": 0.99}}
+```
+
+`pitch` is left out if the page of the round was never opened (nothing was measured). What the project does with the sample, and with the line, the description and the
+pitch, is its own: KeepCool does not make the voice speak anything else.
 
 ## Several ComfyUI servers
 
@@ -844,7 +919,7 @@ order: whether it answers, whether it is busy and why, its video memory, and the
 
 - *Listening copies.* When the page is opened, the audio environment measures each sound and makes a copy brought to -18 LUFS (see "Sounds: measures and listening copies"), once: they are kept in `listening/` in the folder of the round with the SHA-256 of the sound they were made from, and a sound or a target that changed is made again. The page plays the copies, so that a judgement does not depend on how loud a sound is, and says so at the top. The originals are never changed or replaced; where the audio environment is missing, or a copy cannot be fetched, the page plays the original and says that it does. A loop's copy is a WAV, because a lossy encoder adds a little silence at both ends and would make a gap at the seam.
 - *Loops.* A sound whose recipe says `loop` is played round and round with Web Audio, from a buffer decoded once and with the loop of the source node on, which has no gap at the seam (the `loop` of an audio element has one in most browsers). The button counts the passes. In a row, a loop is heard twice and the row goes on.
-- *Measures and marks.* Next to each sound: its length, its loudness and its true peak, for a voice its pitch (median and spread), and the marks of the checks with the numbers that led to them (the same `measures` that `checks.json` keeps). They are shown to be read while listening; none of them hides or blocks a sound.
+- *Measures and marks.* Next to each sound: its length, its loudness and its true peak, for a voice its pitch (median, the spread in semitones and the voiced fraction), the band its recipe states and who was asked for, and the marks of the checks with the numbers that led to them (the same `measures` that `checks.json` keeps). They are shown to be read while listening; none of them hides or blocks a sound.
 - *Almost.* On a sound it is a note ("what should be different?") and not a drawing. After the answers are collected, `python plugin/kc.py generate correct --round <voted round>` makes each such sound again with a new seed, with the same recipe, workflow or command, and adds the note to its prompt (or the words that `--prompt ITEM=WORDS` gives, in English; `--negative` adds to the negative prompt). It is the redo of the plan on a round that was seen, counted in the same "at_most", and it makes the round that corrects the voted one: only those sounds, each next to the one it replaces, which can be played.
 - *Series.* If a recipe says `series: N`, the page says how many of the subject are expected and how many are chosen, and does not let more than N be approved. `approve store` keeps the N as one entry of `registry.json` whose `files` has a `series` (a list of `{item, file}`; the entry also has `series`, `items`, and `replaces`, the ids of the series of the same subject that it replaced). A series replaces the earlier series of its subject whole, never sound by sound, and the older entry and its files stay. The one exception is a round made by `generate correct`, which holds only the sounds that were almost right: what is approved there is added to the series of the round it corrects (a member that comes from that round says its `round`), and the page of the correction counts the sounds already approved. The sound that a corrected one replaced is played at the same loudness as the new one. Fewer than N approved are kept as the series they are, and the answer says so under `short`. What an approved sound is, and how it is exported, is under "Exporting approved sounds".
 

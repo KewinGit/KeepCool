@@ -674,7 +674,8 @@ def _files_problems(files: Any) -> list[str]:
 
 #: What an approved sound keeps of what a round measured: numbers or null, and for a voice its pitch, an object of the same.
 STORED_MEASURES = ("duration_s", "loudness_lufs", "active_rms_dbfs", "true_peak_dbfs", "pitch")
-STORED_PITCH = ("median_hz", "p10_hz", "p90_hz", "voiced")
+STORED_PITCH = ("median_hz", "p10_hz", "p90_hz", "voiced", "spread_semitones")  # the spread (10th to 90th percentile, in semitones) was added after the others: an entry without it still reads
+STORED_VOICE = ("description", "text", "language")
 
 
 def stored_measures_problems(measures: Any, where: str) -> list[str]:
@@ -695,7 +696,7 @@ def stored_measures_problems(measures: Any, where: str) -> list[str]:
 
 
 def _stored_sound_problems(sound: Any, where: str, parts: "tuple[str, ...]") -> list[str]:
-    """What an approved sound says of itself: from "genre" (one of GENRES), "loop" (true or false), "measures" and "provenance", as far as parts allows."""
+    """What an approved sound says of itself: from "genre" (one of GENRES), "loop" (true or false), "voice", "measures" and "provenance", as far as parts allows."""
     if not isinstance(sound, dict):
         return [f"{where} must be an object, found {_spell(sound)}"]
     problems = [f'{where}: "{name}" is not a field here ({", ".join(parts)})' for name in sound if name not in parts]
@@ -707,6 +708,19 @@ def _stored_sound_problems(sound: Any, where: str, parts: "tuple[str, ...]") -> 
         problems += stored_measures_problems(sound["measures"], f'{where}: "measures"')
     if "provenance" in sound:
         problems += provenance_problems(sound["provenance"], f'{where}: "provenance"')
+    if "voice" in sound:
+        problems += stored_voice_problems(sound["voice"], f'{where}: "voice"')
+    return problems
+
+
+def stored_voice_problems(voice: Any, where: str) -> list[str]:
+    """What an approved voice keeps of what it was made from: its description and its text, and its language if it had one."""
+    if not isinstance(voice, dict):
+        return [f"{where} must be an object, found {_spell(voice)}"]
+    problems = [f'{where}: "{name}" is not one of {", ".join(STORED_VOICE)}' for name in voice if name not in STORED_VOICE]
+    problems += [f'{where}: "{name}" must be a text with something in it, found {_brief(voice.get(name))}' for name in ("description", "text") if not _has_text(voice.get(name))]
+    if "language" in voice and not (isinstance(voice["language"], str) and _LANGUAGE_TAG.match(voice["language"])):
+        problems.append(f'{where}: "language" must be a language tag such as "en", found {_show(voice["language"])}')
     return problems
 
 
@@ -729,7 +743,7 @@ def _entry_problems(entry: dict) -> list[str]:
         else:
             series = isinstance(entry.get("files"), dict) and "series" in entry["files"]
             # A series is made of sounds that were measured and came from somewhere each: those are said by each member, and the entry says what they share.
-            problems += _stored_sound_problems(entry["sound"], 'field "sound"', ("genre", "loop") if series else ("genre", "loop", "measures", "provenance"))
+            problems += _stored_sound_problems(entry["sound"], 'field "sound"', ("genre", "loop", "voice") if series else ("genre", "loop", "voice", "measures", "provenance"))
     if entry.get("product") is not None:
         problems += _product_problems(entry["product"])
     return problems
@@ -1368,9 +1382,9 @@ SOUND_WORKFLOWS = ("music", "sound-effect")
 #: round carries the same under "sound", for the rules that look at what kind of sound it is. genre: what it is for; duration: the length in
 #: seconds that is asked of the generator and expected of the sound; loop: whether it is made to be played in a loop; loudness: the target in
 #: LUFS; series: how many variants of a subject are approved together (a game picks one at random each time), where without it the variants
-#: are alternatives and one of them is approved.
+#: are alternatives and one of them is approved; voice: for a voice made by a command of the project, who speaks and what is said (see voice_problems).
 GENRES = ("music", "effect", "voice", "ambience")
-SOUND_KEYS = ("genre", "duration", "loop", "loudness", "series")
+SOUND_KEYS = ("genre", "duration", "loop", "loudness", "series", "voice")
 MOST_SOUND_SECONDS = 1000
 LOUDNESS_RANGE = (-70.0, 0.0)
 MOST_SERIES = 64
@@ -1490,7 +1504,7 @@ def sound_parameter_problems(parameters: dict, nodes: "dict | None", where: str)
 
 def sound_problems(sound: Any, where: str) -> list[str]:
     """What is wrong with what a sound says of itself: an object with some of SOUND_KEYS, each sound. Nothing is required, so that a recipe or a
-    list of a project says only what it knows; a field that is not one of the five is a problem, because a typo would be silently ignored."""
+    list of a project says only what it knows; a field that is not one of SOUND_KEYS is a problem, because a typo would be silently ignored."""
     if not isinstance(sound, dict):
         return [f"{where} must be an object, found {_spell(sound)}"]
     problems = [f'{where}: "{name}" is not a field of a sound ({", ".join(SOUND_KEYS)})' for name in sound if name not in SOUND_KEYS]
@@ -1504,7 +1518,53 @@ def sound_problems(sound: Any, where: str) -> list[str]:
         problems.append(f'{where}: "loudness" must be a number of LUFS from {LOUDNESS_RANGE[0]:g} to {LOUDNESS_RANGE[1]:g}, found {_show(sound["loudness"])}')
     if "series" in sound and not (type(sound["series"]) is int and 1 <= sound["series"] <= MOST_SERIES):
         problems.append(f'{where}: "series" must be a whole number from 1 to {MOST_SERIES} (how many variants are approved together), found {_show(sound["series"])}')
+    if "voice" in sound:
+        problems += voice_problems(sound["voice"], f'{where}: "voice"')
     return problems
+
+
+#: What a voice says of itself (the "voice" of a sound): who speaks ("description"), the line that every candidate says ("text"), the language of the line if
+#: it matters to the voice service ("language", a tag such as "en" or "pt-BR"), how many candidates a round has ("candidates") and, for the recipe's own check of
+#: the pitch, the band the median pitch should fall in ("band", written as the "with" of the check sound-pitch: "between_hz": [low, high], or "around_hz" and
+#: "semitones"; "most_spread" too). A voice is made by a command of the project: KeepCool never runs a voice model, and never makes a voice speak.
+VOICE_KEYS = ("description", "text", "language", "candidates", "band")
+MOST_VOICE_TEXT = 2000
+MOST_CANDIDATES = 32
+_LANGUAGE_TAG = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}\Z")
+
+
+def voice_problems(voice: Any, where: str) -> list[str]:
+    """What is wrong with a voice: an object with a description and a text (both required, as they are what a candidate is made from and measured against),
+    and, if it says them, a language, a number of candidates and a band of pitch."""
+    if not isinstance(voice, dict):
+        return [f"{where} must be an object, found {_spell(voice)}"]
+    problems = [f'{where}: "{name}" is not a field of a voice ({", ".join(VOICE_KEYS)})' for name in voice if name not in VOICE_KEYS]
+    for name, what in (("description", "who speaks: age, timbre, character"), ("text", "the line that every candidate says")):
+        value = voice.get(name)
+        if not _has_text(value) or len(value) > MOST_VOICE_TEXT:
+            problems.append(f'{where}: "{name}" must be a text with something in it ({what}) of at most {MOST_VOICE_TEXT} characters, found {_brief(value)}')
+    if "language" in voice and not (isinstance(voice["language"], str) and _LANGUAGE_TAG.match(voice["language"])):
+        problems.append(f'{where}: "language" must be a language tag such as "en" or "pt-BR", found {_show(voice["language"])}')
+    if "candidates" in voice and not (type(voice["candidates"]) is int and 1 <= voice["candidates"] <= MOST_CANDIDATES):
+        problems.append(f'{where}: "candidates" must be a whole number from 1 to {MOST_CANDIDATES}, found {_show(voice["candidates"])}')
+    if "band" in voice:
+        problems += ownchecks.pitch_band_problems(voice["band"], f'{where}: "band"')
+    return problems
+
+
+def voice_band_hz(band: dict) -> "tuple[float, float]":
+    """The band of a voice in Hz, (low, high), from "between_hz" or from "around_hz" plus or minus "semitones" (1 if not said), as the check sound-pitch reads it."""
+    if "between_hz" in band:
+        return float(band["between_hz"][0]), float(band["between_hz"][1])
+    factor = 2 ** (band.get("semitones", 1.0) / 12.0)
+    return band["around_hz"] / factor, band["around_hz"] * factor
+
+
+def pitch_spread(p10_hz: Any, p90_hz: Any) -> "float | None":
+    """The spread of a pitch in semitones between its 10th and its 90th percentile; None if either is missing or not above 0."""
+    if not (_number(p10_hz) and _number(p90_hz)) or p10_hz <= 0 or p90_hz < p10_hz:
+        return None
+    return round(12.0 * math.log2(p90_hz / p10_hz), 3)
 
 
 #: How a sound says where it came from, under "provenance" in the item of a round (and, for a sound that a command of the project made or that
@@ -1672,6 +1732,11 @@ def _subject_problems(position: int, subject: dict, nodes: "dict | None") -> lis
     return problems
 
 
+def _says_candidates(document: dict, subject: dict) -> bool:
+    """Whether the recipe or the subject says how many candidates a voice has, which is then how many seeds it needs (1, 2, ...)."""
+    return any(isinstance(source.get("voice"), dict) and "candidates" in source["voice"] for source in (subject, document))
+
+
 def recipe_problem(document: dict) -> "str | None":
     """A recipe says its family and workflow, and has subjects that are whole, no name twice, and seeds for each of them."""
     problems = [f'field "{name}" must be a text with something in it' for name in ("family", "workflow") if name in document and not _has_text(document[name])]
@@ -1705,8 +1770,8 @@ def recipe_problem(document: dict) -> "str | None":
         problems += _subject_problems(position, subject, named)
         if _has_text(subject.get("name")):
             names.setdefault(subject["name"].strip().casefold(), []).append(position)
-        if "seeds" not in subject and "seeds" not in document:
-            problems.append(f'"subjects"[{position}]: no seeds: the subject or the recipe needs "seeds"')
+        if "seeds" not in subject and "seeds" not in document and not _says_candidates(document, subject):
+            problems.append(f'"subjects"[{position}]: no seeds: the subject or the recipe needs "seeds" (or, for a voice, "candidates")')
     problems += [
         f'subject {_show(document["subjects"][places[0]]["name"])} is used {"twice" if len(places) == 2 else f"{len(places)} times"}, in ' + " and ".join(f'"subjects"[{place}]' for place in places)
         for places in names.values()
@@ -2154,6 +2219,11 @@ def sheet_problem(document: dict) -> "str | None":
     return "; ".join(problems) or None
 
 
+#: The pitch of an exported voice: the median and the 10th and 90th percentile of the fundamental in Hz, the spread between the last two in semitones, and the
+#: fraction of the active frames that had a pitch.
+EXPORTED_PITCH = ("median_hz", "p10_hz", "p90_hz", "spread_semitones", "voiced_fraction")
+
+
 def _sound_variant_problems(where: str, variant: Any) -> list[str]:
     if not isinstance(variant, dict):
         return [f"{where} must be an object, found {_spell(variant)}"]
@@ -2188,6 +2258,12 @@ def _sound_variant_problems(where: str, variant: Any) -> list[str]:
         problems.append(f'{where}: "seed" must be a whole number or null, found {_brief(variant.get("seed"))}')
     if variant.get("provenance") is not None:
         problems += provenance_problems(variant["provenance"], f'{where}: "provenance"')
+    if "voice" in variant:
+        problems += stored_voice_problems(variant["voice"], f'{where}: "voice"')
+    if "pitch" in variant:
+        pitch = variant["pitch"]
+        if not isinstance(pitch, dict) or any(name not in EXPORTED_PITCH or not (value is None or _number(value)) for name, value in pitch.items()):
+            problems.append(f'{where}: "pitch" must be an object with {", ".join(EXPORTED_PITCH)}, each a number or null, found {_brief(pitch)}')
     if not (isinstance(variant.get("notes"), list) and all(isinstance(note, str) for note in variant["notes"])):
         problems.append(f'{where}: "notes" must be a list of texts')
     return problems
@@ -2321,7 +2397,7 @@ KINDS: dict[str, Kind] = {
         ),
         # keepcool/rounds/<round>/checks.json in the project: what the checks of the rules found on the items of a round.
         # Version 2: the state "not run" (a check of KeepCool itself that could not run here). A file with no such state is still written in version 1.
-        Kind("checks", 2, required={"round": "string", "at": "timestamp", "checks": "array"}, object_lists=("checks",), check=checks_problem, upgrades={1: lambda document: document}, needs_current=_checks_need_two),
+        Kind("checks", 2, required={"round": "string", "at": "timestamp", "checks": "array"}, optional={"pitch": "object"}, object_lists=("checks",), check=checks_problem, upgrades={1: lambda document: document}, needs_current=_checks_need_two),
         # data.json next to the page of a round: all the page needs to show it.
         Kind(
             "view",
@@ -2476,12 +2552,16 @@ KINDS: dict[str, Kind] = {
             version_for=lambda document: provenance_version(document),
         ),
         # The one file that a command of the project is given for each sound it makes: the contract between KeepCool and the command (see soundcommand.py).
-        # The version is the version of the contract.
+        # The version is the version of the contract. Version 2 adds "voice" (who speaks, what is said), which only the job of a voice has: a job of any other sound
+        # is still written as version 1, so that a command written for version 1 sees what it always saw.
         Kind(
             "soundjob",
-            1,
+            2,
             required={"item": "string", "subject": "string", "variant": "integer", "seed": "integer", "recipe": "object", "prompt": "string", "negative": "string", "rules": "array", "out": "string"},
+            optional={"voice": "object"},
             object_lists=("rules",),
+            upgrades={1: lambda document: document},
+            version_for=lambda document: 2 if "voice" in document else 1,
         ),
         # parts.json next to the frames of an animation in a project, and copied into its round: the full mask of every named part and the
         # named points of each frame, which the project provides (KeepCool never works them out). Read by parts.py.

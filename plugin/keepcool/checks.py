@@ -39,6 +39,8 @@ KeepCool of a round are run in one call into the environment of the pixel art ch
 Where that is not set up, each of them is "not run", with the problem saying why and how to set it up; it never raises. The entry has
 "keepcool:<name>" as its command. Marks come back in the same form as those of a command and go through the same checks.
 
+The band of pitch that a recipe of voices states acts as the check sound-pitch for its candidates (recipe_bands()): it is not a rule of the project, so it has its own id and is told as a rule that holds for the round, with "recipe": true.
+
 KeepCool's own checks on sounds (the ones whose name starts with "sound-", see ownchecks.py and audiolab/soundchecks.py) look at the sound files
 of the items of kind "audio", and hold for sounds only: a rule with no "kinds" never holds for a sound, and a rule that names kinds holds for
 the items of those kinds (and, for sounds, of the genres it lists, if it lists any: the genre is item["sound"]["genre"] in round.json, which an
@@ -67,7 +69,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import audio, formats, inside, ownchecks, pixel, recipes, rounds, rules, trust
+from . import audio, formats, inside, ownchecks, pixel, recipes, rounds, rules, soundpage, trust
 
 #: The longest text of a mark, in characters.
 MOST_TEXT = 300
@@ -77,6 +79,13 @@ MOST_BYTES = 5_000_000
 
 #: What the id of a rule that a project has not taken, and that is on by default, starts with (rules.defaults()).
 DEFAULT_PREFIX = "starter-"
+
+#: The id of the check that the band of a voice recipe makes (see recipe_bands), for the first band that a round has; the next ones are recipe-band-2, ...
+RECIPE_BAND = "recipe-band"
+
+#: A voice does not stay on one note as a tone does, so the check of a recipe's band looks at the median pitch only unless the recipe gives its own most_spread: the
+#: largest spread that sound-pitch takes, in semitones, which no pitch exceeds in practice.
+UNLIMITED_SPREAD = 48
 
 #: What the command of an entry that is a check of KeepCool on sounds starts with ("keepcool:" and the name of the check).
 KEEPCOOL_SOUNDS = "keepcool:sound-"
@@ -140,6 +149,39 @@ def holding(project: "str | Path", round_name: str) -> "list[dict]":
         if rule.get("default"):
             one["default"] = True
         found.append(one)
+    return found + recipe_bands(document)
+
+
+def recipe_bands(document: dict) -> "list[dict]":
+    """The checks that the bands of voice recipes make, in the shape of the rules that hold: one for each distinct band that the voices of the round say.
+
+    A voice recipe may state its own band of pitch (formats.voice_problems), which acts as the check sound-pitch for the candidates that say it: the item says it
+    under "sound": {"voice": {"band": ...}}. It is not a rule of the project (nobody confirmed it and rules.json does not have it), so it has an id of its own,
+    RECIPE_BAND, and says so ("recipe": true). Like any check it only marks: a candidate out of its band is shown with the mark, and is never held back.
+    """
+    by_band: "dict[str, tuple[dict, list[str]]]" = {}
+    for item in document["items"]:
+        voice = item["sound"].get("voice") if item.get("type") == "audio" and item.get("file") and isinstance(item.get("sound"), dict) else None
+        band = voice.get("band") if isinstance(voice, dict) else None
+        if isinstance(band, dict) and not ownchecks.pitch_band_problems(band, "band"):
+            by_band.setdefault(json.dumps(band, sort_keys=True), (band, []))[1].append(item["id"])
+    found = []
+    for number, (band, items) in enumerate(by_band.values(), 1):
+        acts = {"as": "check", "keepcool": "sound-pitch", "with": {"most_spread": UNLIMITED_SPREAD, **band}}
+        found.append(
+            {
+                "id": RECIPE_BAND if number == 1 else f"{RECIPE_BAND}-{number}",
+                "text": "The band of pitch of the voice recipe",
+                "scope": {"level": "recipe"},
+                "how": "check",
+                "acts": acts,
+                "items": items,
+                "kinds": ["audio"],
+                "genres": ["voice"],
+                "keepcool": "sound-pitch",
+                "recipe": True,
+            }
+        )
     return found
 
 
@@ -166,8 +208,38 @@ def run(project: "str | Path", round_name: str, allowed: "Callable[[dict], bool]
     own.update(_own_provenance(document, reads_only_the_item, known))
     done = [own[rule["id"]] if "keepcool" in rule else _one(project, folder, rule, declared, known, allowed) for rule in held]
     outcome = {"round": round_name, "at": formats.timestamp(), "checks": done}
+    voices = _voice_pitches(folder, document, home)
+    if voices:
+        outcome["pitch"] = voices
     formats.write(inside.place(project, folder / "checks.json"), "checks", outcome)
     return outcome
+
+
+def _voice_pitches(folder: Path, document: dict, home: "str | Path | None") -> "dict[str, dict]":
+    """The pitch of every voice of the round, in or out of its band: {item id: {"median_hz", "p10_hz", "p90_hz", "voiced", "spread_semitones"?}}.
+
+    A check only marks what is wrong, so a reader of checks.json (the reviewer, who cannot listen) would see the pitch of the candidates that are out of their band and
+    none of the others; this gives it for all, so that it can tell the person how the candidates compare. Nothing is judged by it. Empty if there is no voice, or no
+    audio environment, or a sound could not be measured: it is a help, never a failure of the run."""
+    root = folder.resolve()
+    wanted = []
+    for item in document["items"]:
+        name = item.get("file")
+        said = item.get("sound") if isinstance(item.get("sound"), dict) else {}
+        if item.get("type") == "audio" and said.get("genre") == "voice" and formats.is_project_path(name) and (root / name).is_file():
+            wanted.append({"name": item["id"], "file": str(root / name)})
+    if not wanted:
+        return {}
+    try:
+        answer = audio.measure(wanted, pitch=True, home=home)
+    except audio.AudioError:
+        return {}
+    found = {}
+    for result in answer.get("results", []):
+        pitch = soundpage.pitch_measures(result) if isinstance(result, dict) and result.get("ok") else None
+        if pitch is not None:
+            found[result["name"]] = pitch
+    return found
 
 
 def _one(project: Path, folder: Path, rule: dict, declared: dict, known: "dict[str, dict]", allowed: "Callable[[dict], bool]") -> dict:
@@ -499,6 +571,8 @@ def for_page(project: "str | Path", round_name: str) -> "dict[str, list[dict]]":
     if stored["round"] != round_name:
         raise ChecksError(f"{path.parent.name}/checks.json holds the checks of the round {stored['round']!r}, not of {round_name!r}: run the checks of this round again.")
     active = {rule["id"]: rule for rule in rules.with_defaults(project) if rule["state"] == "active"}
+    for band in recipe_bands(_round(project, round_name)[1]):  # the band of a voice recipe is not a rule of the project, and counts as long as the recipe says it
+        active[band["id"]] = band
     told: "dict[str, list[dict]]" = {}
     for entry in stored["checks"]:
         rule = active.get(entry["rule"])

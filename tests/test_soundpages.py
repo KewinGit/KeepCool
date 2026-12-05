@@ -390,5 +390,98 @@ class ASeriesInAVerdict(SoundCase):
         page.locator(".sheet", has_text="approved together").wait_for()
 
 
+class Candidates(SoundCase):
+    """Three candidates of one voice (and no series): one of them is approved, as with a radio button."""
+
+    doors = 1
+    series = 0
+
+    def list(self, art: Path, items: "list[dict]") -> None:
+        super().list(art, items)
+        for name in ("cry-2", "cry-3"):
+            (art / f"{name}.wav").write_bytes(tone(0.4))
+            items.append({"file": f"{name}.wav", "subject": "cry", "sound": {"genre": "voice"}})
+        formats.write(art / "sources.json", "sources", {"items": items})
+
+
+class ApprovingACandidateOfAVoice(Candidates):
+    def test_approving_one_takes_the_approval_away_from_the_others_of_its_subject(self) -> None:
+        page = self.open()
+        for name in ("cry", "cry-2", "cry-3"):
+            page.locator(f'.tile[data-id="{name}"] .pic').click(position=CORNER)
+        page.locator(".bar-actions .btn.primary", has_text="Next: approve").click()
+        picks = page.locator(".sndtile .pic.wide")
+        self.assertEqual(picks.count(), 3)
+        picks.nth(0).click(position=CORNER)
+        picks.nth(2).click(position=CORNER)
+        self.assertEqual([picks.nth(number).get_attribute("aria-pressed") for number in range(3)], ["false", "false", "true"])
+        self.assertEqual(page.locator(".bar-actions .btn.primary").text_content(), "Send · 1 approved")
+        answers = self.send(page, "Send · 1 approved")
+        self.assertEqual(sorted(name for name, said in self.said(answers).items() if said.get("approved")), ["cry-3"])
+
+
+class ApprovingACandidateOfAVoiceInAVerdict(Candidates):
+    kind = "verdict"
+
+    def test_approving_one_takes_the_approval_away_from_the_others_and_all_good_approves_one_for_a_subject(self) -> None:
+        page = self.open()
+        page.locator('.card[data-id="cry-2"] [data-a=approve]').click()
+        page.locator('.card[data-id="cry-3"] [data-a=approve]').click()
+        self.assertEqual(page.locator('.card[data-id="cry-2"]').get_attribute("data-v"), None)
+        self.assertEqual(page.locator('.card[data-id="cry-3"]').get_attribute("data-v"), "approve")
+        page.locator(".vgo").click()
+        page.locator(".sheet .primary").click()
+        page.locator(".sheet", has_text="only one candidate of a voice is approved").wait_for()
+        page.locator(".sheet .primary").click()
+        self.assertEqual(page.locator('.card[data-id="cry"]').get_attribute("data-v"), None)
+        self.assertEqual(page.locator(".card[data-id^=cry][data-v=approve]").count(), 1)
+
+
+class ReadingAVoice(SoundCase):
+    """A voice is read against what was asked of it: who speaks, its pitch with the spread and the voiced fraction, and the band that its recipe states."""
+
+    band: dict = {"between_hz": [150, 250]}
+    shown = "150–250 Hz"
+
+    def list(self, art: Path, items: "list[dict]") -> None:
+        super().list(art, items)
+        cry = next(item for item in items if item["subject"] == "cry")
+        cry["sound"] = {"genre": "voice", "voice": {"description": "an old woman, warm", "text": "Who goes there?", "band": self.band}}
+        formats.write(art / "sources.json", "sources", {"items": items})
+
+    def sounds(self) -> dict:
+        found = super().sounds()
+        measures = found["items"]["cry"]["measures"]
+        found["items"]["cry"]["measures"] = {**measures, "pitch": {**measures["pitch"], "spread_semitones": 5.825}}
+        return found
+
+    def test_the_pitch_its_spread_the_band_and_who_was_asked_for_are_next_to_the_voice(self) -> None:
+        for name, size in SIZES:
+            with self.subTest(name):
+                if name != SIZES[0][0]:
+                    self.doCleanups()
+                    self.setUp()
+                page = self.open(size)
+                text = page.locator('.tile[data-id="cry"] .sinfo').text_content()
+                for expected in ("Voice asked for: an old woman, warm", "Pitch", "182 Hz (150–210)", "Spread", "5.83 semitones", "Voiced", "70%", "Band", self.shown):
+                    self.assertIn(expected, text)
+                self.assertNotIn("Band", page.locator('.tile[data-id="theme"] .sinfo').text_content(), "a sound that is no voice has no band")
+                self.no_sideways_scroll(page)
+
+    def test_the_band_and_the_voice_are_there_without_the_audio_environment_too(self) -> None:
+        self.ready = False
+        self.doCleanups()
+        self.setUp()
+        text = self.open().locator('.tile[data-id="cry"] .sinfo').text_content()
+        self.assertIn(self.shown, text)
+        self.assertIn("an old woman, warm", text)
+        self.assertNotIn("Pitch", text, "nothing was measured")
+
+
+class ReadingAVoiceWithABandInSemitones(ReadingAVoice):
+    band = {"around_hz": 200, "semitones": 12}
+    shown = "100–400 Hz"
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -225,6 +225,7 @@ export function openBig({ items, index, frame = 0, draw = false, tab = 'big', pa
       onclick: () => {
         if (value === 'almost' && item().type !== 'audio') { drawing = true; tab = 'big'; render(); return; }  // a sound is not drawn on: its note is written below
         if (value === 'approve' && now !== value && page.seriesRoom && !page.seriesRoom(item())) { page.seriesFull(item()); return; }  // a series is approved together, and its places are taken
+        if (value === 'approve' && now !== value && page.unapproveOthers) page.unapproveOthers(item());  // one voice for each subject
         page.set(item().id, now === value ? null : value);
         buildVerdicts();
         view.fit(...room());

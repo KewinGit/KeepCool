@@ -2,7 +2,7 @@
 
 Two sounds that differ in loudness are hard to compare: the louder one tends to win. So the page plays a listening copy of each
 sound, made by the audio environment (audio.py, "listen") at the same loudness, and shows next to it the measures of the original:
-its length, its loudness, its true peak and, for a voice, its pitch. This module makes both, when the page of a round is built.
+its length, its loudness, its true peak and, for a voice, its pitch (median, the 10th and 90th percentile, the spread between them in semitones, and the voiced fraction). This module makes both, when the page of a round is built.
 
 What it guarantees:
 
@@ -62,12 +62,36 @@ def _kept(path: Path) -> dict:
     return document["items"] if document.get("target") == TARGET else {}
 
 
+def pitch_measures(found: dict) -> "dict | None":
+    """The pitch of a measured sound as it is kept and shown: {"median_hz", "p10_hz", "p90_hz", "voiced", "spread_semitones"?}; None if it was measured without a pitch.
+
+    The spread (10th to 90th percentile, in semitones) is left out for a voice with no steady pitch: it has no percentiles."""
+    pitch = found.get("pitch")
+    if not isinstance(pitch, dict):
+        return None
+    shown = {"median_hz": pitch.get("f0_median_hz"), "p10_hz": pitch.get("f0_p10_hz"), "p90_hz": pitch.get("f0_p90_hz"), "voiced": pitch.get("voiced_fraction")}
+    spread = formats.pitch_spread(shown["p10_hz"], shown["p90_hz"])
+    if spread is not None:
+        shown["spread_semitones"] = spread
+    return shown
+
+
+def _with_spread(entry: dict) -> dict:
+    """A kept entry whose pitch was measured before the spread was kept, with the spread worked out from its percentiles (as approvals and the export do)."""
+    pitch = entry["measures"].get("pitch")
+    if isinstance(pitch, dict) and "spread_semitones" not in pitch:
+        spread = formats.pitch_spread(pitch.get("p10_hz"), pitch.get("p90_hz"))
+        if spread is not None:
+            return {**entry, "measures": {**entry["measures"], "pitch": {**pitch, "spread_semitones": spread}}}
+    return entry
+
+
 def _measures_of(found: dict) -> dict:
     """The numbers the page shows of a measured sound."""
     shown: dict = {name: found.get(name) for name in ("duration_s", "loudness_lufs", "active_rms_dbfs", "true_peak_dbfs")}
-    pitch = found.get("pitch")
-    if isinstance(pitch, dict):
-        shown["pitch"] = {"median_hz": pitch.get("f0_median_hz"), "p10_hz": pitch.get("f0_p10_hz"), "p90_hz": pitch.get("f0_p90_hz"), "voiced": pitch.get("voiced_fraction")}
+    pitch = pitch_measures(found)
+    if pitch is not None:
+        shown["pitch"] = pitch
     return shown
 
 
@@ -110,7 +134,7 @@ def _prepare(project: Path, folder: Path, sounds: "list[dict]", home: "str | Pat
         old = before.get(item["id"])
         copy = old.get("copy") if isinstance(old, dict) else None
         if isinstance(old, dict) and old.get("sha256") == digest and isinstance(copy, dict) and isinstance(old.get("measures"), dict) and (folder / str(copy.get("file"))).is_file() and old.get("loop") == _is_loop(item):
-            made[item["id"]] = old
+            made[item["id"]] = _with_spread(old)
         else:
             wanted.append((item, source, digest))
     if wanted:

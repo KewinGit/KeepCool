@@ -43,8 +43,8 @@ entry, and the other entries go on.
 
 An animation may also keep its parts file (files.parts, copied from the round: the export reads the points named "origin"
 from it) and the "loop" and "signals" its item carried from the project's sources.json; see export.py for what they mean.
-An approved sound (an entry of type "audio") keeps what its round said of it, under "sound": {"genre", "loop", "measures", "provenance"}: the genre and the loop
-from the item's "sound", the measures of listening/listening.json of the round (only if they were made from this very file), the provenance of the item. In a series
+An approved sound (an entry of type "audio") keeps what its round said of it, under "sound": {"genre", "loop", "voice", "measures", "provenance"}: the genre and the loop
+from the item's "sound", for a voice its "voice" (the description, the text and the language it was asked for), the measures of listening/listening.json of the round (only if they were made from this very file), the provenance of the item. In a series
 the entry's "sound" has the genre and the loop, and each member of "files": "series" has its own "measures" and "provenance". An entry with a "sound" makes the
 registry version 3; see formats.py.
 If keepcool.json says "export": {"on_approval": true, ...}, store() exports the families it stored animations or sounds of.
@@ -190,10 +190,14 @@ def store(project: "str | Path", round_name: str) -> dict:
         taken = {entry["id"] for entry in found["approved"]}
         planned: "list[tuple[dict, dict]]" = []
         series, loose = _series_of(document, asked)
+        crowded = _crowded_voices(document, loose)
         for vote in loose:
             identifier = vote.get("id")
             if (round_name, identifier) in done:
                 answer["kept"].append(done[(round_name, identifier)])
+                continue
+            if identifier in crowded:
+                answer["problems"].append({"item": str(identifier), "problem": f'a voice is one of the alternatives of its subject, and {crowded[identifier]} of this round are approved: none of them is kept, because nothing says which one is meant. Approve one candidate for each subject, or make the recipe a series'})
                 continue
             try:
                 planned.append((vote, _plan(project, folder.resolve(), document, vote)))
@@ -247,6 +251,22 @@ def store(project: "str | Path", round_name: str) -> dict:
     if any(earlier.values()):
         answer["earlier"] = {name: ids for name, ids in earlier.items() if ids}
     return answer
+
+
+def _crowded_voices(document: dict, votes_of: "list[dict]") -> "dict[str, str]":
+    """The candidates of a voice that are approved together with another candidate of the same subject: {id: the ids of all of them, as text}.
+
+    The candidates of a voice are alternatives of one voice, which a project uses as the reference of its own voice service. The page lets one be approved for each
+    subject, so several arriving together is not what a person chose (an answer written by hand, say), and KeepCool does not pick one for them: none is kept, and each
+    is told. A series of voices (the recipe says "series") is the way to approve several, and is not looked at here."""
+    by_subject: "dict[str, list[str]]" = {}
+    items = {item.get("id"): item for item in document["items"]}
+    for vote in votes_of:
+        item = items.get(vote.get("id"), {})
+        said = item.get("sound") if isinstance(item.get("sound"), dict) else {}
+        if item.get("type") == "audio" and said.get("genre") == "voice" and isinstance(item.get("subject"), str):
+            by_subject.setdefault(item["subject"].strip().casefold(), []).append(str(vote.get("id")))
+    return {name: ", ".join(f'"{each}"' for each in names) for names in by_subject.values() if len(names) > 1 for name in names}
 
 
 def _series_of(document: dict, asked: "list[dict]") -> "tuple[dict[str, tuple[int, list[dict]]], list[dict]]":
@@ -339,7 +359,7 @@ def _plan_series(project: Path, folder: Path, document: dict, subject: str, size
         copies.append((source, name))
         members.append({"item": one["id"], "file": name, **({"origin": one["origin"]} if one["origin"] else {}), **{key: one["sound"][key] for key in ("measures", "provenance") if key in one.get("sound", {})}})
     assert first is not None
-    shared = {key: first["sound"][key] for key in ("genre", "loop") if key in first.get("sound", {})}  # what the sounds of one subject have in common; each member has its own measures and provenance
+    shared = {key: first["sound"][key] for key in ("genre", "loop", "voice") if key in first.get("sound", {})}  # what the sounds of one subject have in common; each member has its own measures and provenance
     return {"id": rounds.slug(subject) or "series", "item": first["item"], "items": [member["item"] for member in members], "copies": copies, "files": {"series": members}, "origin": None, "series": size, "adopt": None, **({"sound": shared} if shared else {})}
 
 
@@ -419,12 +439,24 @@ def _sound_of(folder: Path, item: dict, source: Path) -> dict:
     if said.get("genre") in formats.GENRES:
         sound["genre"] = said["genre"]
     sound["loop"] = said.get("loop") is True
+    voice = _voice_of(said)
+    if voice:
+        sound["voice"] = voice
     measures = _measured_in_round(folder, item["id"], source)
     if measures:
         sound["measures"] = measures
     if isinstance(item.get("provenance"), dict):
         sound["provenance"] = item["provenance"]
     return sound
+
+
+def _voice_of(said: dict) -> dict:
+    """What an approved voice keeps of how it was asked for: the description, the text and the language, as the item says them; nothing for a sound that is no voice.
+
+    The band, the number of candidates and the rest of what a recipe says of a voice are about the round that made it, not about the voice that was chosen."""
+    voice = said.get("voice") if said.get("genre") == "voice" else None
+    kept = {name: voice[name] for name in formats.STORED_VOICE if isinstance(voice, dict) and name in voice}
+    return kept if not formats.stored_voice_problems(kept, "voice") else {}
 
 
 def _measured_in_round(folder: Path, identifier: str, source: Path) -> dict:
@@ -436,6 +468,11 @@ def _measured_in_round(folder: Path, identifier: str, source: Path) -> dict:
     except (OSError, formats.FormatError, AttributeError):
         return {}
     kept = {name: made["measures"][name] for name in formats.STORED_MEASURES if name in made["measures"]}
+    pitch = kept.get("pitch")
+    if isinstance(pitch, dict) and "spread_semitones" not in pitch:  # measures made before the spread was kept
+        spread = formats.pitch_spread(pitch.get("p10_hz"), pitch.get("p90_hz"))
+        if spread is not None:
+            kept["pitch"] = {**pitch, "spread_semitones": spread}
     return kept if not formats.stored_measures_problems(kept, "measures") else {}
 
 

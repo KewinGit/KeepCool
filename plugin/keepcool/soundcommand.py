@@ -5,7 +5,7 @@ keepcool.json, the same kind that a source of rounds uses. It is run once for ea
 very line on this machine (trust.py), without a shell, in the folder it declares, and the program is found as rounds.find_program() finds it. It is the
 contract of this module that other people's tools are written against; the README has it for them, with an example. In short:
 
-- The command is given one file, the job, of the kind "soundjob" (format "keepcool/soundjob", version 1: the version of the contract), by its path: it is
+- The command is given one file, the job, of the kind "soundjob" (format "keepcool/soundjob", version 1 or 2: the version of the contract), by its path: it is
   the argument {job} of the command line, and the variable KEEPCOOL_JOB. A path and not the standard input, because a command line of KeepCool already
   has its places for paths ({out} for the folder, as in a source of rounds), a tool that reads a file needs no special case for it, and the job can be
   kept and looked at when a sound is wrong. The job says: "item" (its id in the round), "recipe" ({"name", "family", "sound", "parameters"}: what the recipe
@@ -13,7 +13,10 @@ contract of this module that other people's tools are written against; the READM
   allowed, they are the command's own), "subject", "variant" (the place of the seed among those of the subject, from 1), "seed" (a whole number, the same
   for the same sound whenever it is made again), "prompt" and "negative" (the words of the style, the subject and the rules that hold for this sound,
   built as for a picture), "rules" (which rule gave which words: [{"id", "scope", "prompt"?, "negative"?}], so that the command can tell the words of the
-  recipe from those of a rule) and "out", the folder to write into, which is also {out} and KEEPCOOL_OUT.
+  recipe from those of a rule) and "out", the folder to write into, which is also {out} and KEEPCOOL_OUT. A job of a voice (genre "voice") also has "voice", and is
+  then of version 2 (a job of any other sound stays version 1, as it was): {"description", "text", "language"?, "candidates"?, "band"?}, what formats.voice_problems()
+  reads. The command speaks "text" in the voice that "description" says, and each seed is another candidate; "band" is only told (KeepCool measures the pitch
+  itself and marks what is out of the band, it never asks the command to keep to it).
 - The command writes into "out", which is empty and its own: exactly one sound, a file of a kind that rounds take (wav, flac, ogg, opus, mp3: the
   content must be what the name says), and, if it can, provenance.json: a file of the kind "provenance" (formats.py) that says who made the sound (the
   "generator" and its "generator_version"), the "parameters" and "seed" it used, and each of the "layers" it put the sound together from, with its
@@ -71,10 +74,14 @@ class Made:
 
 
 def job_document(job: dict, out: Path) -> dict:
-    """What the command is given for a job of a recipe: see the top of this file. job is a job of recipes.plan() whose recipe has a generator."""
+    """What the command is given for a job of a recipe: see the top of this file. job is a job of recipes.plan() whose recipe has a generator.
+
+    A voice is told at the top of the job ("voice") and not in "recipe.sound", where the rest of what the recipe says of the sound is: it is what the command
+    makes the sound from, not a property of the sound. The kind of file is then written in version 2 of the contract (formats.py); any other job is version 1."""
+    sound = {name: value for name, value in job["sound"].items() if name != "voice"}
     return {
         "item": job["item"],
-        "recipe": {"name": job["recipe"]["name"], "family": job["family"], "sound": job["sound"], "parameters": job["parameters"]},
+        "recipe": {"name": job["recipe"]["name"], "family": job["family"], "sound": sound, "parameters": job["parameters"]},
         "subject": job["subject"],
         "variant": job["variant"],
         "seed": job["seed"],
@@ -82,6 +89,7 @@ def job_document(job: dict, out: Path) -> dict:
         "negative": job["negative"],
         "rules": job["rules"],
         "out": str(out),
+        **({"voice": job["sound"]["voice"]} if "voice" in job["sound"] else {}),
     }
 
 

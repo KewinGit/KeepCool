@@ -7,10 +7,24 @@ import { soundButton } from './sound.js';
 const number = (value, digits = 3) => Number(value).toLocaleString(document.documentElement.lang, { maximumSignificantDigits: digits });
 const has = (value) => typeof value === 'number' && Number.isFinite(value);
 
-/** The measures of a sound as [name, text] pairs, for a chip each; nothing for a sound that was not measured. */
+/** The band of pitch a voice recipe states, in Hz as [low, high], or null: "between_hz", or "around_hz" plus or minus "semitones" (1 if not said), as the check sound-pitch reads it. */
+export function bandOf(item) {
+  const voice = (item.sound || {}).voice;
+  const band = voice && voice.band;
+  if (!band) return null;
+  if (Array.isArray(band.between_hz) && band.between_hz.length === 2 && band.between_hz.every(has)) return band.between_hz;
+  if (has(band.around_hz)) {
+    const factor = 2 ** ((has(band.semitones) ? band.semitones : 1) / 12);
+    return [band.around_hz / factor, band.around_hz * factor];
+  }
+  return null;
+}
+
+/** The measures of a sound as [name, text] pairs, for a chip each; nothing for a sound that was not measured (and for a voice, the band its recipe states, if it states one). */
 export function measureChips(words, item) {
   const measures = item.measures;
-  if (!measures) return [];
+  const band = bandOf(item);
+  if (!measures) return band ? [[words.measureNames.band, `${number(band[0])}–${number(band[1])} Hz`]] : [];
   const chips = [];
   if (has(measures.duration_s)) chips.push([words.measureNames.duration, `${number(measures.duration_s)} s`]);
   if (has(measures.loudness_lufs)) chips.push([words.measureNames.loudness, `${number(measures.loudness_lufs)} LUFS`]);
@@ -20,7 +34,10 @@ export function measureChips(words, item) {
   if (pitch && has(pitch.median_hz)) {
     const spread = has(pitch.p10_hz) && has(pitch.p90_hz) ? ` (${number(pitch.p10_hz)}–${number(pitch.p90_hz)})` : '';
     chips.push([words.measureNames.pitch, `${number(pitch.median_hz)} Hz${spread}`]);
+    if (has(pitch.spread_semitones)) chips.push([words.measureNames.spread, words.semitones(number(pitch.spread_semitones))]);
+    if (has(pitch.voiced)) chips.push([words.measureNames.voiced, `${Math.round(pitch.voiced * 100)}%`]);
   }
+  if (band) chips.push([words.measureNames.band, `${number(band[0])}–${number(band[1])} Hz`]);
   return chips;
 }
 
@@ -44,8 +61,11 @@ export function soundDetails(words, item, marks) {
   const chips = measureChips(words, item).map(([name, text]) => h('span', { class: 'mchip' }, h('small', {}, name), text));
   if (sound.loop) chips.push(h('span', { class: 'mchip loop' }, icon('loop'), words.loops));
   const said = [heardLine(words, item), sound.loop ? words.loopHint : ''].filter(Boolean).join(' ');
+  const voice = sound.voice || {};  // who speaks and what is said, so that the pitch is read against the voice that was asked for
+  const asked = voice.description ? h('p', { class: 'mut small voice' }, `${words.voiceAsked}: ${voice.description}`) : '';
   const shown = (marks || []).map((mark) => h('div', { class: 'mk' }, icon('warn'), h('div', {}, h('span', { class: 'mkt' }, mark.text), mark.measures && markNumbers(mark.measures) ? h('span', { class: 'mkm' }, markNumbers(mark.measures)) : '')));
   return h('div', { class: 'sinfo', 'data-id': item.id },
+    asked,
     chips.length ? h('div', { class: 'mchips' }, chips) : '',
     said ? h('p', { class: 'slevel' + (item.listening ? '' : ' own') }, said) : '',
     shown.length ? h('div', { class: 'marks', role: 'group', 'aria-label': words.soundChecks }, shown) : '');

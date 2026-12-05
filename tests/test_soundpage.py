@@ -103,7 +103,7 @@ class Making(Case):
     def test_only_a_voice_has_its_pitch_looked_for(self) -> None:
         made = self.prepare()
         assert made is not None
-        self.assertEqual(made["items"]["cry"]["measures"]["pitch"], {"median_hz": 182.0, "p10_hz": 150.0, "p90_hz": 210.0, "voiced": 0.7})
+        self.assertEqual(made["items"]["cry"]["measures"]["pitch"], {"median_hz": 182.0, "p10_hz": 150.0, "p90_hz": 210.0, "voiced": 0.7, "spread_semitones": 5.825})
         self.assertNotIn("pitch", made["items"]["hit"]["measures"])
         self.assertEqual(sorted((sorted(names), pitch) for names, pitch in self.program.measured), [(["cry"], True), (["hit", "theme"], False)])
 

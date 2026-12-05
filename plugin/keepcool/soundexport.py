@@ -11,6 +11,9 @@ members of that series. They are written as files of the format the project aske
           "genre": "effect", "loudness": {"method": "lufs", "level": -16.01, "target": -16.0, "limited": false}, "true_peak_dbfs": -3.2, "gain_db": 2.4,
           "seed": 1234, "provenance": {...}, "notes": []}, ...]}}}
 
+A voice (genre "voice") has two more fields in each variant: "voice", {"description", "text", "language"?} (what it was asked for), and "pitch", {"median_hz",
+"p10_hz", "p90_hz", "spread_semitones", "voiced_fraction"} (what was measured), so that the project can use the file as the reference of its own voice service.
+
 What it guarantees, besides what the export of the sheets does (export.py):
 
 - The work on the sound (reading, channels, sample rate, gain, encoding, measuring) is done by the audio environment (audio.py, audiolab/exporting.py), in one call
@@ -34,6 +37,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from . import approvals, audio, formats, inside, rounds
 
@@ -254,6 +258,25 @@ def make(project: Path, folder: Path, groups: "list[tuple[str, list[dict]]]", wa
     return [_made(family, earlier[family.name]) for family in families]
 
 
+def _voice_fields(about: dict, measures: Any) -> dict:
+    """What the description of a voice has besides what every sound has: {"voice": {"description", "text", "language"?}, "pitch": {...}}; nothing for a sound that is no voice.
+
+    The pitch is the one measured when the round's page was opened, on the sound as it was made (a change of loudness or of the format does not move it): the
+    median and the 10th and 90th percentile of the fundamental in Hz, the spread between them in semitones, and the voiced fraction. It is left out if the
+    sound was never measured (a round whose page was never opened); the voice is not. Each is there whenever the entry has it. A project reads them to use the sample as the reference of its own voice service."""
+    if about.get("genre") != "voice":
+        return {}
+    voice = about.get("voice")
+    found: dict = {"voice": {name: voice[name] for name in formats.STORED_VOICE if name in voice}} if isinstance(voice, dict) else {}  # a voice approved before it was kept has a pitch and no description
+    pitch = measures.get("pitch") if isinstance(measures, dict) else None
+    if isinstance(pitch, dict):
+        spread = pitch.get("spread_semitones")
+        if spread is None:
+            spread = formats.pitch_spread(pitch.get("p10_hz"), pitch.get("p90_hz"))
+        found["pitch"] = {"median_hz": pitch.get("median_hz"), "p10_hz": pitch.get("p10_hz"), "p90_hz": pitch.get("p90_hz"), "spread_semitones": spread, "voiced_fraction": pitch.get("voiced")}
+    return found
+
+
 def _made(family: Family, earlier: "dict[str, str]") -> dict:
     sounds: dict = {}
     limited = []
@@ -264,6 +287,7 @@ def _made(family: Family, earlier: "dict[str, str]") -> dict:
             about = entry.get("sound", {}) if isinstance(entry.get("sound"), dict) else {}
             provenance = member.get("provenance") if "series" in entry["files"] else about.get("provenance")
             loop = about.get("loop") is True
+            measures = member.get("measures") if "series" in entry["files"] else about.get("measures")
             notes = list(result["notes"])
             if loop and result["format"] == "mp3":
                 notes.append("a loop in MP3 has a little silence at both ends, so it will not repeat without a gap: use ogg or wav for loops")
@@ -283,6 +307,7 @@ def _made(family: Family, earlier: "dict[str, str]") -> dict:
                     "seed": provenance["seed"] if isinstance(provenance, dict) and type(provenance.get("seed")) is int else None,
                     "provenance": provenance if isinstance(provenance, dict) else None,
                     "notes": notes,
+                    **_voice_fields(about, measures),
                 }
             )
             if result["limited"]:

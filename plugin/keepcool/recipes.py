@@ -65,6 +65,10 @@ parameters read; on a recipe of pictures the same names are the project's own. T
   go where the words of the recipe go (the tags of the music workflow, the prompt of the effect one) and their negative words to the negative prompt where the
   workflow has one; a workflow with none (music) has them left out, and the plan says so.
 
+A recipe made by a command may also be a recipe of voices: its "voice" ({"description", "text", "language", "candidates", "band"}, on the recipe or on a subject, field by
+field with the subject winning) says who speaks and what is said, "candidates" stands for the seeds (1 to N), and the job of such a recipe carries it in "sound" (see
+formats.voice_problems, soundcommand.py and the README, "Designing a voice").
+
 A job of a sound carries "sound" (what the recipe says), and provenance_of() says where the sound came from, in the shape that formats.provenance_problems
 checks; both go into the item of the round (generate.py).
 
@@ -603,7 +607,7 @@ def _whole_names(document: dict) -> "set[str]":
     for subject in document["subjects"]:
         name = subject["name"]
         slug = rounds.slug(name)
-        if first.setdefault(slug, name) != name and all(len(slug) + len(f"-{seed}") > 60 for seed in _seeds(subject.get("seeds", document.get("seeds")))):
+        if first.setdefault(slug, name) != name and all(len(slug) + len(f"-{seed}") > 60 for seed in _seeds_of(document, subject, quiet=True)):
             found.add(name)
     return found
 
@@ -746,7 +750,7 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     style = work.style(style_name)
     if style_name and style is None:
         return None
-    seeds = _seeds(subject.get("seeds", document.get("seeds")))
+    seeds = _seeds_of(document, subject)
     nodes = document.get("nodes", {})
     layers = [("style", style.get("parameters", {})) if style else None, ("recipe", document.get("parameters", {})), ("subject", subject.get("parameters", {}))]
     parameters: dict = {}
@@ -814,14 +818,56 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     return jobs
 
 
+def _voice_of(document: dict, subject: dict) -> Any:
+    """What a subject says of its voice: the "voice" of the recipe with the fields of the subject's own over it, one by one (a recipe says the line once, each subject says who speaks).
+
+    Anything that is not an object is returned as it is, for formats.voice_problems to say what is wrong with it."""
+    found: dict = {}
+    for source in (document, subject):
+        if "voice" not in source:
+            continue
+        if not isinstance(source["voice"], dict):
+            return source["voice"]
+        found.update(source["voice"])
+    return found or None
+
+
+def _seeds_of(document: dict, subject: dict, quiet: bool = False) -> "list[int]":
+    """The seeds of a subject: its own, the recipe's, or for a voice that says only its number of candidates, 1 to N.
+
+    quiet: a subject whose seeds cannot be told gives none, instead of a RecipeError (the caller is looking at names, and the real problem is told where the jobs are made)."""
+    if "seeds" in subject or "seeds" in document:
+        return _seeds(subject.get("seeds", document.get("seeds")))
+    try:
+        return _candidate_seeds(document, subject)
+    except RecipeError:
+        if quiet:
+            return []
+        raise
+
+
+def _candidate_seeds(document: dict, subject: dict) -> "list[int]":
+    """The seeds of a voice that says only how many candidates it has: 1, 2, ... up to that number."""
+    voice = _voice_of(document, subject)
+    count = voice.get("candidates") if isinstance(voice, dict) else None
+    if type(count) is not int or not 1 <= count <= formats.MOST_CANDIDATES:
+        raise RecipeError(f'the subject {formats._show(subject.get("name"))} has no "seeds", so its voice must say how many "candidates" it has: a whole number from 1 to {formats.MOST_CANDIDATES}, found {formats._show(count)}.')
+    return list(range(1, count + 1))
+
+
 def _sound_of(work: "_Work", subject: dict, parameters: dict, seeds: "list[int]") -> dict:
     """What a subject of a recipe of sounds says of its sound (the subject over the recipe), checked; RecipeError for what cannot be made.
 
     The fields are read only here, because on a recipe of pictures the same names are the project's own."""
     document = work.document
     sound = {name: value for source in (document, subject) for name, value in formats._sound_fields(source).items()}
+    voice = _voice_of(document, subject)
+    if voice is not None:
+        sound["voice"] = voice
     nodes = document.get("nodes", {})
-    problems = formats.sound_problems(sound, "the sound") + ([] if work.by_command else formats.sound_parameter_problems(parameters, nodes, "parameters"))  # the names of the music encoder are the command's own in a recipe of a command
+    problems = _voice_kind_problems(work, sound) + formats.sound_problems(sound, "the sound") + ([] if work.by_command else formats.sound_parameter_problems(parameters, nodes, "parameters"))  # the names of the music encoder are the command's own in a recipe of a command
+    if not problems and isinstance(sound.get("voice"), dict) and "candidates" in sound["voice"] and sound["voice"]["candidates"] != len(seeds):
+        problems.append(f'the voice says {sound["voice"]["candidates"]} candidates and the subject has {len(seeds)} seeds: say one of them only, or the same number')
     if not problems:
         if "series" in sound and len(seeds) < sound["series"]:
             problems.append(f'"series" is {sound["series"]} and the subject has {len(seeds)} variant{"" if len(seeds) == 1 else "s"} (seeds): a series needs at least as many variants as it says, so give the subject more seeds')
@@ -835,6 +881,18 @@ def _sound_of(work: "_Work", subject: dict, parameters: dict, seeds: "list[int]"
     if problems:
         raise RecipeError("; ".join(problems) + ".")
     return sound
+
+
+def _voice_kind_problems(work: "_Work", sound: dict) -> "list[str]":
+    """A voice is made by a command of the project (KeepCool has no voice model, and no workflow of ComfyUI for voices): "voice" goes with a recipe that has a
+    "generator" and with the genre "voice", which it gives by itself when the recipe says none. A command recipe of the genre "voice" without a "voice" is a recipe of
+    sounds like any other (a sound of genre voice: no description, no band, no voice block in the job): the voice design is there when "voice" is."""
+    problems = []
+    if "voice" in sound and not work.by_command:
+        problems.append('"voice" is for a recipe made by a command of the project ("generator"): KeepCool does not make voices with a workflow')
+    if "voice" in sound and sound.setdefault("genre", "voice") != "voice":
+        problems.append(f'a recipe with a "voice" is of the genre "voice", and this one says {formats._show(sound["genre"])}')
+    return problems
 
 
 def _more_pictures(filled: dict, name: str) -> "list[str]":

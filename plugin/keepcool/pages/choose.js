@@ -146,7 +146,7 @@ export function buildChoose(page, main) {
     const state = h('span', {});
     const pic = h('button', { class: 'pic wide', type: 'button', onclick: () => {
       if (choices.approved[item.id]) delete choices.approved[item.id];
-      else if (page.seriesRoom(item)) choices.approved[item.id] = true;
+      else if (page.seriesRoom(item)) { page.unapproveOthers(item); choices.approved[item.id] = true; }
       else { page.seriesFull(item); return; }  // a series is approved together, and its places are taken
       page.saved();
       page.refresh();

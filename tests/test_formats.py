@@ -159,6 +159,7 @@ SAMPLES = {
         "round": "potions-02",
         "at": "2026-01-31T09:30:00Z",
         "checks": [{"rule": "r-001", "command": "look-for-two", "state": "done", "items": {"red-potion-1": [{"text": "two objects", "frame": 2}]}}],
+        "pitch": {"granny-1": {"median_hz": 180.0, "p10_hz": 170.0, "p90_hz": 190.0, "voiced": 0.9, "spread_semitones": 1.8}},
     },
     "view": {
         "title": "Potions, round 2",
@@ -389,6 +390,7 @@ SAMPLES = {
         "negative": "reverb",
         "rules": [{"id": "r-001", "scope": {"level": "project"}, "prompt": "dry", "negative": "reverb"}],
         "out": "/work/out",
+        "voice": {"description": "an old woman, warm and tired", "text": "Hello, who is there?", "language": "en", "candidates": 4, "band": {"between_hz": [120, 220]}},
     },
     "parts": {
         "parts": ["head", "sword"],
