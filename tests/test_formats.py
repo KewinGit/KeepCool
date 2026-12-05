@@ -354,6 +354,7 @@ SAMPLES = {
         ],
         "runner": {"pid": 4242, "began": "133800000000000000", "token": "abc"},
         "honours": {"desk": "0.4.2"},
+        "ignores": {"gateway": "0.4.2"},
     },
     "combinations": {
         "decisions": [
@@ -1512,6 +1513,14 @@ class RunKind(Case):
         before = {name: value for name, value in SAMPLES["run"].items() if name != "honours"}  # a state written before the field
         formats.write(self.path, "run", before)
         self.assertNotIn("honours", formats.read(self.path, "run"))
+
+    def test_the_servers_that_answered_under_another_number_are_named_with_their_version_and_a_state_without_them_still_reads(self) -> None:
+        formats.write(self.path, "run", {**SAMPLES["run"], "ignores": {"a": "0.4.2"}})
+        self.assertEqual(formats.read(self.path, "run")["ignores"], {"a": "0.4.2"})
+        for wrong in ({"a": ""}, {"a": 1}, {"": "0.4.2"}, ["a"], "a"):
+            self.refuses_with({"ignores": wrong}, '"ignores"')
+        formats.write(self.path, "run", {name: value for name, value in SAMPLES["run"].items() if name != "ignores"})  # a state written before the field
+        self.assertNotIn("ignores", formats.read(self.path, "run"))
 
 
 class Models(Case):

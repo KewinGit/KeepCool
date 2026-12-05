@@ -211,6 +211,16 @@ class TestVersion(WithFake):
         self.assertEqual((info.version, info.device, info.vram_total), ("9.9", None, None))
 
 
+class TestKeepsPromptIds(unittest.TestCase):
+    def test_a_plain_version_from_0_3_45_on_keeps_the_ids(self) -> None:
+        for version in ("0.3.45", "v0.3.45", " 0.3.46 ", "0.3.100", "0.4", "0.4.2", "1.0.0", "12.1.7"):
+            self.assertTrue(comfy.keeps_prompt_ids(version), version)
+
+    def test_an_older_or_odd_version_is_not_trusted(self) -> None:
+        for version in ("0.3.44", "0.3.9", "0.2.99", "0.3", "0", "", "nightly", "0.4.2-dev", "0.4.0rc1", "0.4.2.1", "0.3.45 (fork)", "1e9.0.0", "-1.0.0", "0.3.45\n0.1.0", None, 5):
+            self.assertFalse(comfy.keeps_prompt_ids(version), repr(version))  # type: ignore[arg-type]
+
+
 class TestSubmit(WithFake):
     def test_the_job_carries_its_round_project_and_item(self) -> None:
         job = self.comfy.submit(workflow(), round="cats 2/up", project="my project", item="cat-3")

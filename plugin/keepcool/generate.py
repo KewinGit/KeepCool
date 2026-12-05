@@ -57,8 +57,10 @@ A job that was being sent when the stop came is looked for once, after the time 
 number, for a server that gives its own): if the server has it, it is taken out as the others are; if the server cannot say, it stays as sent, and the next run looks
 for it first; if it surely has not, it is out, marked "cut" in the list of what was sent, and the next run looks for it once more, the same way, before it sends the item
 again, should the request have got there after the look. With a list of servers, a server that does not answer at all then is passed over as one that stops answering
-during a run is: the job cannot be had from it, and the item goes to another server of the list. A server that has not shown that it keeps the numbers that
-KeepCool gives (an older ComfyUI gives jobs numbers of its own) is looked through only among its newest entries: a cut job that got there and was pushed out of
+during a run is: the job cannot be had from it, and the item goes to another server of the list. A server that keeps the numbers that
+KeepCool gives (a ComfyUI of version 0.3.45 or later, as it says itself, or one that answered a sending of this or an earlier run under the number sent) is asked for the
+job by its number, and the answer is certain. A server that has not shown that it does (an older ComfyUI gives jobs numbers of its own, and a version that cannot be
+read is not trusted) is looked through only among its newest entries: a cut job that got there and was pushed out of
 them by other jobs is drawn a second time, and the run says so.
 An answer of 4xx to the sending of a job means that it was not accepted: it is out, that picture fails with the true status, and a later run may send it again within the "at_most". After an answer of 5xx the server is asked once whether it
 has the job (queue and history): if it does, it is followed; if it surely has not, the job counts as not accepted; if that could not be read, the run stops with the true status, the picture is not had, and nothing more is sent in that run.
@@ -1277,6 +1279,21 @@ class _Painter:
         changed = noted != self.state.get("honours", {})
         if changed:  # remembered, with the version of ComfyUI, for the runs after this one, which look for a job that a stopped run was sending (late)
             self.state["honours"] = noted
+        # The contrary is remembered too, with the version: a server that answered under another number than the one sent (a gateway that rebuilds the request
+        # without the number, a fork that reports the version of the ComfyUI it was made from) must not be trusted by that version in the runs after this one.
+        ignored = self.state.get("ignores")
+        ignored = ignored if isinstance(ignored, dict) else {}
+        kept = {one: then for one, then in ignored.items() if one != name}
+        if answered == number:
+            wrong = kept
+        elif version:
+            wrong = {**kept, name: version}
+        else:  # the version could not be read just now: what an earlier run noted is left as it is
+            wrong = ignored
+        if wrong != ignored:
+            if wrong or "ignores" in self.state:
+                self.state["ignores"] = wrong
+            changed = True
         if answered != number and (live := _live(_sent(self.state), self.one, each)) is not None:
             live["job"] = each["job"] = answered
             changed = True
@@ -1292,23 +1309,48 @@ class _Painter:
         """Whether the server of self.client keeps the number of a job that is sent to it, as its answers in this run showed.
 
         An older ComfyUI gives a job an id of its own, which a run that lost the answer does not know: there a job is also looked for by its round and item
-        (under_another_number). The servers of a list are told apart: one that keeps the number says nothing of the others. remembered: when this run has no
-        answer of it, what the state remembers of the runs before counts too, but only if the server has the same version of ComfyUI now: another server may
-        be at the same address since (a server on this machine and the tunnel to one on another machine can have the same one) or under the same name.
+        (under_another_number). The servers of a list are told apart: one that keeps the number says nothing of the others. What this run saw comes first: a
+        sending that was answered under another number than the one sent settles it, whatever the version says. With no sending answered yet, the version of
+        ComfyUI that this run read from the server decides when it is one that keeps the numbers (comfy.keeps_prompt_ids), so that the very first sending of a
+        plan, or the first after an update, needs no earlier run to have shown it. That reading is this run's own answer from the server in question (it is
+        read when the server is chosen and again when it is started), so it is not stale as a note of an earlier run may be, and it is used without asking
+        again: a stop must not wait for one more question. remembered: when neither of those settles it, what the state remembers of the runs before counts
+        too, but only if the server has the same version of ComfyUI now: another server may be at the same address since (a server on this machine and the
+        tunnel to one on another machine can have the same one) or under the same name.
+
+        Two limits of "ignores", accepted: it lives in the state of one plan, so a new plan starts without it and trusts the version until a sending of that plan is
+        answered under another number; and it holds only at an equal version, so a gateway in front of a ComfyUI that was updated is trusted by its version again
+        until its first answer under another number.
         """
         name = self.server_name()
         if name in self.kept:
             return self.kept[name]
+        version = self.version_now() if remembered else self.read_version()  # looking for a job that a stopped run was sending (late) may ask the server, a stop does not
+        ignores = self.state.get("ignores")
+        if version is not None and isinstance(ignores, dict) and ignores.get(name) == version:
+            return False  # an earlier run saw this server, at this version, answer under another number: its version says nothing (send); at another version it is asked again
+        if comfy.keeps_prompt_ids(version):
+            return True
         notes = self.state.get("honours")
         then = notes.get(name) if remembered and isinstance(notes, dict) else None
-        return then is not None and then == self.version_now()
+        return then is not None and then == version
+
+    def read_version(self) -> "str | None":
+        """The version of ComfyUI of the server of self.client, as this run read it when it chose or started that server; None if it has not (and nothing is asked)."""
+        return self.versions.get(self.current) if self.pool is not None and self.current else self.version
 
     def version_now(self) -> "str | None":
-        """The version of ComfyUI of the server of self.client, as this run read it, or as it says now; None if it cannot be had."""
-        known = self.versions.get(self.current) if self.pool is not None and self.current else self.version
+        """The version of ComfyUI of the server of self.client, as this run read it, or as it says now; None if it cannot be had.
+
+        With a list of servers a job that a stopped run was sending is looked for before any server is chosen for a job (use() only points at the server it was sent to),
+        so this run has not read that server's version yet: what is asked is kept, as take() keeps it.
+        """
+        known = self.read_version()
         if known is None:
             with contextlib.suppress(comfy.ComfyError):
                 known = self.client.version().version
+            if known is not None and self.pool is not None and self.current:
+                self.versions[self.current] = known
         return known
 
     def after_a_fault(self, each: dict, number: str, fault: "comfy.ServerFault") -> bool:
@@ -1499,7 +1541,7 @@ class _Painter:
         """Looks once more, before an item is sent again, for a job that a stopped run was sending for it and that the server did not have a moment later (cut).
 
         The server may have been still reading the request when cancel() looked, and queued the job afterwards: then it is the job of the item again and is
-        followed, and nothing is sent for it a second time. A server that keeps the numbers that KeepCool gives has it under its number, or never will. One that
+        followed, and nothing is sent for it a second time. A server that keeps the numbers that KeepCool gives (honours: by its version, or by an answer) has it under its number, or never will. One that
         has not shown that it does (an older ComfyUI gives jobs numbers of its own) is asked for a job of the item under a number that the state does not know,
         waiting, running or ended, among the newest entries of its history only: if it is not there, or they are too long to be read, the item is sent again
         and the run says, once, that a job that got there and was pushed out of them by other jobs is drawn a second time.

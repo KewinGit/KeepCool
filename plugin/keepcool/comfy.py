@@ -194,6 +194,30 @@ class ServerInfo:
     vram_free: "int | None"
 
 
+# The first release of ComfyUI whose POST /prompt keeps a "prompt_id" given in the request instead of drawing a new one: 0.3.45. The change is
+# commit 260a5ca5d9997bfa1cec5a4922cb066187e6daf0 of github.com/comfyanonymous/ComfyUI ("Allow the prompt request to specify the prompt ID", pull request
+# 8189, 2025-07-14), which reads `prompt_id = str(json_data.get("prompt_id", uuid.uuid4()))` in server.py. The tag v0.3.44 does not contain it and v0.3.45
+# (comfyui_version.py: `__version__ = "0.3.45"`) is the first that does. A server of this version or a later one answers for certain whether a job under a number
+# KeepCool gave is there; an older one gives its own numbers.
+PROMPT_ID_KEPT_FROM = (0, 3, 45)
+
+_PLAIN_VERSION = re.compile(r"v?(\d{1,6})\.(\d{1,6})(?:\.(\d{1,6}))?")
+
+
+def keeps_prompt_ids(version: "str | None") -> bool:
+    """Whether a ComfyUI of this version, as /system_stats says it, keeps the prompt_id that a job is sent with (PROMPT_ID_KEPT_FROM).
+
+    Only a plain dotted number is read ("0.3.45", "v0.4"): anything else (a missing version, a suffix such as "-dev" or "rc1", a fork's own scheme, a
+    number with too many parts) is not trusted, because a wrong yes would make a run say with certainty that a job is not there when it may be.
+    """
+    if not isinstance(version, str):
+        return False
+    found = _PLAIN_VERSION.fullmatch(version.strip())
+    if found is None:
+        return False
+    return tuple(int(part or 0) for part in found.groups()) >= PROMPT_ID_KEPT_FROM
+
+
 @dataclass(frozen=True)
 class QueuedJob:
     """A job in the queue. round, project and item are known only for jobs that KeepCool sent; ours is true if this client sent it."""

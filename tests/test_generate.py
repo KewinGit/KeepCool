@@ -28,6 +28,7 @@ from .pictures_for_tests import png
 from .test_checks import front_matter
 from .test_pixel import GREEN_PNG, Stand
 
+OLD_COMFYUI = "0.3.10"  # a ComfyUI before 0.3.45, which gives a job an id of its own
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin"
 DOOR = PLUGIN / "kc.py"
@@ -848,7 +849,7 @@ class Stopping(Case):
 
     def test_a_server_that_gives_its_own_ids_has_the_job_that_was_being_sent_taken_out_too(self) -> None:
         # An older ComfyUI keeps the job under an id of its own: the number that was sent is nowhere, and the job is found by its round and item.
-        self.fake.own_ids = True
+        self.fake.own_ids, self.fake.comfyui_version = True, OLD_COMFYUI
         self.stopped_just_after_the_server_took_the_job()
         self.assertEqual(len(self.fake.history), 3)  # the job that was taken out, and the two pictures
 
@@ -947,7 +948,7 @@ class Stopping(Case):
         self.assertTrue(any("got to the server after all" in line for line in self.said), self.said)
 
     def test_a_job_that_got_to_a_server_that_gives_its_own_ids_after_the_stop_and_ended_is_fetched_and_not_sent_again(self) -> None:
-        self.fake.own_ids = True
+        self.fake.own_ids, self.fake.comfyui_version = True, OLD_COMFYUI
         made = self.plan()
         real, held = Comfy.submit, []
 
@@ -1035,7 +1036,7 @@ class Stopping(Case):
         self.assertEqual((result["stopped"], result["made"]), (True, 1))
 
     def test_a_cut_job_pushed_out_of_the_newest_entries_of_an_older_server_is_drawn_again_within_the_yes_and_the_run_says_so(self) -> None:
-        self.fake.own_ids = True
+        self.fake.own_ids, self.fake.comfyui_version = True, OLD_COMFYUI
         made = self.plan()
         self.held_while_sending(made)()
         self.others_ran(comfy.RECENT_HISTORY)  # from the page of ComfyUI, before the next run
@@ -1052,7 +1053,7 @@ class Stopping(Case):
         self.assertNotIn("cut", entry)
 
     def test_newest_entries_of_an_older_server_too_long_to_be_read_do_not_stop_the_run_and_it_says_so(self) -> None:
-        self.fake.own_ids = True
+        self.fake.own_ids, self.fake.comfyui_version = True, OLD_COMFYUI
         self.client_options["max_answer"] = 200_000
         made = self.plan()
         self.held_while_sending(made, "red-potion-1")
@@ -1084,6 +1085,7 @@ class Stopping(Case):
 
     def test_an_answer_of_5xx_with_a_history_too_long_to_read_leaves_the_job_to_a_later_run(self) -> None:
         self.client_options["max_answer"] = 200_000
+        self.fake.comfyui_version = OLD_COMFYUI  # a server of a version that keeps the numbers can say for certain that the job is not there, whatever its history
         self.others_ran(1, 300_000)
         made = self.plan()
         real, faults = Comfy.submit, []
@@ -1102,7 +1104,7 @@ class Stopping(Case):
         self.assertIn("history could not be read", entry["out"])
 
     def test_an_earlier_job_of_the_item_that_failed_does_not_hide_the_one_that_a_stop_cut_on_an_older_server(self) -> None:
-        self.fake.own_ids = True
+        self.fake.own_ids, self.fake.comfyui_version = True, OLD_COMFYUI
         self.fake.explode["red-potion-2"] = ["oom"]  # its first job runs out of memory and is sent again at once: the state knows the first, under the number the server gave it
         made = self.plan()
         real, tries, held = Comfy.submit, [], []
@@ -1128,12 +1130,118 @@ class Stopping(Case):
         self.assertEqual(self.fake.made("red-potion-2"), 1)
         self.assertFalse(any("drawn a second time" in line for line in self.said), self.said)
 
+    def held_on_the_first_send(self, made: dict) -> "typing.Callable[[], None]":
+        """The first run of a plan, stopped while its first job was being sent: no earlier send of the plan could have shown whether the server keeps the numbers."""
+        deliver = self.held_while_sending(made, "red-potion-1")
+        self.assertNotIn("honours", self.state(made))
+        return deliver
+
+    def test_a_modern_server_has_the_job_that_the_first_stop_cut_found_by_its_number_with_no_search_of_the_history(self) -> None:
+        made = self.plan()
+        deliver = self.held_on_the_first_send(made)
+        deliver()  # the request gets there after the look, under the number that was sent
+        searched = []
+        real = generate._Painter.under_another_number
+        with mock.patch.object(generate._Painter, "under_another_number", lambda *args, **options: searched.append(1) or real(*args, **options)):
+            later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(searched, [])
+        self.assertEqual(self.fake.made("red-potion-1"), 1)
+        self.assertTrue(any("got to the server after all" in line for line in self.said), self.said)
+        self.assertFalse(any("older ComfyUI" in line or "drawn a second time" in line for line in self.said), self.said)
+
+    def test_a_modern_server_that_does_not_have_the_job_that_the_first_stop_cut_gets_it_sent_again_with_no_warning(self) -> None:
+        made = self.plan()
+        self.held_on_the_first_send(made)  # the request never gets there
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-1"), 1)
+        self.assertFalse(any("older ComfyUI" in line or "drawn a second time" in line or "has not shown" in line for line in self.said), self.said)
+        [entry] = [one for one in self.state(made)["sent"] if one["item"] == "red-potion-1" and "out" in one]
+        self.assertNotIn("second time", entry["out"])
+
+    def test_a_modern_server_whose_history_cannot_be_read_does_not_stop_the_run_after_a_stop_that_cut_a_job(self) -> None:
+        self.client_options["max_answer"] = 200_000
+        self.others_ran(1, 300_000)  # a history that is too long to be read
+        made = self.plan()
+        self.held_on_the_first_send(made)
+        searched = []
+        real = generate._Painter.under_another_number
+        with mock.patch.object(generate._Painter, "under_another_number", lambda *args, **options: searched.append(1) or real(*args, **options)):
+            later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(searched, [])
+        self.assertFalse(any("older ComfyUI" in line for line in self.said), self.said)
+
+    def test_an_old_version_is_searched_for_the_cut_job_and_warned_of_the_limit_on_the_first_send(self) -> None:
+        self.fake.comfyui_version = OLD_COMFYUI  # keeps the numbers as far as the fake goes, but the version does not say so
+        made = self.plan()
+        self.held_on_the_first_send(made)
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertTrue(any("older ComfyUI" in line and "drawn a second time" in line for line in self.said), self.said)
+
+    def test_a_version_that_cannot_be_read_is_not_trusted_on_the_first_send(self) -> None:
+        self.fake.override["/system_stats"] = (500, b"{}")  # no version, as on a server that does not say it
+        made = self.plan()
+        self.held_on_the_first_send(made)
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertTrue(any("older ComfyUI" in line and "drawn a second time" in line for line in self.said), self.said)
+
+    def test_an_odd_version_is_not_trusted_and_an_answer_of_this_run_beats_the_version(self) -> None:
+        painter = generate._Painter.__new__(generate._Painter)
+        painter.kept, painter.state, painter.pool, painter.current, painter.client = {}, {}, None, None, mock.Mock(address="here")
+        for version, trusted in (("0.3.45", True), ("0.3.44", False), ("0.4.2-dev", False), ("nightly", False), (None, False)):
+            painter.version = version
+            self.assertEqual(painter.honours(), trusted, version)
+        painter.version, painter.kept = "0.4.2", {"here": False}  # the server answered a sending under another number
+        self.assertFalse(painter.honours())
+        painter.kept, painter.state = {}, {"ignores": {"here": "0.4.2"}}  # an earlier run saw that at this version
+        self.assertFalse(painter.honours())
+        painter.version = "0.4.3"  # updated since: asked again
+        self.assertTrue(painter.honours())
+
+    def test_a_server_that_answered_under_another_number_is_not_trusted_by_its_version_in_the_next_run(self) -> None:
+        # A gateway that rebuilds the request without the number, or a fork that reports the version of the ComfyUI it was made from: the version is recent, the numbers are not kept.
+        self.fake.own_ids = True  # the version stays the recent one that the fake says
+        made = self.plan()
+        deliver = self.held_while_sending(made)  # red-potion-1 was answered under a number of the server's own; red-potion-2 is cut
+        self.assertEqual(self.state(made)["ignores"], {self.fake.address: "0.4.2"})
+        self.assertNotIn(self.fake.address, self.state(made).get("honours", {}))
+        deliver()  # it gets there after the look, under an id of the server's own
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"], later["spent"]), (False, 4, [], 4), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)  # found by its round and item, and not drawn twice
+        self.assertFalse(any("drawn a second time" in line for line in self.said), self.said)
+
+    def test_an_answer_under_another_number_with_no_version_to_note_leaves_what_an_earlier_run_noted(self) -> None:
+        self.fake.own_ids = True
+        made = self.plan()
+        self.stopped_after_the_first_picture(made)
+        self.assertEqual(self.state(made)["ignores"], {self.fake.address: "0.4.2"})
+        self.fake.override["/system_stats"] = (500, b"{}")  # the version cannot be read in this run
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"]), (False, 4))
+        self.assertEqual(self.state(made)["ignores"], {self.fake.address: "0.4.2"})
+
+    def test_a_server_that_keeps_the_numbers_again_is_forgotten_as_one_that_ignores_them(self) -> None:
+        self.fake.own_ids = True
+        made = self.plan()
+        self.stopped_after_the_first_picture(made)
+        self.assertEqual(self.state(made)["ignores"], {self.fake.address: "0.4.2"})
+        self.fake.own_ids = False  # a gateway taken away
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"]), (False, 4))
+        self.assertEqual(self.state(made).get("ignores", {}), {})
+        self.assertEqual(self.state(made)["honours"], {self.fake.address: "0.4.2"})
+
     def test_a_note_of_the_first_form_with_no_version_is_not_trusted(self) -> None:
         made = self.plan()
         self.stopped_after_the_first_picture(made)
         path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
         formats.write(path, "run", {**formats.read(path, "run"), "honours": [self.fake.address]})  # as the first form of the note was written
-        self.fake.own_ids = True  # an older ComfyUI, of a version that the note does not say
+        self.fake.own_ids, self.fake.comfyui_version = True, OLD_COMFYUI  # an older ComfyUI, of a version that the note does not say
         self.held_while_sending(made)()
         later = self.run_it(made)
         self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)

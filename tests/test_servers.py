@@ -935,10 +935,31 @@ class Several(test_generate.Case):
         self.assertIn("did not answer at the next run", entry["out"])
         self.assertEqual(later["spent"], 5)  # the job that was being sent to a counts, as one sent to a server that went away does
 
+    def test_a_recent_server_of_a_list_is_known_by_its_version_when_the_first_job_of_a_plan_was_cut(self) -> None:
+        self.add_server("a")
+        made = self.plan()
+        real, held = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-1" and not held:
+                held.append(options)
+                raise KeyboardInterrupt  # the first job of the plan: no sending was answered yet, so no run has shown that the server keeps the numbers
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            first = self.run_it(made)
+        self.assertTrue(first["stopped"], first)
+        searched, search = [], generate._Painter.under_another_number
+        with mock.patch.object(generate._Painter, "under_another_number", lambda *args, **options: searched.append(1) or search(*args, **options)):
+            later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(searched, [])
+        self.assertFalse(any("older ComfyUI" in line or "drawn a second time" in line for line in self.said), self.said)
+
     def test_a_server_that_keeps_the_numbers_says_nothing_of_another_that_gives_its_own_ids(self) -> None:
         b = self.add_server("b")
         a = self.add_server("a")
-        a.own_ids = True  # an older ComfyUI
+        a.own_ids, a.comfyui_version = True, "0.3.10"  # an older ComfyUI
         made = self.plan()
         b.refuse = {"error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation", "details": "", "extra_info": {}}, "node_errors": {}}
         real, held = Comfy.submit, []

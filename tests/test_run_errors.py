@@ -87,6 +87,7 @@ class Sending(Case):
     def test_a_5xx_answer_from_a_server_that_gives_its_own_numbers_finds_the_job_it_took_and_ended(self) -> None:
         made = self.one_picture()
         self.fake.drop_after_taking = 0
+        self.fake.comfyui_version = "0.3.10"  # a version before the one that keeps the numbers
         real = self.fake._accept
         self.fake._accept = lambda data: real({name: value for name, value in data.items() if name != "prompt_id"})  # type: ignore[method-assign]
 

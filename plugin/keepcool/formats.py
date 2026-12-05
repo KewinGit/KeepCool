@@ -1949,6 +1949,9 @@ def run_problem(document: dict) -> "str | None":
         wrong = not all(_has_text(one) for one in honours) or len(set(honours)) != len(honours)
     if wrong:
         problems.append('field "honours" must give, for each server that kept the number of a job that was sent to it (by its name in the list, or by its address), the version of ComfyUI it had then (texts)')
+    ignores = document.get("ignores", {})
+    if not isinstance(ignores, dict) or not all(_has_text(one) for one in [*ignores, *ignores.values()]):
+        problems.append('field "ignores" must give, for each server that answered a job that was sent to it under another number, the version of ComfyUI it had then (texts)')
     return "; ".join(problems) or None
 
 
@@ -2592,8 +2595,9 @@ KINDS: dict[str, Kind] = {
         # that was stopped goes on from there. "runner" is the process that is drawing now, if one is, and "sent" every job that was ever sent for
         # the plan, which is what a yes is counted by: an entry is written before the job is sent and is never taken away. "honours" gives the servers
         # that answered a sending with the number that was sent, which an older ComfyUI does not do (by their name in the list, or by the address),
-        # each with the version of ComfyUI it had then; a list of the servers alone is the first form of it.
-        Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object", "sent": "array", "honours": "array or object"}, object_lists=("passes", "sent"), check=run_problem),
+        # each with the version of ComfyUI it had then; a list of the servers alone is the first form of it. "ignores" is the contrary, the servers that answered
+        # a sending under another number, each with its version then: such a server is not trusted by its version in the runs after.
+        Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object", "sent": "array", "honours": "array or object", "ignores": "object"}, object_lists=("passes", "sent"), check=run_problem),
         # keepcool-env.json inside the separate environment of the pixel art chain (<.keepcool>/env): what was installed there and when.
         Kind(
             "pixelenv",
