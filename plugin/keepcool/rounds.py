@@ -354,6 +354,8 @@ def _entry(folder: Path, entry: dict) -> Item:
             found = problems_of(entry[name], f'"{name}"')
             if found:
                 raise RoundError("; ".join(found))
+    if item.type == "audio" and "provenance" in item.extra:
+        item.extra["provenance"] = formats.relabeled(item.extra["provenance"])  # the label says what the layers say, whoever wrote it
     if "parts" in entry:
         if item.file is not None and item.file.suffix.lower() != ".gif":
             raise RoundError('"parts" goes with an animation, and this item is not an animation')

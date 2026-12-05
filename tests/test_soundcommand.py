@@ -677,6 +677,22 @@ class TheProvenanceShape(unittest.TestCase):
     MADE = {"kind": "made", "source": "synthesised tone", "license": "ours"}
     TAKEN = {"kind": "taken", "source": "a sample library", "file": "door.wav", "license": "CC0", "address": "https://example.org/door"}
 
+    def test_a_kind_means_something_only_in_version_3_and_an_older_provenance_is_judged_as_before(self) -> None:
+        for kind in ("sample", 5, ["made"]):
+            with self.subTest(kind=kind):
+                old = {**self.NEW, "layers": [{"kind": kind, "source": "s", "file": "f", "license": "l", "address": "a"}]}
+                self.assertEqual(formats.provenance_problems(old), [])
+                self.assertEqual(formats.provenance_version(old), 2)
+                self.assertIs(formats.relabeled(old), old)
+                self.assertEqual(formats.provenance_gaps(old), [])
+        self.assertTrue(formats.provenance_problems({**self.NEW, "version": 3, "layers": [{"kind": "sample", "source": "s"}]}))
+
+    def test_a_provenance_labelled_older_that_says_made_or_taken_is_relabelled_3(self) -> None:
+        old = {**self.NEW, "layers": [self.MADE]}
+        self.assertEqual(formats.provenance_problems(old), [])
+        self.assertEqual(formats.relabeled(old)["version"], 3)
+        self.assertEqual(old["version"], 2, "the one that was given is not changed")
+
     def test_a_layer_says_made_or_taken_and_nothing_else(self) -> None:
         both = {**self.NEW, "version": 3, "layers": [self.MADE, self.TAKEN]}
         self.assertEqual(formats.provenance_problems(both), [])
@@ -741,6 +757,25 @@ class TheProvenanceShape(unittest.TestCase):
             with self.assertRaises(formats.FormatError) as caught:
                 formats.read_provenance(path)
             self.assertIn("Update the KeepCool plugin", str(caught.exception))
+
+
+class TheLabelOfAProvenanceInAList(unittest.TestCase):
+    """An item of sources.json that says made or taken under an older label reaches the round labelled 3."""
+
+    def test_the_round_says_version_3(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve() / "game"
+            (project / "art").mkdir(parents=True)
+            (project / "keepcool").mkdir()
+            (project / "art" / "a.wav").write_bytes(wav())
+            (project / "art" / "b.wav").write_bytes(wav())
+            made = {"version": 2, "generator": "a tool", "layers": [{"kind": "made", "source": "tone", "license": "ours"}]}
+            other = {"version": 2, "generator": "a tool", "layers": [{"kind": "sample", "source": "s", "file": "f", "license": "l", "address": "a"}]}
+            formats.write(project / "art" / "sources.json", "sources", {"items": [{"id": "a", "file": "a.wav", "family": "x", "provenance": made}, {"id": "b", "file": "b.wav", "family": "x", "provenance": other}]})
+            path = rounds.create(project, kind="choose", source={"folder": "art"}, family="x")
+            items = {item["id"]: item for item in rounds.read(path)["items"]}
+            self.assertEqual(items["a"]["provenance"]["version"], 3)
+            self.assertEqual(items["b"]["provenance"], other)
 
 
 class TheFolderCase(unittest.TestCase):
@@ -900,12 +935,14 @@ class TheProvenanceCheck(unittest.TestCase):
         self.assertEqual(marks[0]["text"], "provenance incomplete, missing: layer 1 (library): address")
 
     def test_a_sound_that_a_command_made_is_marked_without_its_seed_in_the_provenance(self) -> None:
-        origin = {"seed": 7, "generator": {"command": "make-sfx", "run": ["x"], "cwd": "."}}
+        origin = {"seed": 7, "generator": {"command": "make-sfx", "run": ["x"], "cwd": "."}, "recipe": {"name": "sfx"}}
         provenance = {"version": 3, "generator": "a tool", "layers": [{"kind": "made", "source": "tone", "license": "ours"}]}
         marks = checks._provenance_marks({"provenance": provenance, "origin": origin})
         self.assertEqual((marks[0]["text"], marks[0]["measures"]["missing"]), ("provenance incomplete, missing: seed", "seed"))
         self.assertEqual(checks._provenance_marks({"provenance": {**provenance, "seed": 7}, "origin": origin}), [])
         self.assertEqual(checks._provenance_marks({"provenance": provenance}), [], "a sound of a folder has no seed to say")
+        free = {"from": "folder", "generator": {"name": "a synthesiser"}}
+        self.assertEqual(checks._provenance_marks({"provenance": provenance, "origin": free}), [], "a free origin with a generator of its own is not a recipe's command")
         self.assertEqual(checks._provenance_marks({"provenance": provenance, "origin": {"from": "command", "run": ["x"]}}), [], "a round source is not a job with a seed")
 
     def test_many_gaps_are_told_in_part_and_all_are_in_the_measures(self) -> None:

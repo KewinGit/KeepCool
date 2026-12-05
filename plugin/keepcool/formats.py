@@ -1591,13 +1591,26 @@ _SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 def provenance_version(provenance: dict) -> int:
     """The oldest version of the provenance that can say what this one says: 3 if a layer says its kind, 2 if it has layers or the version of its generator, else 1."""
-    layers = provenance.get("layers")
-    if isinstance(layers, list) and any(isinstance(layer, dict) and "kind" in layer for layer in layers):
+    if _says_kind(provenance):
         return 3
     return 2 if "layers" in provenance or "generator_version" in provenance else 1
 
 
-def _layers_problems(layers: Any, where: str) -> list[str]:
+def _says_kind(provenance: dict) -> bool:
+    """Whether a layer of the provenance says "made" or "taken": any other "kind" in a layer is a field of somebody else's, which is kept and not looked at."""
+    layers = provenance.get("layers")
+    return isinstance(layers, list) and any(isinstance(layer, dict) and layer.get("kind") in LAYER_KINDS for layer in layers)
+
+
+def relabeled(provenance: Any) -> Any:
+    """The provenance as it is written down: version 3 if a layer says "made" or "taken" and the label says an earlier version (the kind has a meaning only in
+    version 3, so what says it is that version whatever it was labelled), otherwise the provenance itself. Applied at every entry of a provenance into a round."""
+    if isinstance(provenance, dict) and type(provenance.get("version")) is int and provenance["version"] in (1, 2) and _says_kind(provenance):
+        return {**provenance, "version": 3}
+    return provenance
+
+
+def _layers_problems(layers: Any, where: str, kinds: bool = True) -> list[str]:
     """The layers of a sound: a list of objects, each field that is there a text, and a "kind" that is there one of LAYER_KINDS. That a layer says all it
     needs for its kind is not a problem of the shape but a gap that a check marks (provenance_gaps), so that a sound with a layer that says too little is
     still taken into a round."""
@@ -1606,13 +1619,13 @@ def _layers_problems(layers: Any, where: str) -> list[str]:
     problems = [
         f'{where}: "{name}" of layer {position} must be a text, found {_show(layer[name])}'
         for position, layer in enumerate(layers, 1)
-        for name in (*LAYER_FIELDS, "kind")
+        for name in (*LAYER_FIELDS, *(("kind",) if kinds else ()))
         if name in layer and not isinstance(layer[name], str)
     ]
     problems += [
         f'{where}: "kind" of layer {position} must be one of {", ".join(LAYER_KINDS)}, found {_show(layer["kind"])}'
         for position, layer in enumerate(layers, 1)
-        if isinstance(layer.get("kind"), str) and layer["kind"] not in LAYER_KINDS
+        if kinds and isinstance(layer.get("kind"), str) and layer["kind"] not in LAYER_KINDS
     ]
     return problems
 
@@ -1649,7 +1662,7 @@ def provenance_problems(provenance: Any, where: str = 'field "provenance"') -> l
         if name in provenance and not isinstance(provenance[name], str):
             problems.append(f'{where}: "{name}" must be a text, found {_show(provenance[name])}')
     if "layers" in provenance:
-        problems += _layers_problems(provenance["layers"], where)
+        problems += _layers_problems(provenance["layers"], where, kinds=provenance.get("version") == PROVENANCE_VERSION or _says_kind(provenance))  # an earlier version has no kind to judge
     return problems
 
 
@@ -1687,7 +1700,7 @@ def provenance_gaps(provenance: Any, by_command: bool = False) -> list[str]:
             gaps.append(f"layer {position}")
             continue
         named = layer["source"] if _has_text(layer.get("source")) else (layer["file"] if _has_text(layer.get("file")) else None)
-        needed = LAYER_FIELDS_OF.get(layer.get("kind"), LAYER_FIELDS)  # type: ignore[arg-type]
+        needed = LAYER_FIELDS_OF[layer["kind"]] if layer.get("kind") in LAYER_KINDS else LAYER_FIELDS
         gaps += [f"layer {position}{f' ({named})' if named else ''}: {name}" for name in needed if not _has_text(layer.get(name))]
     return gaps
 

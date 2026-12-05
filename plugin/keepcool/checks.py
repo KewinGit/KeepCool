@@ -445,6 +445,13 @@ def _own_sounds(folder: Path, document: dict, held: "list[dict]", known: "dict[s
     return entries
 
 
+def _made_by_recipe_command(origin: Any) -> bool:
+    """Whether the origin is that of a sound that the command of a recipe made: the round writes the command (its name and line) and the recipe there. The free
+    origin that an item of a folder may bring is not that, even if it has a "generator" of its own."""
+    generator = origin.get("generator") if isinstance(origin, dict) else None
+    return isinstance(generator, dict) and isinstance(generator.get("command"), str) and isinstance(origin.get("recipe"), dict)
+
+
 def _provenance_marks(item: dict) -> "list[dict]":
     """The mark of a sound that says where it came from too little (formats.provenance_gaps), or none if it says enough.
 
@@ -455,7 +462,7 @@ def _provenance_marks(item: dict) -> "list[dict]":
     if provenance is None:
         return [{"text": "no provenance: nothing says where this sound came from or how it was made", "measures": {"generator": None, "gaps": 1, "missing": "provenance"}}]
     origin = item.get("origin")
-    gaps = formats.provenance_gaps(provenance, by_command=isinstance(origin, dict) and isinstance(origin.get("generator"), dict))  # the origin of a sound that a command of a recipe made names the command
+    gaps = formats.provenance_gaps(provenance, by_command=_made_by_recipe_command(origin))
     if not gaps:
         return []
     generator = provenance.get("generator") if isinstance(provenance, dict) and isinstance(provenance.get("generator"), str) else None
