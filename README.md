@@ -653,27 +653,34 @@ checked and go into the round as they are.
 
 ## Where a sound came from
 
-Every sound can say where it came from, under `"provenance"` in its item of `round.json`. It is an object of the kind `provenance` (version 2; `"version"` is that of the
-shape), which every maker fills in as it knows. What is common: `generator` (who made it, a name). A sound that ComfyUI made says `workflow`, `models`,
+Every sound can say where it came from, under `"provenance"` in its item of `round.json`. It is an object of the kind `provenance` (version 3; `"version"` is that of the
+shape; now 3), which every maker fills in as it knows. What is common: `generator` (who made it, a name). A sound that ComfyUI made says `workflow`, `models`,
 `parameters`, `seed` and the words (version 1 of the shape, as above). A sound that a command made, or that comes from a folder, says
-`generator_version`, the `parameters` and `seed` it used and its `layers`: the sounds it was put together from, each `{"source": whose sound it is,
-"file": which file, "license": under which licence, "address": the URL where it was had}`. What was valid in version 1 is valid in version 2, and
-a provenance that uses nothing of version 2 is still written as version 1.
+`generator_version`, the `parameters` and `seed` it used and its `layers`: the sounds it was put together from, each `{"kind", "source": whose sound it is,
+"file": which file, "license": under which licence, "address": the URL where it was had}`. A layer says its `kind`: `"made"` for a sound that the maker
+produced itself (a synthesis, a procedural layer, a recording made for the project), which is whole with its `source` and `license`, and `"taken"` for one that
+comes from somewhere else (a sample library, a download), which also needs the `file` it was taken from and the `address` where it was had. A layer that says
+no kind is taken, as every layer was before the kind existed, so a provenance written earlier reads and is judged as it was. Version 2 added `generator_version`
+and `layers`, version 3 the `kind` of a layer. What was valid in an earlier version is valid in the later ones, and a provenance that uses nothing of a later
+version is still written as the earlier one, so that an older KeepCool reads it.
 
 A sound from a folder says it in one of two ways. In its item of `sources.json` (`"provenance": {...}`, as above), or in a file next to it with the same name and
 `.provenance.json` in place of its extension (`hit.wav` has `hit.provenance.json`), which works with or without a `sources.json`. The file is a data file like the
 others:
 
 ```json
-{"format": "keepcool/provenance", "version": 2, "generator": "recorded by hand", "layers": [
-  {"source": "the field recording of a door", "file": "door-take-3.wav", "license": "CC0-1.0", "address": "https://example.org/recordings/door"}]}
+{"format": "keepcool/provenance", "version": 3, "generator": "recorded by hand", "layers": [
+  {"kind": "taken", "source": "the field recording of a door", "file": "door-take-3.wav", "license": "CC0-1.0", "address": "https://example.org/recordings/door"},
+  {"kind": "made", "source": "a click synthesised for this project", "license": "MIT"}]}
 ```
 
 An item that has its own `provenance` in `sources.json` does not read the file; a file that cannot be read, or is not in the shape, stops the round and says which sound it is for.
 
 The starter check `sound-provenance` (rule `sounds-provenance`) is on for every sound. It marks a sound that has no provenance, or that has
-a provenance with something missing: no `generator`; for ComfyUI no workflow, no model file or no seed; for a command or a folder no layer, or a layer that lacks its
-`source`, `file`, `license` or `address`. A mark says what is missing, in its text and in its `measures` (`generator`, `gaps`: how many, `missing`: all of them),
+a provenance with something missing: no `generator`; for ComfyUI no workflow, no model file or no seed; for a command or a folder no layer, or a layer that lacks
+what its kind needs (a made layer its `source` or `license`; a taken one, or one with no kind, also its `file` or `address`); and, for a sound that a command of the
+project made, no `seed` in its provenance (the job gives the command one). A sound that a command made and whose layers are all made by it is whole with
+a source and a licence for each layer. A mark says what is missing, in its text and in its `measures` (`generator`, `gaps`: how many, `missing`: all of them),
 as the marks of the other checks on sounds do. **It only marks.** The sound stays in the round, nothing is hidden or discarded, and an approval is never refused
 because of a mark: the person judges, with the mark in front of them. It needs no audio library and runs where the audio environment is not set up.
 
@@ -729,7 +736,7 @@ The command writes into `out`:
 - **One sound**: a `.wav`, `.flac`, `.ogg`, `.opus` or `.mp3` whose content is what its name says. Two sounds are an error, and so is any
   other file, a folder, or a link, except the two below. A command that writes elsewhere has written nothing: KeepCool takes only what is in `out`.
 - **`provenance.json`**, if it can: a file of the kind `provenance` (above), with the `generator` and its `generator_version`, the `parameters` and `seed`
-  it used and the `layers` it used. It goes into the item as it is. Without it, or with a layer that lacks something, the sound is still taken, and the check
+  it used and the `layers` it used (made or taken: see "Where a sound came from"). It goes into the item as it is. Without it, or with a layer that lacks something, or without the seed, the sound is still taken, and the check
   `sound-provenance` marks what is missing. A `provenance.json` that is not in the shape of the kind is an error, because it cannot be kept.
 - **`error.json`**, `{"error": "what went wrong, for a person"}`, only when it fails.
 
@@ -754,10 +761,9 @@ with wave.open(str(out / "beep.wav"), "wb") as made:
     made.setframerate(rate)
     made.writeframes(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * pitch * n / rate))) for n in range(int(rate * seconds))))
 (out / "provenance.json").write_text(json.dumps({
-    "format": "keepcool/provenance", "version": 2, "generator": "beeper", "generator_version": "1.0",
+    "format": "keepcool/provenance", "version": 3, "generator": "beeper", "generator_version": "1.0",
     "parameters": {"pitch_hz": pitch, "mood": job["recipe"]["parameters"].get("mood")}, "seed": job["seed"],
-    "layers": [{"source": "a sine wave computed by this script", "file": "tools/make_sfx.py", "license": "MIT",
-                "address": "https://example.org/my-game/tools/make_sfx.py"}],
+    "layers": [{"kind": "made", "source": "a sine wave computed by tools/make_sfx.py", "license": "MIT"}],
 }), encoding="utf-8")
 ```
 

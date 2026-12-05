@@ -1575,29 +1575,46 @@ def pitch_spread(p10_hz: Any, p90_hz: Any) -> "float | None":
 #: command of the project, a folder or any other maker: "generator_version", the "parameters" and "seed" it used, and the "layers" it put the sound
 #: together from, each {"source", "file", "license", "address"}, which say whose sound it is and where it was had.
 #:
-#: Version 1 had the generator and the shape of "comfyui". Version 2 adds "generator_version" and "layers"; what was valid in version 1 is valid
-#: in version 2, and a provenance that does not use the new fields is still written as version 1, so that an older KeepCool reads it.
-PROVENANCE_VERSION = 2
+#: A layer says which kind it is, under "kind": "made" (the maker produced it itself: a synthesis, a procedural layer, a recording made for the project) or
+#: "taken" (it comes from somewhere else: a sample library, a download). A made layer is complete with its "source" and "license"; a taken one also needs the
+#: "file" it was taken from and the "address" where it was had. A layer with no "kind" is taken, as every layer was before the kind existed.
+#:
+#: Version 1 had the generator and the shape of "comfyui". Version 2 adds "generator_version" and "layers"; version 3 adds the "kind" of a layer. What was
+#: valid in an earlier version is valid in the later ones, and a provenance that does not use the new fields is still written as the earlier version, so
+#: that an older KeepCool reads it.
+PROVENANCE_VERSION = 3
 LAYER_FIELDS = ("source", "file", "license", "address")
+LAYER_KINDS = ("made", "taken")
+LAYER_FIELDS_OF = {"made": ("source", "license"), "taken": LAYER_FIELDS}
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def provenance_version(provenance: dict) -> int:
-    """The oldest version of the provenance that can say what this one says: 2 if it has layers or the version of its generator, else 1."""
+    """The oldest version of the provenance that can say what this one says: 3 if a layer says its kind, 2 if it has layers or the version of its generator, else 1."""
+    layers = provenance.get("layers")
+    if isinstance(layers, list) and any(isinstance(layer, dict) and "kind" in layer for layer in layers):
+        return 3
     return 2 if "layers" in provenance or "generator_version" in provenance else 1
 
 
 def _layers_problems(layers: Any, where: str) -> list[str]:
-    """The layers of a sound: a list of objects, each field that is there a text. That every layer says all four is not a problem of the shape but a gap that
-    a check marks (provenance_gaps), so that a sound with a layer that says too little is still taken into a round."""
+    """The layers of a sound: a list of objects, each field that is there a text, and a "kind" that is there one of LAYER_KINDS. That a layer says all it
+    needs for its kind is not a problem of the shape but a gap that a check marks (provenance_gaps), so that a sound with a layer that says too little is
+    still taken into a round."""
     if not isinstance(layers, list) or not all(isinstance(layer, dict) for layer in layers):
-        return [f'{where}: "layers" must be a list of objects {{"source", "file", "license", "address"}}, found {_show(layers)}']
-    return [
+        return [f'{where}: "layers" must be a list of objects {{"kind", "source", "file", "license", "address"}}, found {_show(layers)}']
+    problems = [
         f'{where}: "{name}" of layer {position} must be a text, found {_show(layer[name])}'
         for position, layer in enumerate(layers, 1)
-        for name in LAYER_FIELDS
+        for name in (*LAYER_FIELDS, "kind")
         if name in layer and not isinstance(layer[name], str)
     ]
+    problems += [
+        f'{where}: "kind" of layer {position} must be one of {", ".join(LAYER_KINDS)}, found {_show(layer["kind"])}'
+        for position, layer in enumerate(layers, 1)
+        if isinstance(layer.get("kind"), str) and layer["kind"] not in LAYER_KINDS
+    ]
+    return problems
 
 
 def provenance_problems(provenance: Any, where: str = 'field "provenance"') -> list[str]:
@@ -1636,12 +1653,14 @@ def provenance_problems(provenance: Any, where: str = 'field "provenance"') -> l
     return problems
 
 
-def provenance_gaps(provenance: Any) -> list[str]:
+def provenance_gaps(provenance: Any, by_command: bool = False) -> list[str]:
     """What a provenance lacks to say where a sound came from, in words, one entry for each thing missing; empty if it is complete.
 
     Every provenance has a generator. Of "comfyui" the workflow (its name), the model files (at least one) and the seed are needed. Of any other maker
-    (a command of the project, a folder) at least one layer, and every layer says its source, its file, its licence and its address. This is what the check
-    "sound-provenance" marks; it is not what makes a provenance valid (provenance_problems), so a sound with gaps is still taken and judged.
+    (a command of the project, a folder) at least one layer, and every layer says what its kind needs (LAYER_FIELDS_OF): source and licence for a layer that
+    the maker made itself, and also the file and the address for one taken from somewhere (a layer that does not say its kind is taken). A sound that a
+    command of the project made (by_command: the job gave it a seed) must say that seed too. This is what the check "sound-provenance" marks; it is not
+    what makes a provenance valid (provenance_problems), so a sound with gaps is still taken and judged.
     """
     if not isinstance(provenance, dict):
         return ["provenance"]
@@ -1658,6 +1677,8 @@ def provenance_gaps(provenance: Any) -> list[str]:
         if type(provenance.get("seed")) is not int:
             gaps.append("seed")
         return gaps
+    if by_command and type(provenance.get("seed")) is not int:
+        gaps.append("seed")
     layers = provenance.get("layers")
     if not (isinstance(layers, list) and layers):
         return [*gaps, "layers"]
@@ -1666,7 +1687,8 @@ def provenance_gaps(provenance: Any) -> list[str]:
             gaps.append(f"layer {position}")
             continue
         named = layer["source"] if _has_text(layer.get("source")) else (layer["file"] if _has_text(layer.get("file")) else None)
-        gaps += [f"layer {position}{f' ({named})' if named else ''}: {name}" for name in LAYER_FIELDS if not _has_text(layer.get(name))]
+        needed = LAYER_FIELDS_OF.get(layer.get("kind"), LAYER_FIELDS)  # type: ignore[arg-type]
+        gaps += [f"layer {position}{f' ({named})' if named else ''}: {name}" for name in needed if not _has_text(layer.get(name))]
     return gaps
 
 
@@ -2540,15 +2562,15 @@ KINDS: dict[str, Kind] = {
         # The list a project command may write next to its images: subject, family, frames with their durations, scene.
         Kind("sources", 1, required={"items": "array"}, object_lists=("items",)),
         # <sound>.provenance.json next to a sound of a folder, and provenance.json in the folder that a command writes a sound into: where the sound came from.
-        # The version is the version of the shape (see provenance_problems): 2 adds the generator's version and the layers, and a file of version 1 still reads.
+        # The version is the version of the shape (see provenance_problems): 2 adds the generator's version and the layers, 3 the kind of a layer, and a file of an earlier version still reads.
         Kind(
             "provenance",
-            2,
+            3,
             required={"generator": "string"},
             optional={"generator_version": "string", "parameters": "object", "seed": "integer", "layers": "array", "workflow": "object", "models": "array", "prompt": "string", "negative": "string", "comfyui": "string"},
             object_lists=("layers",),
             check=provenance_file_problem,
-            upgrades={1: lambda document: document},
+            upgrades={1: lambda document: document, 2: lambda document: document},
             version_for=lambda document: provenance_version(document),
         ),
         # The one file that a command of the project is given for each sound it makes: the contract between KeepCool and the command (see soundcommand.py).

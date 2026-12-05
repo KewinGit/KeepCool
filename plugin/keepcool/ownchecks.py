@@ -84,7 +84,7 @@ REGISTRY: "dict[str, Own]" = {
         Own("sound-pitch", SOUNDS, "the median pitch is outside a band, or its spread is over most_spread semitones", {"around_hz": ("number", 20, 5000), "semitones": ("number", 0, 48), "between_hz": ("range", 20, 5000), "most_spread": ("number", 0, 48)}, either=("around_hz", "between_hz")),
         Own("sound-loop-seam", SOUNDS, "the jump between the last and the first sample of a loop is over most_steps typical steps of the signal", {"most_steps": ("number", 0, 1000), "every": ("boolean",)}),
         # The one check on sounds that needs no audio library: it reads what the item says of where the sound came from, so checks.py runs it itself.
-        Own("sound-provenance", SOUNDS, "the sound does not say where it came from, or says it incompletely: no generator; for ComfyUI no workflow, model file or seed; for a command or a folder no layer, or a layer without its source, file, licence or address"),
+        Own("sound-provenance", SOUNDS, "the sound does not say where it came from, or says it incompletely: no generator; for ComfyUI no workflow, model file or seed; for a command or a folder no layer, or a layer without what its kind needs (source and licence if the maker made it, and file and address if it was taken); for a command also no seed"),
     )
 }
 

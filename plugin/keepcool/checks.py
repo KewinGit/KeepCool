@@ -454,7 +454,8 @@ def _provenance_marks(item: dict) -> "list[dict]":
     provenance = item.get("provenance")
     if provenance is None:
         return [{"text": "no provenance: nothing says where this sound came from or how it was made", "measures": {"generator": None, "gaps": 1, "missing": "provenance"}}]
-    gaps = formats.provenance_gaps(provenance)
+    origin = item.get("origin")
+    gaps = formats.provenance_gaps(provenance, by_command=isinstance(origin, dict) and isinstance(origin.get("generator"), dict))  # the origin of a sound that a command of a recipe made names the command
     if not gaps:
         return []
     generator = provenance.get("generator") if isinstance(provenance, dict) and isinstance(provenance.get("generator"), str) else None

@@ -20,7 +20,8 @@ contract of this module that other people's tools are written against; the READM
 - The command writes into "out", which is empty and its own: exactly one sound, a file of a kind that rounds take (wav, flac, ogg, opus, mp3: the
   content must be what the name says), and, if it can, provenance.json: a file of the kind "provenance" (formats.py) that says who made the sound (the
   "generator" and its "generator_version"), the "parameters" and "seed" it used, and each of the "layers" it put the sound together from, with its
-  "source", "file", "license" and "address" (a URL). Nothing else may be there: no folder, no link, no other file, apart from error.json.
+  "kind" ("made" by the command itself, or "taken" from somewhere), "source", "file", "license" and "address" (a URL): a made layer is whole with its source and
+  license, a taken one needs the file and the address too. A command must say its "seed", which the job gave it. Nothing else may be there: no folder, no link, no other file, apart from error.json.
 - It says an error by ending with another code than 0, and may write error.json, {"error": "what went wrong, for a person"}, which is told in place of what
   it printed. An error.json always means a failure, whatever the code: a command that ends with 0 and has written one has failed, and no sound beside it is used.
 - KeepCool tells what is wrong with what it finds, for each sound apart: a sound that could not be made is a failure of its job, which is told with its

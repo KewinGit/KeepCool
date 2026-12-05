@@ -663,7 +663,7 @@ class TheProvenanceShape(unittest.TestCase):
         self.assertEqual(formats.provenance_version(self.NEW), 2)
 
     def test_the_new_fields_are_looked_at(self) -> None:
-        for name, value in (("layers", "one"), ("layers", [3]), ("generator_version", 2), ("seed", -1), ("parameters", []), ("version", 3)):
+        for name, value in (("layers", "one"), ("layers", [3]), ("generator_version", 2), ("seed", -1), ("parameters", []), ("version", 4)):
             with self.subTest(name=name):
                 self.assertTrue(formats.provenance_problems({**self.NEW, name: value}), name)
         for field in formats.LAYER_FIELDS:
@@ -673,6 +673,52 @@ class TheProvenanceShape(unittest.TestCase):
         thin = {**self.NEW, "layers": [{"source": "s"}]}
         self.assertEqual(formats.provenance_problems(thin), [])
         self.assertEqual(formats.provenance_gaps(thin), ["layer 1 (s): file", "layer 1 (s): license", "layer 1 (s): address"])
+
+    MADE = {"kind": "made", "source": "synthesised tone", "license": "ours"}
+    TAKEN = {"kind": "taken", "source": "a sample library", "file": "door.wav", "license": "CC0", "address": "https://example.org/door"}
+
+    def test_a_layer_says_made_or_taken_and_nothing_else(self) -> None:
+        both = {**self.NEW, "version": 3, "layers": [self.MADE, self.TAKEN]}
+        self.assertEqual(formats.provenance_problems(both), [])
+        self.assertTrue(formats.provenance_problems({**both, "layers": [{**self.MADE, "kind": "borrowed"}]}))
+        self.assertTrue(formats.provenance_problems({**both, "layers": [{**self.MADE, "kind": 3}]}))
+
+    def test_the_version_is_3_only_when_a_layer_says_its_kind(self) -> None:
+        self.assertEqual(formats.provenance_version({**self.NEW, "layers": [self.MADE]}), 3)
+        self.assertEqual(formats.provenance_version(self.NEW), 2)
+        self.assertEqual(formats.provenance_version(self.OLD), 1)
+
+    def test_a_made_layer_is_whole_with_its_source_and_licence_and_a_taken_one_needs_the_file_and_the_address_too(self) -> None:
+        self.assertEqual(formats.provenance_gaps({**self.NEW, "layers": [self.MADE, self.TAKEN]}), [])
+        self.assertEqual(formats.provenance_gaps({**self.NEW, "layers": [{"kind": "made", "source": "tone"}]}), ["layer 1 (tone): license"])
+        self.assertEqual(formats.provenance_gaps({**self.NEW, "layers": [{key: value for key, value in self.TAKEN.items() if key != "address"}]}), ["layer 1 (a sample library): address"])
+        self.assertEqual(formats.provenance_gaps({**self.NEW, "layers": [{key: value for key, value in self.TAKEN.items() if key != "file"}]}), ["layer 1 (a sample library): file"])
+
+    def test_a_layer_without_a_kind_is_taken_as_it_was_before_the_kind_existed(self) -> None:
+        no_kind = {"source": "synthesised tone", "license": "ours"}
+        self.assertEqual(formats.provenance_gaps({**self.NEW, "layers": [no_kind]}), ["layer 1 (synthesised tone): file", "layer 1 (synthesised tone): address"])
+
+    def test_a_made_layer_that_says_a_file_and_an_address_anyway_is_whole(self) -> None:
+        self.assertEqual(formats.provenance_gaps({**self.NEW, "layers": [{**self.TAKEN, "kind": "made"}]}), [])
+
+    def test_a_command_must_say_its_seed_and_another_maker_need_not(self) -> None:
+        no_seed = {key: value for key, value in self.NEW.items() if key != "seed"}
+        self.assertEqual(formats.provenance_gaps(no_seed), [])
+        self.assertEqual(formats.provenance_gaps(no_seed, by_command=True), ["seed"])
+        self.assertEqual(formats.provenance_gaps(self.NEW, by_command=True), [])
+        self.assertEqual(formats.provenance_gaps({**no_seed, "layers": []}, by_command=True), ["seed", "layers"])
+
+    def test_files_of_version_2_and_3_are_read_and_a_new_one_is_written_in_the_version_it_needs(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "provenance.json"
+            plain = [{"source": "s", "file": "f", "license": "l", "address": "a"}]
+            for version, layers in ((2, plain), (3, [self.MADE])):
+                with self.subTest(version=version):
+                    formats.write(path, "provenance", {key: value for key, value in {**self.NEW, "layers": layers}.items() if key != "version"})
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["version"], version)
+                    self.assertEqual(formats.read_provenance(path)["layers"], layers)
+            path.write_text(json.dumps({"format": "keepcool/provenance", "version": 2, "generator": "g", "layers": [{"source": "s", "file": "f", "license": "l", "address": "a"}]}), encoding="utf-8")
+            self.assertEqual(formats.read_provenance(path)["version"], 2)
 
     def test_the_gaps_of_each_kind_of_generator(self) -> None:
         self.assertEqual(formats.provenance_gaps(self.NEW), [])
@@ -685,13 +731,13 @@ class TheProvenanceShape(unittest.TestCase):
         self.assertEqual(formats.provenance_gaps({"version": 2, "generator": "tool", "layers": [{"source": " ", "file": "f", "license": "l", "address": "a"}]}), ["layer 1 (f): source"])
         self.assertEqual(formats.provenance_gaps(None), ["provenance"])
 
-    def test_the_file_kind_reads_version_1_and_2_and_refuses_a_later_one(self) -> None:
+    def test_the_file_kind_reads_versions_1_to_3_and_refuses_a_later_one(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "hit.provenance.json"
-            for version, document in ((1, {"generator": "x"}), (2, {"generator": "x", "layers": []})):
+            for version, document in ((1, {"generator": "x"}), (2, {"generator": "x", "layers": []}), (3, {"generator": "x", "layers": [{"kind": "made", "source": "s", "license": "l"}]})):
                 path.write_text(json.dumps({"format": "keepcool/provenance", "version": version, **document}), encoding="utf-8")
                 self.assertEqual(formats.read_provenance(path)["generator"], "x")
-            path.write_text(json.dumps({"format": "keepcool/provenance", "version": 3, "generator": "x"}), encoding="utf-8")
+            path.write_text(json.dumps({"format": "keepcool/provenance", "version": 4, "generator": "x"}), encoding="utf-8")
             with self.assertRaises(formats.FormatError) as caught:
                 formats.read_provenance(path)
             self.assertIn("Update the KeepCool plugin", str(caught.exception))
@@ -845,6 +891,22 @@ class TheProvenanceCheck(unittest.TestCase):
     def test_it_only_marks_the_sounds_are_all_still_in_the_round(self) -> None:
         self.run_checks()
         self.assertEqual(len(rounds.read(self.folder)["items"]), 6)
+
+    def test_a_made_layer_with_no_file_and_no_address_gets_no_mark_and_a_taken_one_without_its_address_does(self) -> None:
+        made = {"version": 3, "generator": "a tool", "seed": 1, "layers": [{"kind": "made", "source": "tone", "license": "ours"}]}
+        taken = {**made, "layers": [{"kind": "taken", "source": "library", "file": "a.wav", "license": "CC0"}]}
+        self.assertEqual(checks._provenance_marks({"provenance": made}), [])
+        marks = checks._provenance_marks({"provenance": taken})
+        self.assertEqual(marks[0]["text"], "provenance incomplete, missing: layer 1 (library): address")
+
+    def test_a_sound_that_a_command_made_is_marked_without_its_seed_in_the_provenance(self) -> None:
+        origin = {"seed": 7, "generator": {"command": "make-sfx", "run": ["x"], "cwd": "."}}
+        provenance = {"version": 3, "generator": "a tool", "layers": [{"kind": "made", "source": "tone", "license": "ours"}]}
+        marks = checks._provenance_marks({"provenance": provenance, "origin": origin})
+        self.assertEqual((marks[0]["text"], marks[0]["measures"]["missing"]), ("provenance incomplete, missing: seed", "seed"))
+        self.assertEqual(checks._provenance_marks({"provenance": {**provenance, "seed": 7}, "origin": origin}), [])
+        self.assertEqual(checks._provenance_marks({"provenance": provenance}), [], "a sound of a folder has no seed to say")
+        self.assertEqual(checks._provenance_marks({"provenance": provenance, "origin": {"from": "command", "run": ["x"]}}), [], "a round source is not a job with a seed")
 
     def test_many_gaps_are_told_in_part_and_all_are_in_the_measures(self) -> None:
         layers = [{"source": f"s{number}"} for number in range(1, 5)]

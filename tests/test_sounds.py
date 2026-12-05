@@ -242,7 +242,7 @@ class TheProvenanceIsChecked(unittest.TestCase):
                 self.assertTrue(formats.provenance_problems({**self.GOOD, name: value}), name)
 
     def test_a_newer_version_is_refused_with_what_to_do(self) -> None:
-        found = formats.provenance_problems({**self.GOOD, "version": 3})
+        found = formats.provenance_problems({**self.GOOD, "version": 4})
         self.assertIn("Update the KeepCool plugin", found[0])
 
 
