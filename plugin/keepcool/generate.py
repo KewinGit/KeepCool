@@ -50,6 +50,10 @@ of the plan, and the same redo again, look for it: if the server has it now it i
 that one and beside it otherwise; a plan that is done sends nothing for that, and starts no server. A redo of a round looks for what the run of its plan did not have, and says to run the plan again first if
 it can be had. If it cannot be had, "to_go_on" says what helps: the same command again, which only looks, and then a new plan.
 Ctrl-C and SIGTERM cancel the jobs of ours that are waiting or running and keep what is there, and the result says how to go on (the wait to see a job stop is limited to a few seconds).
+A job that was being sent when the stop came is looked for once, after the time a request that the server is still working on needs to be queued (and under another
+number, for a server that gives its own): if the server has it, it is taken out as the others are; if it surely has not, it is out, marked "cut" in the list of what was
+sent, and the next run looks for that number once more before it sends the item again, should the request have got there after the look; if the server cannot say, it
+stays as sent, and the next run looks for it first.
 An answer of 4xx to the sending of a job means that it was not accepted: it is out, that picture fails with the true status, and a later run may send it again within the "at_most". After an answer of 5xx the server is asked once whether it
 has the job (queue and history): if it does, it is followed; if it surely has not, the job counts as not accepted; if that could not be read, the run stops with the true status, the picture is not had, and nothing more is sent in that run.
 A server that this run started is never stopped while a picture of its pass is not had, whatever was asked, because ComfyUI forgets its jobs when it stops. When no server could be asked for what is not had (it is not running, or the tunnel is closed),
@@ -699,6 +703,7 @@ def _committed(one: dict) -> int:
 
 def _sent(state: dict) -> "list[dict]":
     """Every job that was ever sent for the plan, as the state lists them: the "pass" and the "item" it was for, its number ("job"), and, once it is sure that it made nothing, why ("out").
+    "cut" (true) marks an entry that is out because a stop came while it was being sent and the server did not have it a moment later: the next run looks for it again (late).
 
     This list is what a yes is counted by. An entry is written before its job is sent, and none is ever taken away. It is made whole here
     from what the items say: a state of before this list has no entries, so its items are counted (the jobs they have, and how often they were tried),
@@ -805,6 +810,7 @@ class _Painter:
         self.honoured = False  # whether the server answered a sending of this run under the number that was sent: an older one does not, and its own number for a job is not known to a run that lost the answer
         self.locked = False  # reserve holds the lock of the state file
         self.ended: "str | None" = None  # how the history says that a job ended badly, after ended_badly
+        self.cut: "dict | None" = None  # the item whose job was being sent when a stop came (send): cancel() looks whether the server got it
 
     def save(self) -> None:
         """Writes the state, if the claim in the file is still this run's (see _latest): _Stopped if it is not."""
@@ -864,6 +870,8 @@ class _Painter:
         if not each.get("job") and (live := _live(_sent(self.state), self.one, each)) is not None:  # the list of what was sent knows better than the item: that job is looked for
             each.update(state="queued", job=live["job"] or "unknown")
             self.save()
+        elif not each.get("job"):
+            self.late(each)
         resumed = bool(each.get("job"))
         looks, dropped = 0, False
         while True:
@@ -1124,10 +1132,15 @@ class _Painter:
             pass
         return True
 
-    def out(self, each: dict, how: str) -> None:
-        """The job of an item surely made nothing: the server says that it ended badly, that it was stopped or that it did not accept it, or it never went out. Only here an item loses the number of its job, and may be sent again."""
+    def out(self, each: dict, how: str, cut: bool = False) -> None:
+        """The job of an item surely made nothing: the server says that it ended badly, that it was stopped or that it did not accept it, or it never went out. Only here an item loses the number of its job, and may be sent again.
+
+        cut: the job was being sent when the run was stopped and the server did not have it a moment later, so it is told as out on that look alone (see late).
+        """
         if (live := _live(_sent(self.state), self.one, each)) is not None:
             live["out"] = how[:300] or "it made nothing"
+            if cut:
+                live["cut"] = True
         for name in ("job", "submitted", "unsure", "taken_out"):
             each.pop(name, None)
         each["state"] = "waiting"
@@ -1189,8 +1202,9 @@ class _Painter:
                 if _live(sent, self.one, each) is not None:
                     raise GenerateError(f"a job was sent for {each['item']} already, and it may have made the picture: nothing was sent.")
                 number = str(uuid.uuid4())
-                sent.append({"pass": self.one["number"], "item": each["item"], "job": number, **({"server": self.current} if self.pool is not None and self.current else {})})
+                # The item first: a stop between the two leaves an item with a number that the list does not have, which _sent and cancel() count as sent.
                 each.update(state="queued", job=number, submitted=time.time(), attempts=each.get("attempts", 0) + 1)
+                sent.append({"pass": self.one["number"], "item": each["item"], "job": number, **({"server": self.current} if self.pool is not None and self.current else {})})
                 if self.pool is not None and self.current:  # which server made the picture, and with which version of ComfyUI
                     each.update(server=self.current, **({"version": self.versions[self.current]} if self.current in self.versions else {}))
                 self.save()
@@ -1201,13 +1215,19 @@ class _Painter:
             self.locked = False
 
     def send(self, job: dict, each: dict) -> bool:
-        """Sends the job of an item, once: nothing else sends one. False if the yes does not cover it. Whatever goes wrong afterwards, the item has the number of the job, unless it is sure that the job did not get there."""
+        """Sends the job of an item, once: nothing else sends one. False if the yes does not cover it. Whatever goes wrong afterwards, the item has the number of the job, unless it is sure that the job did not get there.
+
+        A stop (Ctrl-C or SIGTERM) between the writing of the number and the answer of the server leaves the item in self.cut: the job may not have gone out at all, and cancel() looks.
+        """
         filled = recipes.fill(self.workflow_of(job), job)
-        number = self.reserve(each)
-        if number is None:
-            return False
         try:
+            number = self.reserve(each)
+            if number is None:
+                return False
             answered = self.client.submit(filled, round=self.round_name, project=self.root, item=job["item"], job=number, once=True)
+        except KeyboardInterrupt:
+            self.cut = each
+            raise
         except comfy.Refused as refused:
             self.out(each, str(refused))
             raise
@@ -1390,9 +1410,42 @@ class _Painter:
         each.pop("submitted", None)
         self.fail(each, reason)
 
+    def late(self, each: dict) -> None:
+        """Looks once more, before an item is sent again, for a job that a stopped run was sending for it and that the server did not have a moment later (cut).
+
+        The server may have been still reading the request when cancel() looked, and queued the job afterwards: then it is the job of the item again and is
+        followed, and nothing is sent for it a second time. A job that is not there now never will be. _Stopped if the server cannot say, and nothing is sent.
+        """
+        for entry in _sent(self.state):
+            if entry["pass"] != self.one["number"] or entry["item"] != each["item"] or not entry.get("cut"):
+                continue
+            client = self.client if self.pool is None else self.pool.client_of(entry.get("server") or self.pool.before_name())
+            there = client.has(entry["job"]) if client is not None else None
+            if there is None:
+                raise _Stopped(f"the server cannot say whether the job of {each['item']}, which a run that was stopped was sending, got there after all. Nothing was sent for it, so as not to draw it twice for one yes: run the same command again.")
+            del entry["cut"]
+            if there:
+                del entry["out"]
+                each.update(state="queued", job=entry["job"], **({"server": entry["server"]} if entry.get("server") else {}))
+                self.say(f"{each['item']}: the job that a stopped run was sending got to the server after all: it is followed, not sent again")
+                self.use(each)
+            self.save()
+            return
+
     def cancel(self) -> "tuple[int, int]":
-        """Takes our jobs that are waiting or running out of the server, and puts their items back to waiting: how many, and how many others were sent and may be made all the same. One of those stays queued: it is looked for, and collected, when the run goes on."""
+        """Takes our jobs that are waiting or running out of the server, and puts their items back to waiting: how many, and how many others were sent and may be made all the same. One of those stays queued: it is looked for, and collected, when the run goes on.
+
+        The job that was being sent when the stop came (self.cut) may never have gone out: the stop can come after its number was written and before a byte of the
+        request left. It is looked for as after an answer of 5xx (after_a_fault): once the time a request that the server is still working on needs to be queued has
+        passed (has()), and under another number for a server that has not shown that it keeps the number that is sent. Found, it is taken out like the others. Surely
+        not there, it never got there: the item is put back to waiting, and the next run sends it within the same yes (after one more look, see late). Left queued, it
+        would be found nowhere by the next run and told as not had, as if the server had forgotten it, and that picture would need a new yes. If the server cannot be
+        asked, it stays as sent, and nothing more is asked of it: a server that does not answer would keep the stop waiting for each question.
+        """
         taken = left = 0
+        cut = self.cut
+        if cut is not None and not cut.get("job") and (live := _live(_sent(self.state), self.one, cut)) is not None:  # the stop came after the number was written in the list and before it was in the item
+            cut.update(state="queued", job=live["job"], **({"server": live["server"]} if live.get("server") else {}))
         for each in self.one["items"]:
             if each["state"] != "queued" or not each.get("job"):
                 continue
@@ -1402,6 +1455,17 @@ class _Painter:
             except _Stopped:
                 left += 1
                 continue
+            if each is cut:
+                self.say(f"{each['item']}: the run was stopped while its job was being sent: looking whether ComfyUI got it")
+                there = self.client.has(each["job"])
+                if there is False and not self.honoured:
+                    there = self.under_another_number(each)
+                if there is None:
+                    left += 1
+                    continue
+                if there is False:
+                    self.out(each, "it never got to the server: the run was stopped while it was being sent", cut=True)
+                    continue
             if self.is_ours(each):
                 with contextlib.suppress(comfy.ComfyError):
                     out = bool(self.take_out(each))

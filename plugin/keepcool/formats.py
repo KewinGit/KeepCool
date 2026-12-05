@@ -1811,8 +1811,8 @@ def run_problem(document: dict) -> "str | None":
     for position, one in enumerate(document["passes"]):
         problems += _pass_problems(position, one)
     for position, entry in enumerate(document.get("sent", [])):
-        if type(entry.get("pass")) is not int or entry["pass"] < 1 or not _has_text(entry.get("item")) or not isinstance(entry.get("job"), str) or not isinstance(entry.get("out", ""), str) or not isinstance(entry.get("server", ""), str):
-            problems.append(f'"sent"[{position}] must say the "pass" (a whole number from 1), the "item" and the "job" that was sent (texts), and may say in "out" (a text) why it surely made nothing and in "server" (a text) which server of the list it was sent to')
+        if type(entry.get("pass")) is not int or entry["pass"] < 1 or not _has_text(entry.get("item")) or not isinstance(entry.get("job"), str) or not isinstance(entry.get("out", ""), str) or not isinstance(entry.get("server", ""), str) or entry.get("cut", True) is not True:
+            problems.append(f'"sent"[{position}] must say the "pass" (a whole number from 1), the "item" and the "job" that was sent (texts), and may say in "out" (a text) why it surely made nothing, in "server" (a text) which server of the list it was sent to, and with "cut" (true) that a stop came while it was being sent')
     return "; ".join(problems) or None
 
 

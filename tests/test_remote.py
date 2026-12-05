@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import secrets
 import socket
 import stat
 import subprocess
@@ -20,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from keepcool import formats, generate, remote, server
+from keepcool import formats, generate, locks, remote, server
 from keepcool.comfy import Comfy
 from keepcool.server import ServerError
 
@@ -51,10 +52,34 @@ while True:
 '''
 
 
-def free_port() -> int:
-    with socket.socket() as one:
-        one.bind(("127.0.0.1", 0))
-        return one.getsockname()[1]
+#: The ports of the server and of the tunnel of a test, below the ranges that systems hand out by themselves (from 32768 on Linux, from 49152 on Windows
+#: and macOS). A port that the system handed out and took back can be handed to any other program a moment later: on a loaded machine, with other tests
+#: running, one was, and the server of a test found something else answering on its port before it had started.
+PORTS = range(20000, 32768)
+#: A port of PORTS is taken by holding the lock of a file named after it here (locks.py), from the moment it is chosen to the end of the test, so that
+#: two tests that run at once in two processes never get the same one. The system holds the lock: the ports of a test that was killed are free at once.
+TAKEN = Path(tempfile.gettempdir()) / "keepcool-test-ports"
+
+
+def free_port(case: unittest.TestCase) -> int:
+    """A port of PORTS that nothing listens on now and that no other test has, chosen at random; it is the case's until the case ends."""
+    TAKEN.mkdir(exist_ok=True)
+    for _ in range(1000):
+        port = secrets.choice(PORTS)
+        lock = TAKEN / f"{port}.lock"
+        handle = locks._opened(lock)
+        if not (locks._held(handle) and locks._in_place(handle, lock)):
+            os.close(handle)
+            continue
+        with socket.socket() as one:
+            try:
+                one.bind(("127.0.0.1", port))
+            except OSError:
+                locks._let_go(handle, lock)
+                continue
+        case.addCleanup(locks._let_go, handle, lock)
+        return port
+    raise AssertionError(f"no port of {PORTS} is free")
 
 
 def until(test, seconds: float, what: str) -> None:
@@ -85,7 +110,7 @@ class Case(unittest.TestCase):
         self.control = self.root / "ssh-state"
         for one in (self.home, self.bhome, self.bin, self.control):
             one.mkdir(parents=True)
-        self.port, self.local = free_port(), free_port()
+        self.port, self.local = free_port(self), free_port(self)
         self.state({"mode": "ok"})
         wrapper = self.root / ("ssh.bat" if ON_WINDOWS else "ssh")
         if ON_WINDOWS:
@@ -243,7 +268,8 @@ class Tunnel(Case):
         remote.start(self.home, wait_s=60, poll_s=0.1)
         record = remote._read_record(self.home)
         server._kill_tree(record["pid"])
-        until(lambda: not answers(self.local), 10, "the tunnel to end")
+        # Gone means that nothing listens on its port any more: one that does not answer may still hold it (the fake ssh is a script and a program under it).
+        until(lambda: not server._listening(Comfy(f"http://127.0.0.1:{self.local}")), 10, "the tunnel to end")
         again = remote.start(self.home, wait_s=60, poll_s=0.1)
         self.assertFalse(again["started"])  # the server on the other machine was running all the time
         self.assertTrue(again["tunnel"]["opened"])
@@ -502,6 +528,72 @@ class Review6(Case):
         until(lambda: server.process_began(record["pid"]) != record["began"], 10, "the old tunnel to end")
         self.assertEqual(remote._read_record(self.home)["host"], "second-box")
         self.assertTrue(answers(self.local))
+
+    def recorded_tunnel(self) -> "subprocess.Popen[bytes]":
+        """A process that stands for the ssh of a tunnel, with the record of a tunnel of KeepCool for gpu-box."""
+        script = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (script.kill(), script.wait(timeout=10)))
+        until(lambda: server.process_began(script.pid) is not None, 10, "the process to begin")
+        record = {"pid": script.pid, "began": server.process_began(script.pid), "started": formats.timestamp(), "host": "gpu-box", "port": self.port, "local_port": self.local, "log": "tunnel.log", "command": ["ssh"]}
+        formats.write(self.home / remote.RECORD, "tunnel", record)
+        return script
+
+    def test_a_tunnel_that_is_closed_has_let_go_of_its_port(self) -> None:
+        # The ssh that is run can be a script: the script is the process of the record, and the program under it holds the port and ends a moment later.
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", self.local))
+        holder.listen(1)
+        self.recorded_tunnel()
+        real, looks = server._listening, []
+
+        def listening(comfy: Comfy) -> bool:
+            looks.append(real(comfy))
+            if looks[-1]:
+                holder.close()  # the program under the script lets go of the port once the port was seen held
+            return looks[-1]
+
+        with mock.patch.object(server, "_listening", listening):
+            closed = remote._close(self.home)
+        self.assertTrue(closed["closed"], closed)
+        self.assertNotIn("warning", closed)
+        self.assertEqual(looks, [True, False])
+        self.assertFalse(server._listening(Comfy(f"http://127.0.0.1:{self.local}")))
+        self.assertIsNone(remote._read_record(self.home))
+
+    def test_a_port_that_another_program_keeps_is_waited_for_a_limited_time_and_said(self) -> None:
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", self.local))
+        holder.listen(64)
+        script = self.recorded_tunnel()
+        began = time.monotonic()
+        with mock.patch.object(remote, "STOP_WAIT_S", 1.0):
+            closed = remote._close(self.home)
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertTrue(closed["closed"], closed)
+        self.assertIn(f"port {self.local} of this machine is still taken", closed["warning"])
+        self.assertIsNotNone(script.poll())
+        self.assertIsNone(remote._read_record(self.home))  # the process of the tunnel is gone: what holds the port is another program
+
+    def test_a_tunnel_whose_process_does_not_end_keeps_its_record_and_is_not_opened_again(self) -> None:
+        self.recorded_tunnel()
+        record = remote._read_record(self.home)
+        with mock.patch.object(server, "_kill_tree", lambda pid: None), mock.patch.object(remote, "STOP_WAIT_S", 0.5):  # told to end, it goes on
+            closed = remote._close(self.home)
+            self.assertFalse(closed["closed"], closed)
+            self.assertIn("is still there", closed["reason"])
+            self.assertEqual(remote._read_record(self.home), record)
+            with self.assertRaises(remote.RemoteError) as caught:  # it stands and carries nothing
+                remote._open_tunnel(self.home, remote.settings(self.home), 5, 0.1)
+            self.assertIn("record is kept", str(caught.exception))
+            self.assertEqual(remote._read_record(self.home), record)
+            self.configure(host="second-box")
+            with self.assertRaises(remote.RemoteError) as caught:  # the tunnel for the host of before cannot be closed: nothing is started over there
+                remote.start(self.home, wait_s=5, poll_s=0.1)
+            self.assertIn("could not be closed", str(caught.exception))
+        self.assertEqual(remote._read_record(self.home), record)
+        self.assertEqual(self.calls(), [])
 
     def test_a_program_on_the_local_port_is_not_taken_for_the_comfyui_of_the_other_machine(self) -> None:
         real = fake_comfy.ThreadingHTTPServer

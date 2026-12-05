@@ -39,7 +39,8 @@ Where it lies:
 Switches, all plain attributes, for the tests: delay (seconds a node takes), slow_answers (seconds before every answer),
 gap_s, drop_after_taking (that many POSTs of a job are queued and then the connection is cut with no answer), hangups
 (that many requests are cut before they are read), refuse (the next jobs are refused with this error), override
-(path to the answer to give instead), ignore_interrupt_id (an older server), combo_style, gate (the node "Hold" runs until
+(path to the answer to give instead), ignore_interrupt_id (an older server), own_ids (an older server, which gives a job an id of its
+own and not the one sent, and answers with that), combo_style, gate (the node "Hold" runs until
 it is set), and the methods restart(), enqueue() and stop(); go_dark() and come_back() make it stop listening on its port and listen there again, with all it had.
 """
 
@@ -146,6 +147,7 @@ class FakeComfy:
         self.refuse: "dict | None" = None
         self.override: "dict[str, tuple]" = {}
         self.ignore_interrupt_id = False
+        self.own_ids = False
         self.combo_style = "list"
         self.gate = threading.Event()
         self.vram_total = 25769803776  # bytes of video memory that /system_stats says
@@ -235,7 +237,7 @@ class FakeComfy:
             if "prompt" not in data:
                 return 400, {"error": {"type": "no_prompt", "message": "No prompt provided", "details": "No prompt provided", "extra_info": {}}, "node_errors": {}}
             prompt = data["prompt"]
-            job = str(data.get("prompt_id", uuid.uuid4()))
+            job = str(uuid.uuid4()) if self.own_ids or "prompt_id" not in data else str(data["prompt_id"])
             if self.refuse is not None:
                 return 400, copy.deepcopy(self.refuse)
             valid, error, outputs, node_errors = self._validate(prompt)

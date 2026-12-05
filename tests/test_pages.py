@@ -29,6 +29,24 @@ PHONE = {"viewport": {"width": 390, "height": 844}, "has_touch": True}
 DESK = {"viewport": {"width": 1440, "height": 900}}
 SIZES = (("phone", PHONE), ("desk", DESK))
 
+#: Keeps, in window.__pressed, every change of the wave of a sound between playing and not ("hit-2=true"), in the order the page makes them. A sound of
+#: these tests lasts 0.4 s, and a wait of Playwright looks at the page again and again, every half second after its first few looks: on a loaded machine
+#: a sound can begin and end between two looks. So what was heard is read from this record, not from the page as it is at one moment. The old values of
+#: the records give the value after each change, should one callback have several changes of one wave.
+PRESSED = """() => {
+  window.__pressed = [];
+  const now = new Map([...document.querySelectorAll('.snd .wave')].map((wave) => [wave, wave.getAttribute('aria-pressed')]));
+  new MutationObserver((records) => records.forEach((record, i) => {
+    const wave = record.target;
+    if (!wave.matches('.snd .wave')) return;
+    const next = records.slice(i + 1).find((other) => other.target === wave);
+    const value = next ? next.oldValue : wave.getAttribute('aria-pressed');
+    if (now.get(wave) === value) return;
+    now.set(wave, value);
+    window.__pressed.push(`${wave.closest('.snd').dataset.id}=${value}`);
+  })).observe(document.body, { subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['aria-pressed'] });
+}"""
+
 
 @unittest.skipUnless(sync_playwright, "Playwright is not installed")
 class Case(unittest.TestCase):
@@ -475,13 +493,18 @@ class Explore(Case):
         formats.write(self.folder / "data.json", "view", document)
         page = self.open()
         page.locator('.snd[data-id="hit-2"] .wave small', has_text="0.4 s").wait_for()
+        page.evaluate(PRESSED)
         page.locator(".allplay").click()
-        page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=true]').wait_for()
-        page.locator('.snd[data-id="hit-2"] .wave[aria-pressed=false]').wait_for()
+        self.heard(page, "hit-2=true", "hit-2=false")
+        self.assertNotIn("hit-1=true", page.evaluate("window.__pressed"))
         (self.folder / "images" / "late.wav").write_bytes(tone(0.4))  # it turns up
         page.locator('.snd[data-id="hit-1"] .wave').click()
-        page.locator('.snd[data-id="hit-1"] .wave[aria-pressed=true]').wait_for()
+        self.heard(page, "hit-2=true", "hit-2=false", "hit-1=true")
         self.problems.clear()  # the browser says, rightly, that the file was not there
+
+    def heard(self, page: Any, *changes: str) -> None:
+        """Waits until the record of PRESSED has these changes, in this order (others may come between them)."""
+        page.wait_for_function("(wanted) => { let at = 0; for (const one of wanted) { at = window.__pressed.indexOf(one, at) + 1; if (!at) return false; } return true; }", arg=list(changes))
 
     def test_a_note_is_found_again_with_the_draft(self) -> None:
         page = self.open()

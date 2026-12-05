@@ -305,7 +305,9 @@ def _open_tunnel(home: Path, remote: Remote, wait_s: float, poll_s: float) -> di
             if record is not None and server.is_alive(record):
                 if _answers(remote) is not None or _answers(remote, SLOW_ASK_S) is not None:  # a ComfyUI that loads a model answers late, and another session may be using this tunnel
                     return {"opened": False, "pid": record["pid"]}
-                server._kill_tree(record["pid"])  # it stands and does not carry: it is ours, and it is made again
+                gone, still = _end(record)  # it stands and does not carry: it is ours, and it is made again
+                if not gone:  # forgotten, its process would be nobody's: the record is kept, so that a stop can end it
+                    raise RemoteError(f"The tunnel to {remote.host} stands and does not carry ComfyUI, and {still}. Its record is kept, so that a stop ends it: end that process, then start again.")
             if record is not None:
                 with contextlib.suppress(FileNotFoundError):
                     (home / remote.record_file).unlink()
@@ -381,7 +383,9 @@ def start(home: "str | Path | None" = None, *, wait_s: float = server.START_WAIT
         return {"started": False, "how": "already running", "address": remote.address, "version": version, "waited_s": 0.0, "warnings": [], "tunnel": {"opened": False, "pid": pid}}
     if _other_tunnel(home, remote) is not None:  # opened for the host that was there before: it carries the other machine, and it holds the port
         server.refuse_if_drawing(home)
-        _close(home, remote.record_file)
+        closed = _close(home, remote.record_file)
+        if not closed["closed"]:
+            raise RemoteError(f"The tunnel of KeepCool that was opened for the host that was there before could not be closed: {closed['reason']}.")
         record = None
     if record is None and (found := _something_else_listens(remote)) is not None:
         raise found
@@ -432,7 +436,11 @@ def stop(home: "str | Path | None" = None, of: "Remote | None" = None) -> dict:
 
 
 def _close(home: Path, name: str = RECORD) -> dict:
-    """Ends the process of the tunnel that KeepCool recorded, if it is still the same process, and forgets the record."""
+    """Ends the process of the tunnel that KeepCool recorded, if it is still the same process, and forgets the record. See _end for when it returns.
+
+    A process that is still there after the wait is not closed, and its record is kept, so that a later stop can end it: forgotten, it would be nobody's.
+    A port that is still taken after the process is gone is said in "warning": the tunnel is closed, and what holds the port is another program.
+    """
     record = _read_record(home, name)
     closed: dict = {"closed": False, "pid": None}
     if record is None:
@@ -441,13 +449,42 @@ def _close(home: Path, name: str = RECORD) -> dict:
         _forget(home, record["pid"], name)
         closed.update(pid=record["pid"], reason="the process of the tunnel is gone" + ("; the number belongs to another program now, which was left alone" if server.process_began(record["pid"]) is not None else ""))
     else:
-        server._kill_tree(record["pid"])
-        end = time.monotonic() + STOP_WAIT_S
-        while server.process_began(record["pid"]) == record["began"] and time.monotonic() < end:
-            time.sleep(0.1)
-        _forget(home, record["pid"], name)
-        closed.update(closed=server.process_began(record["pid"]) != record["began"], pid=record["pid"])
+        gone, still = _end(record)
+        closed.update(closed=gone, pid=record["pid"])
+        if not gone:
+            closed["reason"] = f"{still}; its record is kept, so that a stop can end it later"
+        else:
+            _forget(home, record["pid"], name)
+            if still is not None:
+                closed["warning"] = still
     return closed
+
+
+def _end(record: dict) -> "tuple[bool, str | None]":
+    """Ends the process of a tunnel and everything it started, and waits, STOP_WAIT_S in all at most, until it is gone and its local port is let go.
+
+    Whether the process is gone, and what is still there after the wait, said for the answer (None if nothing is).
+
+    That the process is gone is not enough. The ssh that was run can be a script, and then the program under it holds the port, and ends a moment
+    after the script; and a process whose end the system already tells may still hold its sockets for a moment. Whatever looks at the port right
+    after would find it taken: a start refuses to take what listens there for the other machine. server.stop waits for the port of the server for
+    the same reason.
+    """
+    server._kill_tree(record["pid"])
+    end = time.monotonic() + STOP_WAIT_S
+    while server.process_began(record["pid"]) == record["began"] and time.monotonic() < end:
+        time.sleep(0.1)
+    if server.process_began(record["pid"]) == record["began"]:
+        return False, f"its process ({record['pid']}) is still there {STOP_WAIT_S:g} seconds after it was told to end"
+    try:
+        port = Comfy(f"http://127.0.0.1:{record['local_port']}", request_s=ASK_S)
+    except ComfyError:  # a port that no address can have was never listened on
+        return True, None
+    while server._listening(port):
+        if time.monotonic() >= end:
+            return True, f"port {record['local_port']} of this machine is still taken {STOP_WAIT_S:g} seconds after the tunnel ended: another program may be using it"
+        time.sleep(0.1)
+    return True, None
 
 
 # The models, which are over there

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -773,10 +774,31 @@ class Stopping(Case):
     def test_ctrl_c_in_the_middle_keeps_what_is_there_and_the_next_run_goes_on_from_there(self) -> None:
         self.fake.delay = 0.15
         made = self.plan()
-        timer = threading.Timer(0.9, _thread.interrupt_main)
-        timer.start()
-        self.addCleanup(timer.cancel)
-        result = self.run_it(made)
+        one_made, first_over = threading.Event(), threading.Event()
+
+        def say(line: str) -> None:
+            self.said.append(line)
+            if line.startswith("1 of 4 made"):
+                one_made.set()
+
+        def ctrl_c() -> None:
+            # Ctrl-C comes when a picture is made and the job of another one runs at the server, not at a moment of the clock: on a loaded machine the
+            # first picture alone can take longer than any wait chosen beforehand. The lock of the server is held while the interrupt goes in, so that
+            # the job cannot end meanwhile: the run is surely still drawing when it is told to stop, and a later run is never interrupted.
+            if not one_made.wait(60):
+                return
+            while not first_over.is_set():
+                with self.fake.lock:
+                    if self.fake.running and not first_over.is_set():
+                        _thread.interrupt_main()
+                        return
+                time.sleep(0.005)
+
+        threading.Thread(target=ctrl_c, daemon=True).start()
+        try:
+            result = self.run_it(made, say=say)
+        finally:
+            first_over.set()
         self.assertTrue(result["stopped"], result)
         self.assertIn("interrupted", result["why"])
         self.assertIn("--plan " + made["id"], result["to_go_on"])
@@ -797,6 +819,130 @@ class Stopping(Case):
             self.assertEqual(self.fake.made(item), 1, f"{item} was made again")
         after = {each["item"]: each["file"] for each in self.state(made)["passes"][0]["items"]}
         self.assertEqual({item: after[item] for item in done_before}, done_before)
+
+    def test_a_stop_before_the_job_got_to_the_server_lets_the_next_run_send_it(self) -> None:
+        made = self.plan()
+        real = Comfy.submit
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2":  # Ctrl-C after the number of the job was written in the state, before a byte of the request left
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"]), (True, 1))
+        self.assertNotIn("may be made all the same", result["why"])
+        state = self.state(made)
+        self.assertEqual(state["passes"][0]["items"][1], {"item": "red-potion-2", "seed": 2, "state": "waiting", "attempts": 1})
+        [entry] = [entry for entry in state["sent"] if entry["item"] == "red-potion-2"]
+        self.assertIn("never got to the server", entry["out"])
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []))
+        self.assertEqual(self.fake.asked_for(), ["red-potion-1", "red-potion-2", "blue-potion-1", "blue-potion-2"])
+
+    def test_a_stop_just_after_the_server_took_the_job_takes_it_out_and_the_next_run_draws_it_once(self) -> None:
+        self.stopped_just_after_the_server_took_the_job()
+
+    def test_a_server_that_gives_its_own_ids_has_the_job_that_was_being_sent_taken_out_too(self) -> None:
+        # An older ComfyUI keeps the job under an id of its own: the number that was sent is nowhere, and the job is found by its round and item.
+        self.fake.own_ids = True
+        self.stopped_just_after_the_server_took_the_job()
+        self.assertEqual(len(self.fake.history), 3)  # the job that was taken out, and the two pictures
+
+    def stopped_just_after_the_server_took_the_job(self) -> None:
+        """A run stopped once the server has the job of red-potion-2 and before the run reads the answer, and the run after it."""
+        self.recipe(subjects=[{"name": "red potion", "prompt": "a red potion"}])
+        made = self.plan()
+        real = Comfy.submit
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] != "red-potion-2":
+                return real(client, *args, **options)  # type: ignore[arg-type]
+            self.fake.delay = 60  # this job runs until it is stopped, so that the run finds it at the server whenever it looks
+            real(client, *args, **options)  # type: ignore[arg-type]
+            raise KeyboardInterrupt  # the server has the job, and the answer is not read yet: as far as the run knows, it may not have gone out
+
+        with mock.patch.object(Comfy, "submit", submit):
+            result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"]), (True, 1))
+        self.assertIn("taken out of the queue", result["why"])
+        self.assertTrue(not self.fake.heap and not self.fake.running, "a job of ours was left in the queue")
+        self.assertEqual(self.state(made)["passes"][0]["items"][1]["state"], "waiting")
+        self.fake.delay = 0
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 2, []))
+        self.assertEqual((self.fake.made("red-potion-1"), self.fake.made("red-potion-2")), (1, 1))
+
+    def test_a_stop_while_the_number_is_in_the_list_and_not_yet_in_the_item_lets_the_next_run_send_it(self) -> None:
+        made = self.plan()
+        real = generate._Painter.reserve
+
+        def reserve(painter: generate._Painter, each: dict) -> "str | None":
+            if each["item"] != "red-potion-2":
+                return real(painter, each)
+            generate._sent(painter.state).append({"pass": painter.one["number"], "item": each["item"], "job": str(uuid.uuid4())})
+            raise KeyboardInterrupt  # before the item has the number too
+
+        with mock.patch.object(generate._Painter, "reserve", reserve):
+            result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"]), (True, 1))
+        self.assertNotIn("may be made all the same", result["why"])
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        self.assertEqual((entry.get("cut"), "never got to the server" in entry["out"]), (True, True))
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []))
+        self.assertEqual(self.fake.asked_for(), ["red-potion-1", "red-potion-2", "blue-potion-1", "blue-potion-2"])
+
+    def test_a_stop_while_the_server_cannot_be_asked_keeps_the_job_as_sent_and_asks_nothing_more(self) -> None:
+        made = self.plan()
+        real, mine = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2":
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        real_ours = generate._Painter.is_ours
+
+        def is_ours(painter: generate._Painter, each: dict) -> "bool | None":
+            mine.append(each["item"])
+            return real_ours(painter, each)
+
+        with mock.patch.object(Comfy, "submit", submit), mock.patch.object(Comfy, "has", lambda client, job: None), mock.patch.object(generate._Painter, "is_ours", is_ours):
+            result = self.run_it(made)
+        self.assertEqual((result["stopped"], result["made"]), (True, 1))
+        self.assertIn("1 job was sent and may be made all the same", result["why"])
+        item = self.state(made)["passes"][0]["items"][1]
+        self.assertEqual((item["state"], bool(item.get("job"))), ("queued", True))
+        self.assertNotIn("red-potion-2", mine, "a server that could not say whether it has the job was asked once more")
+        self.assertTrue(any(line.startswith("red-potion-2: the run was stopped while its job was being sent") for line in self.said), self.said)
+
+    def test_a_job_that_got_to_the_server_after_the_stop_looked_for_it_is_followed_and_not_sent_again(self) -> None:
+        made = self.plan()
+        real, held = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2" and not held:
+                held.append((client, args, options))  # the request is still on its way when the stopped run looks for it
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            first = self.run_it(made)
+        self.assertEqual((first["stopped"], first["made"]), (True, 1))
+        client, args, options = held[0]
+        real(client, *args, **options)  # type: ignore[arg-type]  # and gets there now
+        with mock.patch.object(Comfy, "has", lambda client, job: None):
+            unsure = self.run_it(made)
+        self.assertTrue(unsure["stopped"], unsure)
+        self.assertIn("cannot say whether the job of red-potion-2", unsure["why"])
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []))
+        self.assertEqual(sorted(self.fake.asked_for()), ["blue-potion-1", "blue-potion-2", "red-potion-1", "red-potion-2"])
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        self.assertNotIn("out", entry)
+        self.assertTrue(any("got to the server after all" in line for line in self.said), self.said)
 
     def test_a_stop_between_two_pictures_leaves_nothing_in_the_queue_and_goes_on(self) -> None:
         made = self.plan()

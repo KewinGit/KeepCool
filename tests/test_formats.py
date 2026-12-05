@@ -1491,6 +1491,13 @@ class RunKind(Case):
     def test_the_runner_says_who_it_is(self) -> None:
         self.refuses_with({"runner": {"pid": "7"}}, '"runner"', '"token"')
 
+    def test_a_job_that_was_cut_by_a_stop_is_marked_with_true_and_a_state_of_before_the_mark_still_reads(self) -> None:
+        cut = {"pass": 1, "item": "red-potion-1", "job": "j0", "out": "it never got to the server", "cut": True}
+        formats.write(self.path, "run", {**SAMPLES["run"], "sent": [cut]})
+        self.assertEqual(formats.read(self.path, "run")["sent"], [cut])
+        for wrong in (False, "yes", 1):
+            self.refuses_with({"sent": [{**cut, "cut": wrong}]}, '"sent"[0]', '"cut" (true)')
+
 
 class Models(Case):
     def model(self, **changes: object) -> dict:
