@@ -503,7 +503,7 @@ item and the others are still checked.
 | `sound-dc-offset` | mean of the samples away from zero | `most` (0.02 of full scale) |
 | `sound-loudness` | loudness away from a target, in LUFS, or in active RMS for a sound under 0.4 s | `target` (else the item's `sound.loudness`), `target_rms_db`, `tolerance` (3 dB) |
 | `sound-variants` | a variant of a subject too like an earlier one, by correlation, third-octave spectrum and time of the peak all together; each sound is first cut to where it sounds (more than 40 dB under its loudest 2 ms is dropped at the head and the tail), so a copy that starts later or has silence or a noise floor after it is still a copy | `most_correlation` (0.9, within 10 ms of shift), `least_spectral_db` (2, over the bands within `band_range_db` of the strongest), `band_range_db` (40), `least_peak_ms` (10) |
-| `sound-pitch` | median pitch (YIN) out of a band, or spread over a number of semitones | exactly one of `around_hz` (with `semitones`, 1) and `between_hz` (`[low, high]`); `most_spread` (2 semitones) |
+| `sound-pitch` | median pitch (pYIN) out of a band, or spread over a number of semitones | exactly one of `around_hz` (with `semitones`, 1) and `between_hz` (`[low, high]`); `most_spread` (2 semitones) |
 | `sound-loop-seam` | the jump between the end and the start of a loop over a number of the usual steps of the signal (and over -60 dBFS) | `most_steps` (5), `every` (false: only sounds with `sound.loop`) |
 | `sound-format` | the header of the file (not decoded) is not what is asked for | at least one of `container` (a name of libsndfile, in any case: WAV, AIFF, AU, RAW, PAF, SVX, NIST, VOC, IRCAM, W64, MAT4, MAT5, PVF, XI, HTK, SDS, AVR, WAVEX, SD2, FLAC, CAF, WVE, OGG, MPC2K, RF64, MP3; a WAV with the extensible header, which ffmpeg and many tools write above 16 bits, is called WAVEX by libsndfile, and WAVEX and RF64 count as WAV), `sample_rate` (Hz), `channels`, `bit_depth` (8, 16, 24, 32 or 64; a compressed file has none) and `encoding` (`"pcm"` or `"float"`); those not given are not looked at |
 | `sound-provenance` | the sound does not say where it came from, or says it incompletely (see "Where a sound came from") | none. It looks at what the item says, not at the samples, so it runs without the audio environment |
@@ -611,7 +611,7 @@ file: duration, sample rate, channels, integrated loudness in LUFS (ITU-R
 BS.1770, through pyloudnorm), active RMS (the powers of the channels added, as BS.1770 does), sample peak and true peak (4 times
 oversampled) in dBFS, DC offset, the silences at the head, at the tail and
 inside, and the longest run of clipped samples. With `--pitch` it also gives
-the fundamental frequency (YIN: median, 10th and 90th percentile in Hz, and the
+the fundamental frequency (pYIN, below: median, 10th and 90th percentile in Hz, and the
 voiced fraction); that is off by default because it is slower. A file that cannot
 be read is a problem of that file in the answer, and the others are still measured.
 
@@ -624,8 +624,31 @@ defaults` lists them with their meaning):
 | active RMS | 10 ms frames within 30 dB of the loudest frame |
 | silence | samples under -60 dBFS (the loudest channel), runs of at least 100 ms |
 | clipping | samples at or beyond 0.999 of full scale, longest run of consecutive ones of the same sign |
-| pitch | YIN, 50 to 1000 Hz, voiced when the normalised difference is under 0.15 |
+| pitch | pYIN, 40 to 1000 Hz, frames of 85 ms every 10 ms, thresholds round 0.1 |
 | longest file read | 600 s (a small compressed file can hold hours) |
+
+The pitch is probabilistic YIN (pYIN), written in NumPy: instead of one
+threshold it weighs 100 of them, and a hidden Markov model follows the pitch
+from frame to frame and says which frames are voiced (`plugin/audiolab/pitch.py`
+says how, step by step). The median, the 10th and the 90th percentile and the
+voiced fraction are over the frames that carry sound (within `active_range_db` of
+the loudest one), so a hum far under a voice is not its pitch. A sound shorter
+than a frame is measured too, down to two periods of `pitch_min_hz` (about 50 ms
+at 40 Hz). It was compared with pYIN as librosa 1.0 does it (40 to 600 Hz, frames
+of 2048 samples) on 154 voices of a game, with medians from 55 to 280 Hz: the
+median was within half a semitone for 139 of them (half of them within 0.06 of a
+semitone), and for 142 with `"pitch_max_hz": 600`, the band of that comparison.
+The ones outside are mostly voices whose pitch is spread so widely that a few
+frames more or less move the median by a semitone or more, and voices that end
+quieter and lower, where pYIN counts the quiet frames too (with every frame
+counted, 144 are within half a semitone).
+It takes about 0.2 s for 5 s of sound. Like pYIN, it finds the weakly periodic
+parts of other sounds voiced too (the low body of an impact, the ring of glass),
+where the single threshold of earlier versions (YIN under 0.15) found little: on
+42 effects the median voiced fraction went from 0.08 to 0.25, and on music from
+0.3 to 0.77. Steady noise that has no trough of its own, such as white noise or
+the whooshes among those effects, is not voiced. The pitch of a tone is
+unchanged, within a hundredth of a semitone.
 
 `python plugin/kc.py audio listen --in A.wav --out FOLDER` writes listening
 copies: each brought to -18 LUFS (loud enough on a phone speaker, with room for

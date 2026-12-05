@@ -12,7 +12,7 @@ Commands (JSON out), python kc.py audio ...:
     measure --in FILE (more than once) [--pitch] [--settings JSON]
         for each file: duration, sample rate, channels, integrated loudness (LUFS, ITU-R BS.1770; not defined under 0.4 s, where the active
         RMS is what there is), active RMS and sample and true peak (dBFS), DC offset, head, tail and inner silences, the longest run of
-        clipped samples and, only with --pitch, the fundamental frequency (YIN). A file that cannot be read has a "problem" and the rest go on.
+        clipped samples and, only with --pitch, the fundamental frequency (pYIN). A file that cannot be read has a "problem" and the rest go on.
     listen --in FILE (more than once) --out FOLDER [--settings JSON]
         copies at one loudness (-18 LUFS unless said), never raised past a true-peak ceiling (-1 dBFS unless said), as MP3 if this machine's
         libsndfile can write it, else WAV. The originals are never written to.

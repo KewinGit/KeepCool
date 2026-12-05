@@ -593,6 +593,15 @@ class Pitch(Case):
     def test_noise_has_no_steady_pitch(self) -> None:
         self.assertIn("no steady pitch", self.said(self.check("sound-pitch", noise(1.0, 3), {"around_hz": 440})))
 
+    def test_a_voice_in_the_band_of_the_settings_has_the_pitch_measure_gives_it(self) -> None:
+        phase = 2 * np.pi * np.cumsum(np.linspace(85.0, 46.0, RATE)) / RATE  # a low voice that creaks down under 50 Hz
+        x = 0.3 * sum(np.sin(k * phase) / k for k in range(1, 20))
+        measured = measures.measure_file(self.wav(x, "one"), settings.resolve(None), True)["pitch"]  # the same file the check reads
+        marks = self.check("sound-pitch", x, {"around_hz": 200, "semitones": 1})
+        self.assertIn("under the band", self.said(marks))
+        self.assertEqual(marks[0]["measures"]["f0_median_hz"], measured["f0_median_hz"])
+        self.assertEqual(marks[0]["measures"]["f0_p10_hz"], measured["f0_p10_hz"])
+
     def test_one_of_around_and_between_is_needed(self) -> None:
         result = self.run_job({"one": {"file": str(self.wav(sine(440), "one"))}}, [{"rule": "r-1", "check": "sound-pitch", "with": {}, "items": ["one"]}])[0]
         self.assertIn("exactly one of around_hz and between_hz", result["problem"])

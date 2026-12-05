@@ -381,10 +381,169 @@ class Pitch(Case):
         found = pitch.fundamental(sine(300, 1.0, 0.5), RATE, settings.resolve({"pitch_min_hz": 400, "pitch_max_hz": 1000}))
         self.assertFalse(found["f0_median_hz"] is not None and self.semitones(found["f0_median_hz"], 300) < 1)
 
-    def test_a_sound_too_short_for_a_frame_has_no_pitch_and_pitch_is_off_unless_asked(self) -> None:
+    def test_a_sound_shorter_than_two_periods_of_the_lowest_pitch_has_no_pitch_and_pitch_is_off_unless_asked(self) -> None:
         found = pitch.fundamental(sine(440, 0.02, 0.5), RATE, self.defaults)
         self.assertEqual((found["frames_active"], found["voiced_fraction"], found["f0_median_hz"]), (0, None, None))
         self.assertNotIn("pitch", self.measure(sine(440, 1.0, 0.5)))
+
+    @staticmethod
+    def voice(f0: np.ndarray, rate: int = RATE, formant: float = 500.0, seed: int = 1) -> np.ndarray:
+        """A made voice: a pulse train following f0 (one value per sample), its harmonics falling as 1/k and raised round a formant, and a
+        little breath noise. What its pitch is, is known."""
+        phase = 2 * np.pi * np.cumsum(f0) / rate
+        x = np.zeros(len(f0))
+        for k in range(1, 40):
+            near = np.exp(-(((k * f0) - formant) / 150.0) ** 2)
+            x += np.where(k * f0 < rate / 2.2, (1.0 + 3.0 * near) / k, 0.0) * np.sin(k * phase)
+        x += 0.02 * np.random.default_rng(seed).standard_normal(len(f0))
+        return 0.3 * x / np.max(np.abs(x))
+
+    def test_a_tone_with_vibrato_keeps_its_median_and_shows_its_swing(self) -> None:
+        t = np.arange(2 * RATE) / RATE
+        f0 = 220.0 * 2 ** (0.5 * np.sin(2 * np.pi * 5.5 * t) / 12)  # half a semitone either way, 5.5 times a second
+        found = pitch.fundamental(0.5 * np.sin(2 * np.pi * np.cumsum(f0) / RATE), RATE, self.defaults)
+        self.assertLess(self.semitones(found["f0_median_hz"], 220), 0.1)
+        for edge in (found["f0_p10_hz"], found["f0_p90_hz"]):
+            self.assertGreater(self.semitones(edge, 220), 0.2)
+            self.assertLess(self.semitones(edge, 220), 0.55)
+        self.assertGreater(found["voiced_fraction"], 0.95)
+
+    def test_a_low_voice_round_80_hz_is_found_where_it_is(self) -> None:
+        f0 = np.linspace(90.0, 76.0, 2 * RATE)  # a creature voice falling from 90 to 76 Hz, with a strong formant at 500 Hz
+        found = pitch.fundamental(self.voice(f0), RATE, self.defaults)
+        self.assertLess(self.semitones(found["f0_median_hz"], float(np.median(f0))), 0.15)
+        self.assertLess(self.semitones(found["f0_p10_hz"], float(np.percentile(f0, 10))), 0.25)
+        self.assertLess(self.semitones(found["f0_p90_hz"], float(np.percentile(f0, 90))), 0.25)
+        self.assertGreater(found["voiced_fraction"], 0.9)
+
+    def test_a_voice_that_creaks_under_50_hz_is_followed_there(self) -> None:
+        f0 = np.concatenate([np.full(RATE, 80.0), np.linspace(80.0, 44.0, RATE)])
+        found = pitch.fundamental(self.voice(f0), RATE, self.defaults)
+        self.assertLess(self.semitones(found["f0_median_hz"], float(np.median(f0))), 0.25)
+        self.assertLess(self.semitones(found["f0_p10_hz"], float(np.percentile(f0, 10))), 0.5)
+
+    def test_a_strong_second_harmonic_is_not_taken_for_the_pitch(self) -> None:
+        for fundamental in (110.0, 150.0, 220.0):
+            t = np.arange(RATE) / RATE
+            x = 0.1 * np.sin(2 * np.pi * fundamental * t) + 0.4 * np.sin(2 * np.pi * 2 * fundamental * t) + 0.1 * np.sin(2 * np.pi * 3 * fundamental * t)
+            found = pitch.fundamental(x, RATE, self.defaults)
+            self.assertLess(self.semitones(found["f0_median_hz"], fundamental), 0.1, fundamental)
+
+    def test_short_voiced_parts_in_silence_are_found(self) -> None:
+        note = sine(150, 0.12, 0.5) * np.hanning(int(0.12 * RATE)) ** 0.25
+        x = np.concatenate([silence(0.3), note, silence(0.4), note, silence(0.4), note, silence(0.3)])
+        found = pitch.fundamental(x, RATE, self.defaults)
+        self.assertLess(self.semitones(found["f0_median_hz"], 150), 0.1)
+        self.assertGreater(found["voiced_fraction"], 0.8)
+        self.assertGreaterEqual(found["frames_voiced"], 30)
+
+    def test_tones_above_the_band_are_not_found_an_octave_down(self) -> None:
+        for frequency in (1050, 1300, 1700, 2500):
+            found = pitch.fundamental(sine(frequency, 1.0, 0.5), RATE, self.defaults)
+            self.assertEqual(found["frames_voiced"], 0, frequency)
+
+    def test_a_tone_just_above_the_band_is_not_held_at_its_edge(self) -> None:
+        for rate in (RATE, 8000):
+            for frequency in (1010, 1030, 1050):
+                found = pitch.fundamental(sine(frequency, 1.0, 0.5, rate), rate, self.defaults)
+                self.assertEqual(found["frames_voiced"], 0, (rate, frequency))
+            just_under = pitch.fundamental(sine(990, 1.0, 0.5, rate), rate, self.defaults)
+            self.assertLess(self.semitones(just_under["f0_median_hz"], 990), 0.15, rate)
+            self.assertGreater(just_under["voiced_fraction"], 0.95, rate)
+
+    def test_a_wider_band_does_not_make_more_frames_voiced(self) -> None:
+        t = np.arange(RATE) / RATE
+        breathy = 0.2 * np.sin(2 * np.pi * 180 * t) + 0.15 * np.random.default_rng(3).standard_normal(RATE)
+        usual = pitch.fundamental(breathy, RATE, self.defaults)
+        wide = pitch.fundamental(breathy, RATE, settings.resolve({"pitch_min_hz": 20, "pitch_max_hz": 2000}))  # up to 2000 Hz the search runs at the same reduced rate
+        self.assertLess(abs(usual["voiced_fraction"] - wide["voiced_fraction"]), 0.05)
+        self.assertLess(self.semitones(usual["f0_median_hz"], wide["f0_median_hz"]), 0.05)
+
+    def test_low_tones_are_found_without_the_pull_of_the_frame_end(self) -> None:
+        for frequency in (41.0, 55.0, 82.4, 110.0):
+            found = pitch.fundamental(sine(frequency, 1.0, 0.5), RATE, self.defaults)
+            self.assertLess(self.semitones(found["f0_median_hz"], frequency), 0.02, frequency)
+
+    def test_a_tone_that_sinks_into_noise_is_followed_while_it_is_there(self) -> None:
+        t = np.arange(2 * RATE) / RATE
+        sinking = 0.2 * np.sin(2 * np.pi * 200 * t) + np.linspace(0.0, 0.5, 2 * RATE) * np.random.default_rng(3).standard_normal(2 * RATE)
+        found = pitch.fundamental(sinking, RATE, self.defaults)
+        self.assertGreater(found["voiced_fraction"], 0.45)  # the weak frames after the clear ones are carried by the path (0.33 without it)
+        self.assertLess(self.semitones(found["f0_median_hz"], 200), 0.1)
+
+    def test_what_the_candidates_leave_is_shared_the_same_whatever_the_band(self) -> None:
+        """A frame is voiced when its candidate is likelier than what is left, spread as over four octaves of bins: a wider band, with more
+        bins, must not tip it. The candidates are put in by hand, the same in every frame."""
+        def steady(probability: float):  # type: ignore[no-untyped-def]
+            def candidates(values, overlap, shortest, longest, weights, lowest, highest, reduced, bins):  # type: ignore[no-untyped-def]
+                count = len(values)
+                where = np.full(count, int(round(12 * pitch.BINS_PER_SEMITONE * math.log2(200 / lowest))))
+                return np.arange(count), where, np.full(count, probability), np.full(count, 200.0), np.ones(count)
+            return candidates
+        # The share left is 1/480 of what is not voiced, and an unvoiced path may stay at an end of the band, where staying is about twice as
+        # likely: a candidate the same in every frame needs about 0.004 to be voiced. With 1/798 (the bins of the band from 20 to 2000 Hz)
+        # about 0.0024 would do.
+        for probability, voiced in ((0.003, False), (0.01, True)):
+            for band in ({}, {"pitch_min_hz": 20, "pitch_max_hz": 2000}):
+                with mock.patch.object(pitch, "_candidates", steady(probability)):
+                    found = pitch.fundamental(sine(200, 1.0, 0.5), RATE, settings.resolve(band))
+                self.assertEqual(found["frames_voiced"] > 0, voiced, (probability, band))
+
+    def test_white_noise_has_no_voiced_frame(self) -> None:
+        for seed in range(3):
+            noise = np.random.default_rng(seed).standard_normal(RATE) * 0.1
+            self.assertEqual(pitch.fundamental(noise, RATE, self.defaults)["frames_voiced"], 0, seed)
+
+    def test_a_frame_always_holds_two_periods_of_the_lowest_pitch(self) -> None:
+        found = pitch.fundamental(sine(30, 2.0, 0.5), RATE, settings.resolve({"pitch_min_hz": 20, "pitch_frame_ms": 20}))
+        self.assertLess(self.semitones(found["f0_median_hz"], 30), 0.1)
+
+    def test_a_longer_frame_is_a_setting_and_smooths_a_fast_vibrato(self) -> None:
+        t = np.arange(2 * RATE) / RATE
+        f0 = 220.0 * 2 ** (np.sin(2 * np.pi * 8 * t) / 12)  # a semitone either way, 8 times a second
+        tone = 0.5 * np.sin(2 * np.pi * np.cumsum(f0) / RATE)
+        usual = pitch.fundamental(tone, RATE, self.defaults)
+        long = pitch.fundamental(tone, RATE, settings.resolve({"pitch_frame_ms": 250}))  # two cycles of the vibrato in a frame
+        self.assertGreater(self.semitones(usual["f0_p90_hz"], usual["f0_p10_hz"]), 0.6)
+        self.assertLess(self.semitones(long["f0_p90_hz"], long["f0_p10_hz"]), 0.2)
+        for found in (usual, long):
+            self.assertLess(self.semitones(found["f0_median_hz"], 220), 0.1)
+
+    def test_a_tone_shorter_than_a_frame_is_found(self) -> None:
+        for frequency in (150, 440, 880):  # 60 ms, a short blip, under the 85 ms of a frame
+            found = pitch.fundamental(sine(frequency, 0.06, 0.5), RATE, self.defaults)
+            self.assertLess(self.semitones(found["f0_median_hz"], frequency), 0.15, frequency)
+            self.assertEqual(found["voiced_fraction"], 1.0, frequency)
+
+    def test_a_hum_far_under_a_voice_is_not_its_pitch(self) -> None:
+        voice = np.concatenate([sine(200, 1.0, 0.5), silence(2.0)])
+        t = np.arange(len(voice)) / RATE
+        for under in (36, 55):  # dB under the voice, out of the active range: the path runs through it, the pitch must not
+            hum = np.where(t >= 1.0, 0.5 * 10 ** (-under / 20) * np.sin(2 * np.pi * 50 * t), 0.0)
+            found = pitch.fundamental(voice + hum, RATE, self.defaults)
+            self.assertLess(self.semitones(found["f0_median_hz"], 200), 0.1, under)
+            self.assertLess(self.semitones(found["f0_p10_hz"], 200), 0.1, under)
+            self.assertLessEqual(found["frames_voiced"], found["frames_active"], under)
+            self.assertEqual(found["voiced_fraction"], round(found["frames_voiced"] / found["frames_active"], 4), under)
+
+    def test_a_sound_with_no_active_frame_has_no_pitch(self) -> None:
+        found = pitch.fundamental(sine(220, 1.0, 1e-7), RATE, self.defaults)  # under silence_threshold_db
+        self.assertEqual(found, {"f0_median_hz": None, "f0_p10_hz": None, "f0_p90_hz": None, "voiced_fraction": None, "frames_active": 0, "frames_voiced": 0})
+
+    def test_the_pitch_does_not_leap_an_octave_where_the_fundamental_fades_for_a_moment(self) -> None:
+        t = np.arange(2 * RATE) / RATE
+        gone = (t > 0.85) & (t < 1.15)
+        x = 0.1 * np.where(gone, 0.0, 1.0) * np.sin(2 * np.pi * 150 * t) + 0.4 * np.sin(2 * np.pi * 300 * t)
+        found = pitch.fundamental(x, RATE, self.defaults)
+        self.assertLess(self.semitones(found["f0_p90_hz"], 150), 0.1)  # a path free to leap would sit at 300 Hz for those 0.3 s
+        self.assertGreater(found["voiced_fraction"], 0.95)
+
+    def test_a_weak_subharmonic_does_not_halve_the_pitch(self) -> None:
+        """Under a threshold the first trough is the likelier: a 200 Hz tone with a weak 100 Hz under it (cycles that alternate a little,
+        as in a creak) stays at 200 Hz. With every trough alike it would be taken for 100 Hz, where the deeper trough is."""
+        t = np.arange(2 * RATE) / RATE
+        found = pitch.fundamental(0.5 * np.sin(2 * np.pi * 200 * t) + 0.08 * np.sin(2 * np.pi * 100 * t), RATE, self.defaults)
+        self.assertLess(self.semitones(found["f0_median_hz"], 200), 0.1)
 
 
 class Determinism(Case):

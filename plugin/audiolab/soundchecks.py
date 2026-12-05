@@ -44,9 +44,11 @@ keepcool/ownchecks.py, which a test keeps in step with this table):
   mean square of the differences of the levels of the bands, each spectrum without its own mean, over the bands that both have within
   "band_range_db" (40) of their strongest, so that leakage and noise far under the sound do not count), and the times of the peaks, from the
   start of the sounding part, are within "least_peak_ms" (10). The later of the two is marked, and the mark names the other.
-- sound-pitch: the median fundamental (YIN) is outside the band, or the spread (10th to 90th percentile) is over "most_spread" (2) semitones.
-  The band is "around_hz" plus or minus "semitones" (1), or "between_hz": [low, high]; exactly one of them. A sound with no steady pitch is
-  marked: a rule that asks for a pitch says that there should be one.
+- sound-pitch: the median fundamental (pYIN, see pitch.py) is outside the band, or the spread (10th to 90th percentile) is over "most_spread"
+  (2) semitones. The band is "around_hz" plus or minus "semitones" (1), or "between_hz": [low, high]; exactly one of them. The pitch is looked
+  for over the band of the settings (pitch_min_hz to pitch_max_hz), widened when the rule's band comes near its ends, so that a voice that
+  fits the settings has the pitch "audio measure --pitch" gives it. A sound with no steady pitch is marked: a rule that asks for a pitch says
+  that there should be one.
 - sound-loop-seam: for sounds with sound.loop true, or all the sounds of the request when the rule says "every": true. The jump between the
   last and the first sample (the larger of the channels) is over "most_steps" (5) times the root mean square of the step between neighbouring
   samples of the sound, and over -60 dBFS. A sound that is not a loop is skipped.
@@ -423,7 +425,8 @@ def _pitch_band(p: dict) -> "tuple[float, float]":
 
 def _pitch(sound: Sound, p: dict) -> "list[Mark]":
     low, high = _pitch_band(p)
-    lowest, highest = max(20.0, min(50.0, low * 0.7)), min(5000.0, max(1000.0, high * 1.3))
+    lowest = max(20.0, min(sound.settings["pitch_min_hz"], low * 0.7))
+    highest = min(5000.0, max(sound.settings["pitch_max_hz"], high * 1.3))
     found = sound.memo(("pitch", lowest, highest), lambda: pitch.fundamental(sound.mono(), sound.rate, {**sound.settings, "pitch_min_hz": lowest, "pitch_max_hz": highest}))
     if found["f0_median_hz"] is None:
         return [(f"no steady pitch found (voiced in {_s(found['voiced_fraction'] or 0.0, 2)} of its active frames)", {"voiced_fraction": found["voiced_fraction"], "band_low_hz": _n(low, 2), "band_high_hz": _n(high, 2)})]
