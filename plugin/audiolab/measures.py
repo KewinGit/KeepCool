@@ -111,17 +111,21 @@ def silences(data: np.ndarray, rate: int, settings: dict) -> dict:
 
 
 def clipping(data: np.ndarray, rate: int, settings: dict, full_scale: float = 1.0) -> dict:
-    """Samples at or beyond clip_threshold of full scale (full_scale is the largest value the file can hold, under 1.0 for 8 bit PCM): how many, and the longest run of consecutive ones of the same sign in any channel (a run of two or more is what clipping sounds like; a jump from the top to the bottom, as a square wave makes, ends a run)."""
+    """Samples at or beyond clip_threshold of full scale (full_scale is the largest value the file can hold, under 1.0 for 8 bit PCM): how many, and the longest run of consecutive ones of the same sign in any channel (a run of two or more is what clipping sounds like; a jump from the top to the bottom, as a square wave makes, ends a run). clipped_per_channel is that count divided by the number of channels. The longest run of samples at or beyond the threshold of either sign, a jump from the top to the bottom included, is given too, as longest_run_any_sign_samples and _ms."""
     threshold = settings["clip_threshold"] * full_scale
     longest = 0
+    longest_any = 0
     total = 0
     for channel in range(data.shape[1]):
+        starts, ends = runs(np.abs(data[:, channel]) >= threshold)
+        if starts.size:
+            longest_any = max(longest_any, int((ends - starts).max()))
         for mask in (data[:, channel] >= threshold, data[:, channel] <= -threshold):
             total += int(mask.sum())
             starts, ends = runs(mask)
             if starts.size:
                 longest = max(longest, int((ends - starts).max()))
-    return {"threshold": settings["clip_threshold"], "clipped_samples": total, "longest_run_samples": longest, "longest_run_ms": round(longest * 1000.0 / rate, 4)}
+    return {"threshold": settings["clip_threshold"], "clipped_samples": total, "clipped_per_channel": round(total / data.shape[1], 4), "longest_run_samples": longest, "longest_run_ms": round(longest * 1000.0 / rate, 4), "longest_run_any_sign_samples": longest_any, "longest_run_any_sign_ms": round(longest_any * 1000.0 / rate, 4)}
 
 
 def dc_offset(data: np.ndarray) -> dict:

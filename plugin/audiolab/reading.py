@@ -13,6 +13,25 @@ from .errors import SoundProblem
 MOST_CHANNELS = 2
 
 
+#: The bit depth that each subtype of soundfile holds its samples in; a compressed subtype (Vorbis, Opus, MP3) has none.
+_BITS = {"PCM_S8": 8, "PCM_U8": 8, "PCM_16": 16, "PCM_24": 24, "PCM_32": 32, "FLOAT": 32, "DOUBLE": 64}
+
+
+def header(path: "str | Path") -> dict:
+    """What a file says of itself in its header, without decoding it: {"format" (the container, such as WAV), "subtype", "sample_rate", "channels",
+    "bit_depth" (None for a compressed subtype), "encoding" ("pcm", "float" or None)}. Raises SoundProblem, in words, if it is not there or not a
+    sound that soundfile opens."""
+    path = Path(path)
+    if not path.is_file():
+        raise SoundProblem("there is no such file")
+    try:
+        info = soundfile.info(str(path))
+    except (soundfile.LibsndfileError, RuntimeError, OSError) as error:
+        raise SoundProblem(f"this is not a sound that can be read: {_why(error)}") from None
+    encoding = "pcm" if info.subtype.startswith("PCM_") else "float" if info.subtype in ("FLOAT", "DOUBLE") else None
+    return {"format": info.format, "subtype": info.subtype, "sample_rate": int(info.samplerate), "channels": int(info.channels), "bit_depth": _BITS.get(info.subtype), "encoding": encoding}
+
+
 def read(path: "str | Path", settings: dict) -> "tuple[np.ndarray, int, dict]":
     """The samples of a file as float64 with shape (frames, channels), its sample rate, and what the file says of itself.
 

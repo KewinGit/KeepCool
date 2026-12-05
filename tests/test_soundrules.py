@@ -141,6 +141,53 @@ class TheFormat(unittest.TestCase):
             with self.subTest(acts=acts):
                 self.assertTrue(formats.acts_problems(acts))
 
+    def test_the_finer_parameters_of_edges_attack_silences_clipping_and_format_are_checked_too(self) -> None:
+        for acts in (
+            own("sound-edges", samples=1, start_level_db=-60, end_level_db=-80),
+            own("sound-edges", percent=5, only="end", level_db=-60),
+            own("sound-edges", ms=0.001),
+            own("sound-attack", onset_db=-50, peak_window_ms=150),
+            own("sound-silences", total_s=8, min_s=2, head_s=5),
+            own("sound-clipping", any_sign=True, most_run=2),
+            own("sound-clipping", most_clipped=200, threshold=0.9943),
+            own("sound-format", container="WAV", sample_rate=48000, channels=1, bit_depth=24, encoding="pcm"),
+            own("sound-format", channels=2),
+            own("sound-format", container="wav", bit_depth=8),
+            own("sound-format", container="WAVEX"),
+            own("sound-format", container="Ogg", bit_depth=64),
+        ):
+            with self.subTest(acts=acts):
+                self.assertEqual(formats.acts_problems(acts), [])
+        for acts in (
+            own("sound-edges", ms=1, samples=1),
+            own("sound-edges", samples=1, percent=5),
+            own("sound-edges", samples=0),
+            own("sound-edges", percent=101),
+            own("sound-edges", only="middle"),
+            own("sound-edges", start_level_db=3),
+            own("sound-attack", onset_db=5),
+            own("sound-attack", peak_window_ms=0),
+            own("sound-clipping", any_sign="yes"),
+            own("sound-clipping", most_clipped=-1),
+            own("sound-clipping", most_clipped=1.5),
+            own("sound-silences", total_s=-1),
+            own("sound-format"),
+            own("sound-format", container="W AV"),
+            own("sound-format", container="WAVE"),
+            own("sound-format", container="Vorbis"),
+            own("sound-format", container="opus"),
+            own("sound-format", bit_depth=7),
+            own("sound-format", bit_depth=20),
+            own("sound-format", bit_depth=True),
+            own("sound-attack", peak_window_ms=150),
+            own("sound-format", container=3),
+            own("sound-format", encoding="ulaw"),
+            own("sound-format", channels=0),
+            own("sound-format", sample_rate=48000.5),
+        ):
+            with self.subTest(acts=acts):
+                self.assertTrue(formats.acts_problems(acts))
+
     def test_the_starter_rules_say_their_kinds_and_a_starter_file_is_checked_for_them(self) -> None:
         for entry in rules.starter("en"):
             if ownchecks.REGISTRY.get(entry["acts"].get("keepcool"), None) and ownchecks.REGISTRY[entry["acts"]["keepcool"]].looks_at == ownchecks.SOUNDS:

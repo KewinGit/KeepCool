@@ -10,14 +10,29 @@ keepcool/ownchecks.py, which a test keeps in step with this table):
 - sound-true-peak: the true peak (4 times oversampled) is above "ceiling_dbtp" (-1).
 - sound-clipping: a run of consecutive samples of the same sign, in one channel, at or beyond "threshold" (0.999) of full scale, longer than
   "most_run" (3) samples or, if "most_run_ms" is given, than that many milliseconds (which holds at every sample rate: a square wave at full
-  scale has runs of half its period, and is not clipping).
+  scale has runs of half its period, and is not clipping). With "any_sign": true the run may change sign, so that samples that jump from the
+  top to the bottom count as one run. With "most_clipped" the samples at or beyond the threshold are counted wherever they are, in a row or
+  not, as the mean over the channels (what an ffmpeg astats "Peak count" of a whole file is: a stereo file with 101 samples at full scale in
+  each channel has 101, not 202), and more than that many are marked; a rule that gives only "most_clipped" looks at that count and at no run, unless it gives a run
+  limit too.
 - sound-near-silence: the whole sound is under "peak_db" (-60) as a sample peak, or is digital silence.
 - sound-silences: a silence (samples under "threshold_db", -60, the loudest channel) at the head longer than "head_s", at the tail longer than
-  "tail_s", or inside longer than "inner_s". The limits that are given are the ones that are looked at; with none, 0.05, 0.25 and 0.5 s.
-  A sound that is silent all through is marked once. Silences shorter than the smallest limit, or than 100 ms if that is less, are not seen.
-- sound-edges: the first or the last "ms" (1) milliseconds have a peak above "level_db" (-30): a sound that starts or stops with no fade, which
-  is heard as a click. A sound meant to begin on its attack is not for this check: a rule turns it on for the sounds that must fade.
-- sound-attack: the first sample whose level reaches half of the peak (-6 dB) comes later than "most_ms" (50) milliseconds from the start.
+  "tail_s", or inside longer than "inner_s"; and the silences that are seen, all together (head, tail and inside), longer than "total_s". The
+  limits that are given are the ones that are looked at; with none of the four, 0.05, 0.25 and 0.5 s for the three places and no total.
+  A sound that is silent all through is marked once. Silences shorter than "min_s" are not seen (neither alone nor in the total); without
+  it, shorter than the smallest limit, or than 100 ms if that is less (a rule with only a total sees from 100 ms).
+- sound-edges: the start or the end of the sound has a peak above a level: a sound that starts or stops with no fade, which is heard as a
+  click. The window is "ms" (1) milliseconds, or "samples" samples (down to the first or the last one), or "percent" of the duration; at most
+  one of the three, and the same window at both ends. The level is "level_db" (-30), for either end unless "start_level_db" or
+  "end_level_db" says another; "only": "start" or "end" looks at that end alone. A sound meant to begin on its attack is not for this
+  check: a rule turns it on for the sounds that must fade.
+- sound-attack: the first sample whose level reaches half of the reference peak (-6 dB) comes later than "most_ms" (50) milliseconds from the
+  start of the sound or, if "onset_db" is given, from its onset (the first sample over that level; a sound that never rises over it is
+  marked). The reference peak is the peak of the sound, or, with "peak_window_ms" (which needs "onset_db"), the peak within that many milliseconds of where the
+  count starts, so that a second, louder hit long after the first does not make the first one a slow attack.
+- sound-format: what the header of the file says (it is not decoded) is not what the rule asks: "container" (a libsndfile name such as WAV, FLAC, OGG; WAVEX and RF64 are WAV), "sample_rate"
+  (Hz), "channels", "bit_depth" (8, 16, 24, 32 or 64; a compressed file has none) and "encoding" ("pcm" or "float"). At least one is given;
+  those that are not given are not looked at. A file with more than two channels, which the other checks do not read, is still looked at.
 - sound-dc-offset: the mean of a channel is further than "most" (0.02, of full scale) from zero.
 - sound-loudness: the integrated loudness (LUFS) is further than "tolerance" (3 dB) from "target"; a sound too short for LUFS (under 0.4 s)
   is judged by its active RMS (dBFS) against "target_rms_db" or, if there is none, "target". Without a target, sound.loudness of the item (a
@@ -63,17 +78,25 @@ MOST_MARKS = 10
 DEFAULTS: "dict[str, dict]" = {
     "sound-duration": {"min_s": None, "max_s": None, "tolerance": 0.1},
     "sound-true-peak": {"ceiling_dbtp": -1.0},
-    "sound-clipping": {"threshold": 0.999, "most_run": 3, "most_run_ms": None},
+    "sound-clipping": {"threshold": 0.999, "most_run": None, "most_run_ms": None, "any_sign": False, "most_clipped": None},
     "sound-near-silence": {"peak_db": -60.0},
-    "sound-silences": {"head_s": None, "tail_s": None, "inner_s": None, "threshold_db": -60.0},
-    "sound-edges": {"ms": 1.0, "level_db": -30.0},
-    "sound-attack": {"most_ms": 50.0},
+    "sound-silences": {"head_s": None, "tail_s": None, "inner_s": None, "total_s": None, "min_s": None, "threshold_db": -60.0},
+    "sound-edges": {"ms": None, "samples": None, "percent": None, "level_db": -30.0, "start_level_db": None, "end_level_db": None, "only": None},
+    "sound-attack": {"most_ms": 50.0, "onset_db": None, "peak_window_ms": None},
+    "sound-format": {"container": None, "sample_rate": None, "channels": None, "bit_depth": None, "encoding": None},
     "sound-dc-offset": {"most": 0.02},
     "sound-loudness": {"target": None, "target_rms_db": None, "tolerance": 3.0},
     "sound-variants": {"most_correlation": 0.9, "least_spectral_db": 2.0, "least_peak_ms": 10.0, "band_range_db": 40.0},
     "sound-pitch": {"around_hz": None, "semitones": 1.0, "between_hz": None, "most_spread": 2.0},
     "sound-loop-seam": {"most_steps": 5.0, "every": False},
 }
+
+#: The run that sound-clipping looks for when a rule gives no run limit and no count; and the window of sound-edges when it gives none (milliseconds).
+_CLIPPING_RUN = 3
+_EDGES_MS = 1.0
+
+#: The checks that read the header of the file and never decode it.
+HEADER_ONLY = ("sound-format",)
 
 #: The limits of silences that are looked at when a rule gives none.
 _SILENCE_LIMITS = {"head_s": 0.05, "tail_s": 0.25, "inner_s": 0.5}
@@ -150,6 +173,10 @@ class Sound:
                 raise
             self.full_scale = reading.full_scale(about["subtype"])
 
+    def header(self) -> dict:
+        """What the header of the file says, without reading the samples. SoundProblem, in words, if it cannot be used."""
+        return self.memo("header", lambda: reading.header(self.file))
+
     def release(self) -> None:
         self.data, self._memo = None, {}
 
@@ -209,13 +236,23 @@ def _true_peak(sound: Sound, p: dict) -> "list[Mark]":
 def _clipping(sound: Sound, p: dict) -> "list[Mark]":
     found = sound.memo(("clipping", p["threshold"]), lambda: measures.clipping(sound.x, sound.rate, {"clip_threshold": p["threshold"]}, sound.full_scale))
     by_time = p["most_run_ms"] is not None
-    over = found["longest_run_ms"] > p["most_run_ms"] if by_time else found["longest_run_samples"] > p["most_run"]
-    if over:
-        limit = f"{_s(p['most_run_ms'])} ms" if by_time else f"{p['most_run']} samples"
-        shown = {"longest_run_samples": found["longest_run_samples"], "longest_run_ms": found["longest_run_ms"], "clipped_samples": found["clipped_samples"], "threshold": p["threshold"]}
-        shown["most_run_ms" if by_time else "most_run"] = p["most_run_ms"] if by_time else p["most_run"]
-        return [(f"{found['longest_run_samples']} samples in a row at or beyond {_s(p['threshold'])} of full scale ({_s(found['longest_run_ms'])} ms; more than {limit} is clipping)", shown)]
-    return []
+    by_samples = p["most_run"] is not None
+    by_count = p["most_clipped"] is not None
+    marks = []
+    if by_time or by_samples or not by_count:  # a rule that gives only a count looks at no run: the runs of the default are for the rule that says nothing
+        most_run = p["most_run"] if by_samples else _CLIPPING_RUN
+        kind = "any_sign_" if p["any_sign"] else ""
+        run_samples, run_ms = found[f"longest_run_{kind}samples"], found[f"longest_run_{kind}ms"]
+        if run_ms > p["most_run_ms"] if by_time else run_samples > most_run:
+            limit = f"{_s(p['most_run_ms'])} ms" if by_time else f"{most_run} samples"
+            shown = {"longest_run_samples": run_samples, "longest_run_ms": run_ms, "clipped_samples": found["clipped_samples"], "threshold": p["threshold"], "any_sign": p["any_sign"]}
+            shown["most_run_ms" if by_time else "most_run"] = p["most_run_ms"] if by_time else most_run
+            sign = "" if p["any_sign"] else " (of one sign)"
+            marks.append((f"{run_samples} samples in a row{sign} at or beyond {_s(p['threshold'])} of full scale ({_s(run_ms)} ms; more than {limit} is clipping)", shown))
+    if by_count and found["clipped_per_channel"] > p["most_clipped"]:
+        shown = {"clipped_samples": found["clipped_samples"], "clipped_per_channel": found["clipped_per_channel"], "most_clipped": p["most_clipped"], "threshold": p["threshold"]}
+        marks.append((f"{_s(found['clipped_per_channel'])} samples at or beyond {_s(p['threshold'])} of full scale, in a row or not, more than the {p['most_clipped']} that are allowed (the mean of the channels)", shown))
+    return marks
 
 
 def _near_silence(sound: Sound, p: dict) -> "list[Mark]":
@@ -228,8 +265,13 @@ def _near_silence(sound: Sound, p: dict) -> "list[Mark]":
 
 
 def _silences(sound: Sound, p: dict) -> "list[Mark]":
-    limits = {name: p[name] for name in _SILENCE_LIMITS if p[name] is not None} or dict(_SILENCE_LIMITS)
-    smallest_ms = max(1.0, min(_SILENCE_MIN_MS, 1000.0 * min(limits.values())))
+    limits = {name: p[name] for name in _SILENCE_LIMITS if p[name] is not None}
+    if not limits and p["total_s"] is None:
+        limits = dict(_SILENCE_LIMITS)
+    if p["min_s"] is not None:
+        smallest_ms = max(1.0, 1000.0 * p["min_s"])
+    else:
+        smallest_ms = max(1.0, min(_SILENCE_MIN_MS, 1000.0 * min(limits.values()))) if limits else _SILENCE_MIN_MS
     found = sound.memo(("silences", p["threshold_db"], smallest_ms), lambda: measures.silences(sound.x, sound.rate, {"silence_threshold_db": p["threshold_db"], "silence_min_ms": smallest_ms}))
     if found["all_silent"]:
         return [(f"silent all through, under {_s(p['threshold_db'], 1)} dBFS", {"all_silent": True, "threshold_db": p["threshold_db"], "duration_s": _n(len(sound.x) / sound.rate, 6)})]
@@ -248,18 +290,51 @@ def _silences(sound: Sound, p: dict) -> "list[Mark]":
                     {"inner_silence_s": worst["length_s"], "inner_silence_at_s": worst["start_s"], "inner_silences_over": len(longer), "inner_s": limits["inner_s"], "threshold_db": p["threshold_db"]},
                 )
             )
+    if p["total_s"] is not None:
+        parts = [length for length in (found["head_s"], found["tail_s"]) if length > 0] + [one["length_s"] for one in found["inner"]]
+        total = round(sum(parts), 6)
+        if total > p["total_s"]:
+            marks.append(
+                (
+                    f"the silences add up to {_s(total)} s ({len(parts)} of them, at least {_s(smallest_ms / 1000.0)} s each), more than {_s(p['total_s'])} s",
+                    {"total_silence_s": total, "silences": len(parts), "total_s": p["total_s"], "min_s": _n(smallest_ms / 1000.0, 6), "threshold_db": p["threshold_db"]},
+                )
+            )
     return marks
 
 
+def _edge_window(p: dict, length: int, rate: int) -> "tuple[int, str, dict]":
+    """The number of samples of the window of sound-edges at each end, how to say it, and what it adds to the measures of a mark."""
+    if p["samples"] is not None:
+        count, said, shown = p["samples"], f"{p['samples']} sample{'' if p['samples'] == 1 else 's'}", {"samples": p["samples"]}
+    elif p["percent"] is not None:
+        count = int(length * p["percent"] / 100.0)  # whole samples, rounded down
+        said, shown = f"{_s(p['percent'])}% of the duration ({max(1, count)} sample{'' if max(1, count) == 1 else 's'})", {"percent": p["percent"]}
+    else:
+        milliseconds = p["ms"] if p["ms"] is not None else _EDGES_MS
+        count, said, shown = int(round(milliseconds * rate / 1000.0)), f"{_s(milliseconds)} ms", {"ms": milliseconds}
+    used = min(length, max(1, count))
+    if used < count:  # the window asked for is longer than the sound: say the window that was looked at
+        said = f"the whole sound ({used} sample{'' if used == 1 else 's'})"
+    return used, said, shown
+
+
 def _edges(sound: Sound, p: dict) -> "list[Mark]":
-    count = max(1, int(round(p["ms"] * sound.rate / 1000.0)))
     level = sound.level()
-    ceiling = 10 ** (p["level_db"] / 20.0)
+    count, said, extra = _edge_window(p, len(level), sound.rate)
     marks = []
     for where, part in (("start", level[:count]), ("end", level[-count:])):
+        if p["only"] not in (None, where):
+            continue
+        limit = p[f"{where}_level_db"] if p[f"{where}_level_db"] is not None else p["level_db"]
         peak = float(part.max())
-        if peak > ceiling:
-            marks.append((f"a peak of {_s(to_db(peak), 1)} dBFS within {_s(p['ms'])} ms of the {where} of the sound, over {_s(p['level_db'], 1)} dBFS (a click)", {f"{where}_peak_dbfs": to_db(peak), "ms": p["ms"], "level_db": p["level_db"]}))
+        if peak > 10 ** (limit / 20.0):
+            marks.append(
+                (
+                    f"a peak of {_s(to_db(peak), 1)} dBFS within {said} of the {where} of the sound, over {_s(limit, 1)} dBFS (a click)",
+                    {f"{where}_peak_dbfs": to_db(peak), **extra, "window_samples": count, "level_db": limit},
+                )
+            )
     return marks
 
 
@@ -268,10 +343,25 @@ def _attack(sound: Sound, p: dict) -> "list[Mark]":
     peak = float(level.max())
     if peak <= 0:
         raise _Skipped("the sound is silent, so it has no attack")
-    first = int(np.argmax(level >= 0.5 * peak))
-    milliseconds = first * 1000.0 / sound.rate
+    start = 0
+    if p["onset_db"] is not None:
+        over = np.flatnonzero(level > 10 ** (p["onset_db"] / 20.0))
+        if over.size == 0:
+            return [(f"never rises over the onset level of {_s(p['onset_db'], 1)} dBFS (its peak is {_s(to_db(peak), 1)} dBFS), so it has no attack to count from", {"sample_peak_dbfs": to_db(peak), "onset_db": p["onset_db"]})]
+        start = int(over[0])
+    reference = peak
+    if p["peak_window_ms"] is not None:
+        reference = float(level[start : start + max(1, int(round(p["peak_window_ms"] * sound.rate / 1000.0)))].max())
+    first = start + int(np.argmax(level[start:] >= 0.5 * reference))
+    milliseconds = (first - start) * 1000.0 / sound.rate
     if milliseconds > p["most_ms"]:
-        return [(f"takes {_s(milliseconds, 1)} ms to reach half of its peak, more than {_s(p['most_ms'], 1)} ms", {"attack_ms": _n(milliseconds, 3), "most_ms": p["most_ms"], "sample_peak_dbfs": to_db(peak)})]
+        shown = {"attack_ms": _n(milliseconds, 3), "most_ms": p["most_ms"], "sample_peak_dbfs": to_db(peak)}
+        if p["onset_db"] is not None:
+            shown.update(onset_db=p["onset_db"], onset_ms=_n(start * 1000.0 / sound.rate, 3))
+        if p["peak_window_ms"] is not None:
+            shown.update(peak_window_ms=p["peak_window_ms"], reference_peak_dbfs=to_db(reference))
+        origin = "the start" if p["onset_db"] is None else f"the onset (over {_s(p['onset_db'], 1)} dBFS, at {_s(start * 1000.0 / sound.rate, 1)} ms)"
+        return [(f"takes {_s(milliseconds, 1)} ms from {origin} to reach half of its peak, more than {_s(p['most_ms'], 1)} ms", shown)]
     return []
 
 
@@ -297,6 +387,30 @@ def _loudness(sound: Sound, p: dict) -> "list[Mark]":
     if abs(value - target) > p["tolerance"]:
         return [(f"loudness {_s(value, 1)} {unit}, {_s(value - target, 1)} dB from the target of {_s(target, 1)} (tolerance {_s(p['tolerance'], 1)} dB)", {"loudness": value, "unit": unit, "target": target, "tolerance_db": p["tolerance"]})]
     return []
+
+
+def _container(name: str) -> str:
+    """The container as sound-format compares it: libsndfile calls a WAV with the extensible header WAVEX (ffmpeg and many tools write it above 16 bits) and a WAV over 4 GB RF64; all are WAV."""
+    return "WAV" if name.upper() in ("WAVEX", "RF64") else name.upper()
+
+
+def _format(sound: Sound, p: dict) -> "list[Mark]":
+    about = sound.header()
+    differs = []
+    if p["container"] is not None and _container(about["format"]) != _container(p["container"]):
+        differs.append(f"the container is {about['format']}, not {p['container']}")
+    if p["sample_rate"] is not None and about["sample_rate"] != p["sample_rate"]:
+        differs.append(f"the sample rate is {about['sample_rate']} Hz, not {p['sample_rate']} Hz")
+    if p["channels"] is not None and about["channels"] != p["channels"]:
+        differs.append(f"it has {about['channels']} channel{'' if about['channels'] == 1 else 's'}, not {p['channels']}")
+    if p["bit_depth"] is not None and about["bit_depth"] != p["bit_depth"]:
+        differs.append(f"it has {about['bit_depth']} bits, not {p['bit_depth']}" if about["bit_depth"] else f"it has no fixed bit depth ({about['subtype']}), not {p['bit_depth']} bits")
+    if p["encoding"] is not None and about["encoding"] != p["encoding"]:
+        differs.append(f"its samples are {about['encoding'] or 'compressed (' + about['subtype'] + ')'}, not {p['encoding']}")
+    if not differs:
+        return []
+    wanted = {f"wanted_{key}": p[key] for key in ("container", "sample_rate", "channels", "bit_depth", "encoding") if p[key] is not None}  # flat: the measures of a mark are plain values
+    return [("the format is not the one asked for: " + "; ".join(differs), {**about, **wanted})]
 
 
 def _pitch_band(p: dict) -> "tuple[float, float]":
@@ -350,6 +464,7 @@ SINGLE: "dict[str, Callable[[Sound, dict], list]]" = {
     "sound-loudness": _loudness,
     "sound-pitch": _pitch,
     "sound-loop-seam": _loop_seam,
+    "sound-format": _format,
 }
 
 #: The checks that look at the sounds of one subject together.
@@ -471,6 +586,14 @@ def _parameters(request: dict) -> dict:
     chosen = {**DEFAULTS[name], **given}
     if name == "sound-pitch" and (chosen["around_hz"] is None) == (chosen["between_hz"] is None):
         raise JobError("sound-pitch: exactly one of around_hz and between_hz is needed")
+    if name == "sound-edges" and sum(chosen[key] is not None for key in ("ms", "samples", "percent")) > 1:
+        raise JobError('sound-edges: at most one of "ms", "samples" and "percent" is allowed')
+    if name == "sound-edges" and chosen["only"] not in (None, "start", "end"):
+        raise JobError('sound-edges: "only" is "start" or "end"')
+    if name == "sound-attack" and chosen["peak_window_ms"] is not None and chosen["onset_db"] is None:
+        raise JobError('sound-attack: "peak_window_ms" needs "onset_db": without an onset the window is counted from the first sample of the file, where there may be only silence')
+    if name == "sound-format" and all(chosen[key] is None for key in DEFAULTS[name]):
+        raise JobError(f"sound-format: at least one of {', '.join(DEFAULTS[name])} is needed")
     return chosen
 
 
@@ -506,7 +629,8 @@ def run(job: dict) -> dict:
             if parameters is None or identifier not in request["items"] or request["check"] in GROUPED:
                 continue
             try:
-                sound.load()
+                if request["check"] not in HEADER_ONLY:
+                    sound.load()
                 marks = SINGLE[request["check"]](sound, parameters)
             except SoundProblem as problem:
                 told(result, identifier, str(problem))

@@ -297,6 +297,278 @@ class Time(Case):
                 self.assertEqual(self.check("sound-loop-seam", noise(1.0, seed), **sound_only(loop=True)), [])
 
 
+class Edges(Case):
+    """sound-edges with a window of samples or of a share of the duration, and a level for each end."""
+
+    def rising(self) -> "np.ndarray":
+        """A sound that starts from exact zero and is at about -50 dBFS five samples later: a hit that begins at once, with no fade."""
+        x = burst(3, 0.5)
+        x[:5] = np.array([0.0, 0.1, 0.2, 0.3, 0.4]) * 10 ** (-50 / 20)
+        x[5:] = np.maximum(np.abs(x[5:]), 0.01) * np.sign(x[5:])
+        x[-200:] *= np.linspace(1.0, 0.0, 200)
+        x[-1] = 0.0
+        return x
+
+    def test_the_first_sample_alone_passes_a_sound_that_starts_from_zero_and_rises_at_once(self) -> None:
+        x = self.rising()
+        self.assertTrue(self.check("sound-edges", x, {"ms": 0.1, "level_db": -60}))  # the old window of 5 samples sees the rise
+        self.assertEqual(self.check("sound-edges", x, {"samples": 1, "level_db": -60}), [])
+        self.assertEqual(self.check("sound-edges", x, {"samples": 1, "start_level_db": -60, "end_level_db": -80}), [])
+
+    def test_a_window_may_be_shorter_than_a_tenth_of_a_millisecond(self) -> None:
+        x = self.rising()
+        x[0] = 0.5
+        marks = self.check("sound-edges", x, {"ms": 0.001, "level_db": -60})
+        self.assertEqual(len(marks), 1)
+        self.assertEqual(marks[0]["measures"]["window_samples"], 1)
+        self.assertIn("start_peak_dbfs", marks[0]["measures"])
+
+    def test_the_two_ends_have_their_own_levels(self) -> None:
+        x = self.rising()
+        x[-1] = 5e-4  # -66 dBFS
+        self.assertEqual(self.check("sound-edges", x, {"samples": 1, "level_db": -60}), [])
+        marks = self.check("sound-edges", x, {"samples": 1, "start_level_db": -60, "end_level_db": -80})
+        self.assertEqual([("end_peak_dbfs" in mark["measures"]) for mark in marks], [True])
+        self.assertEqual(marks[0]["measures"]["level_db"], -80)
+        self.assertIn("-80", marks[0]["text"])
+        self.assertEqual(self.check("sound-edges", x, {"samples": 1, "end_level_db": -60}), [])  # level_db (-30) is left for the start, which is silent
+        starts = self.rising()
+        starts[0] = 0.01  # -40 dBFS
+        self.assertEqual([("start_peak_dbfs" in mark["measures"]) for mark in self.check("sound-edges", starts, {"samples": 1, "start_level_db": -60, "end_level_db": 0})], [True])
+
+    def test_the_tail_may_be_a_share_of_the_duration(self) -> None:
+        x = self.rising()
+        x[-int(0.03 * len(x)) - 50 : -int(0.03 * len(x))] = 0.01  # a bump in the last 3 percent, at -40 dBFS, that ends before the last sample
+        x[-int(0.03 * len(x)) :] = 0.0
+        self.assertEqual(self.check("sound-edges", x, {"samples": 1, "level_db": -60}), [])  # the last sample is silent
+        marks = self.check("sound-edges", x, {"percent": 5, "only": "end", "level_db": -60})
+        self.assertEqual(len(marks), 1)
+        self.assertEqual(marks[0]["measures"]["window_samples"], int(len(x) * 0.05))
+        self.assertEqual(marks[0]["measures"]["percent"], 5)
+        self.assertIn("5% of the duration", marks[0]["text"])
+        self.assertEqual(self.check("sound-edges", x, {"percent": 2, "only": "end", "level_db": -60}), [])
+
+    def test_only_one_end_may_be_looked_at(self) -> None:
+        x = self.rising()
+        x[0], x[-1] = 0.5, 0.5
+        self.assertEqual(len(self.check("sound-edges", x, {"samples": 1})), 2)
+        for end in ("start", "end"):
+            self.assertEqual([("%s_peak_dbfs" % end) in mark["measures"] for mark in self.check("sound-edges", x, {"samples": 1, "only": end})], [True])
+
+    def test_one_window_only_is_allowed(self) -> None:
+        result = self.run_job({"one": {"file": str(self.wav(self.rising(), "one"))}}, [{"rule": "r-1", "check": "sound-edges", "with": {"ms": 1, "samples": 1}, "items": ["one"]}])[0]
+        self.assertIn("at most one", result["problem"])
+
+    def test_a_window_longer_than_the_sound_says_the_window_that_was_used(self) -> None:
+        x = np.full(100, 0.5)
+        marks = self.check("sound-edges", x, {"samples": 1000})
+        self.assertIn("the whole sound (100 samples)", marks[0]["text"])
+        self.assertEqual(marks[0]["measures"]["window_samples"], 100)
+
+    def test_the_old_parameters_say_what_they_said(self) -> None:
+        x = faded(sine(440))
+        x[:3] = 0.5
+        for old in ({"ms": 1.0, "level_db": -30}, {"ms": 1.0}, {"level_db": -30}, {}):
+            with self.subTest(old=old):
+                marks = self.check("sound-edges", x, old)
+                self.assertEqual([("start_peak_dbfs" in mark["measures"]) for mark in marks], [True])
+                self.assertEqual(marks[0]["measures"]["ms"], old.get("ms", 1.0))
+                self.assertEqual(marks[0]["measures"]["window_samples"], 48)
+                self.assertIn("within 1 ms of the start", marks[0]["text"])
+
+
+class Attack(Case):
+    def hit(self) -> "np.ndarray":
+        return burst(2, 0.4)
+
+    def test_from_the_start_a_silence_at_the_head_counts(self) -> None:
+        x = np.concatenate([quiet(0.030), self.hit()])
+        marks = self.check("sound-attack", x, {"most_ms": 10})
+        self.assertAlmostEqual(marks[0]["measures"]["attack_ms"], 30, delta=1.0)
+        self.assertEqual(self.check("sound-attack", self.hit(), {"most_ms": 10}), [])
+
+    def test_from_the_onset_it_does_not(self) -> None:
+        x = np.concatenate([quiet(0.030), self.hit()])
+        self.assertEqual(self.check("sound-attack", x, {"most_ms": 10, "onset_db": -50}), [])
+        slow = np.concatenate([quiet(0.030), sine(440, 1.0, 0.5) * np.linspace(0.0, 1.0, RATE)])
+        marks = self.check("sound-attack", slow, {"most_ms": 400, "onset_db": -50})
+        self.assertIn("from the onset", marks[0]["text"])
+        self.assertGreater(marks[0]["measures"]["onset_ms"], 30)  # -50 dBFS is 0.0032 of full scale, which the ramp reaches a few milliseconds after it starts
+        self.assertLess(marks[0]["measures"]["onset_ms"], 45)
+        self.assertGreater(marks[0]["measures"]["attack_ms"], 400)
+        self.assertLess(marks[0]["measures"]["attack_ms"], 560)
+
+    def test_a_second_and_louder_hit_is_out_of_the_window_of_the_peak(self) -> None:
+        first = burst(5, 0.25) * 0.4
+        x = np.concatenate([first, quiet(0.05), self.hit()])  # the second hit starts at 0.3 s
+        marks = self.check("sound-attack", x, {"most_ms": 10, "onset_db": -50})
+        self.assertGreater(marks[0]["measures"]["attack_ms"], 250)  # half of the loudest peak comes with the second hit
+        self.assertEqual(self.check("sound-attack", x, {"most_ms": 10, "onset_db": -50, "peak_window_ms": 150}), [])
+        self.assertTrue(self.check("sound-attack", x, {"most_ms": 10}))
+
+    def test_a_window_for_the_peak_needs_an_onset_or_it_would_hide_a_slow_attack(self) -> None:
+        slow = np.concatenate([quiet(0.2), np.linspace(0.0, 0.5, int(0.2 * RATE)) * sine(440, 0.2, 1.0)])
+        self.assertTrue(self.check("sound-attack", slow, {"most_ms": 10}))
+        result = self.run_job({"one": {"file": str(self.wav(slow, "one"))}}, [{"rule": "r-1", "check": "sound-attack", "with": {"most_ms": 10, "peak_window_ms": 150}, "items": ["one"]}])[0]
+        self.assertIn('"peak_window_ms" needs "onset_db"', result["problem"])
+        self.assertTrue(self.check("sound-attack", slow, {"most_ms": 10, "onset_db": -50, "peak_window_ms": 150}))
+
+    def test_a_sound_that_never_rises_over_the_onset_level_is_marked(self) -> None:
+        marks = self.check("sound-attack", sine(440, 0.5, 0.001), {"onset_db": -50})
+        self.assertIn("never rises over", marks[0]["text"])
+        self.assertEqual(self.check("sound-attack", sine(440, 0.5, 0.001), {"onset_db": -70, "most_ms": 50}), [])
+
+    def test_a_silent_sound_is_still_skipped(self) -> None:
+        result = self.run_job({"one": {"file": str(self.wav(quiet(0.5), "one"))}}, [{"rule": "r-1", "check": "sound-attack", "with": {"onset_db": -50}, "items": ["one"]}])[0]
+        self.assertEqual((result["items"], list(result["skipped"])), ({}, ["one"]))
+
+
+class SilencesAndClipping(Case):
+    def three_pauses(self, length: float) -> "np.ndarray":
+        return np.concatenate([quiet(length), sine(440, 0.4), quiet(length), sine(440, 0.4), quiet(length)])
+
+    def test_the_silences_added_together_may_be_limited(self) -> None:
+        x = self.three_pauses(0.3)
+        marks = self.check("sound-silences", x, {"total_s": 0.5})
+        self.assertEqual(len(marks), 1)  # a total alone brings no limit on the head, the tail or the inside
+        self.assertAlmostEqual(marks[0]["measures"]["total_silence_s"], 0.9, places=2)
+        self.assertEqual(marks[0]["measures"]["silences"], 3)
+        self.assertIn("add up to", marks[0]["text"])
+        self.assertEqual(self.check("sound-silences", x, {"total_s": 1.0}), [])
+
+    def test_the_total_comes_with_the_longest_when_both_are_asked(self) -> None:
+        x = self.three_pauses(0.3)
+        said = self.said(self.check("sound-silences", x, {"total_s": 0.5, "inner_s": 0.2}))
+        self.assertIn("inside", said)
+        self.assertIn("add up to", said)
+
+    def test_silences_under_min_s_are_not_seen_alone_or_in_the_total(self) -> None:
+        x = self.three_pauses(0.04)
+        self.assertEqual(self.check("sound-silences", x, {"total_s": 0.1}), [])  # a total alone sees from 100 ms
+        self.assertTrue(self.check("sound-silences", x, {"total_s": 0.1, "min_s": 0.02}))
+        self.assertEqual(self.check("sound-silences", x, {"total_s": 0.1, "min_s": 0.05}), [])
+        self.assertEqual(self.check("sound-silences", self.three_pauses(0.3), {"total_s": 0.5, "min_s": 0.5}), [])
+
+    def test_a_silent_sound_is_one_mark_for_a_total_too(self) -> None:
+        self.assertEqual(len(self.check("sound-silences", quiet(1), {"total_s": 0.2})), 1)
+
+    def test_runs_of_any_sign_are_counted_when_asked(self) -> None:
+        x = sine(440, 0.2, 0.5)
+        x[2000:2005] = [0.95, -0.95, 0.95, -0.95, 0.95]
+        with_ = {"threshold": 0.9, "most_run": 2}
+        self.assertEqual(self.check("sound-clipping", x, with_), [])  # no two neighbours of one sign
+        marks = self.check("sound-clipping", x, {**with_, "any_sign": True})
+        self.assertEqual(marks[0]["measures"]["longest_run_samples"], 5)
+        self.assertNotIn("of one sign", marks[0]["text"])
+        self.assertEqual(self.check("sound-clipping", x, {**with_, "most_run": 5, "any_sign": True}), [])
+
+    def test_the_measure_of_a_run_of_any_sign(self) -> None:
+        x = np.array([0.0, 1.0, -1.0, -1.0, 1.0, 0.0, 1.0, 0.0]).reshape(-1, 1)
+        found = measures.clipping(x, RATE, {"clip_threshold": 0.999})
+        self.assertEqual((found["longest_run_samples"], found["longest_run_any_sign_samples"], found["clipped_samples"]), (2, 4, 5))
+
+    def test_samples_at_full_scale_are_counted_wherever_they_are(self) -> None:
+        x = sine(100, 1.0, 0.5)
+        x[::100] = 1.0  # 480 isolated samples
+        marks = self.check("sound-clipping", x, {"most_clipped": 200})
+        self.assertEqual(len(marks), 1)
+        self.assertEqual(marks[0]["measures"]["clipped_samples"], 480)
+        self.assertIn("in a row or not", marks[0]["text"])
+        self.assertEqual(self.check("sound-clipping", x, {"most_clipped": 480}), [])  # more than, not as many as
+
+    def test_the_count_is_the_mean_of_the_channels_as_a_whole_file_peak_count_is(self) -> None:
+        x = np.full((2000, 2), 0.1)
+        x[:101] = 1.0  # 101 frames at full scale in both channels: 202 samples
+        path = self.root / "stereo.wav"
+        soundfile.write(str(path), x, RATE, subtype="FLOAT")
+        run = lambda limit: self.run_job({"one": {"file": str(path)}}, [{"rule": "r-1", "check": "sound-clipping", "with": {"most_clipped": limit}, "items": ["one"]}])[0]["items"]
+        self.assertEqual(run(200), {})
+        marks = run(100)["one"]
+        self.assertEqual((marks[0]["measures"]["clipped_samples"], marks[0]["measures"]["clipped_per_channel"]), (202, 101))
+
+    def test_a_count_alone_looks_at_no_run_so_a_short_flat_top_is_not_marked(self) -> None:
+        x = sine(100, 1.0, 0.5)
+        x[1000:1016] = 1.0  # 16 in a row, as a loud piece may have
+        self.assertTrue(self.check("sound-clipping", x))  # with nothing said, a run over 3 is marked
+        self.assertEqual(self.check("sound-clipping", x, {"most_clipped": 200}), [])
+        said = self.said(self.check("sound-clipping", x, {"most_clipped": 10, "most_run": 20}))
+        self.assertIn("in a row or not", said)
+        self.assertNotIn("in a row (", said)
+        self.assertEqual(len(self.check("sound-clipping", x, {"most_clipped": 10, "most_run": 5})), 2)
+
+
+class Format(Case):
+    def written(self, x: "np.ndarray", name: str, rate: int = RATE, subtype: str = "PCM_24", format: str = "WAV") -> Path:
+        path = self.root / name
+        soundfile.write(str(path), x, rate, subtype=subtype, format=format)
+        return path
+
+    def format_marks(self, path: Path, with_: dict) -> "list[dict]":
+        result = self.run_job({"one": {"file": str(path)}}, [{"rule": "r-1", "check": "sound-format", "with": with_, "items": ["one"]}])[0]
+        self.assertNotIn("problem", result)
+        self.assertNotIn("problems", result, result.get("problems"))
+        return result["items"].get("one", [])
+
+    def test_a_file_in_the_asked_format_is_not_marked(self) -> None:
+        path = self.written(sine(440, 0.2), "a.wav")
+        self.assertEqual(self.format_marks(path, {"container": "WAV", "sample_rate": 48000, "channels": 1, "bit_depth": 24, "encoding": "pcm"}), [])
+        self.assertEqual(self.format_marks(path, {"container": "wav"}), [])  # the case of the name does not matter
+
+    def test_a_wav_with_the_extensible_header_is_a_wav(self) -> None:
+        for name, container in (("x.wav", "WAVEX"), ("y.wav", "WAV")):
+            path = self.written(sine(440, 0.2), name, format=container)
+            with self.subTest(container=container):
+                self.assertEqual(self.format_marks(path, {"container": "WAV", "sample_rate": 48000, "channels": 1, "bit_depth": 24, "encoding": "pcm"}), [])
+                self.assertEqual(self.format_marks(path, {"container": "WAVEX"}), [])
+        self.assertEqual(soundfile.info(str(self.root / "x.wav")).format, "WAVEX")  # the file really is the one that the check must not mark
+        marks = self.format_marks(self.written(sine(440, 0.2), "z.flac", format="FLAC", subtype="PCM_24"), {"container": "WAV"})
+        self.assertEqual(marks[0]["measures"]["format"], "FLAC")
+
+    def test_each_difference_is_told_and_all_of_them_in_one_mark(self) -> None:
+        path = self.written(np.stack([sine(440, 0.2), sine(440, 0.2)], axis=1), "b.flac", rate=44100, subtype="PCM_16", format="FLAC")
+        marks = self.format_marks(path, {"container": "WAV", "sample_rate": 48000, "channels": 1, "bit_depth": 24})
+        self.assertEqual(len(marks), 1)
+        for said in ("FLAC, not WAV", "44100 Hz, not 48000 Hz", "2 channels, not 1", "16 bits, not 24"):
+            self.assertIn(said, marks[0]["text"])
+        self.assertEqual((marks[0]["measures"]["format"], marks[0]["measures"]["sample_rate"], marks[0]["measures"]["wanted_sample_rate"]), ("FLAC", 44100, 48000))
+        self.assertTrue(formats.measures_ok(marks[0]["measures"]))
+
+    def test_what_is_not_asked_is_not_looked_at(self) -> None:
+        path = self.written(sine(440, 0.2), "c.wav", rate=22050, subtype="PCM_16")
+        self.assertEqual(self.format_marks(path, {"container": "WAV", "channels": 1}), [])
+        self.assertIn("22050", self.said(self.format_marks(path, {"sample_rate": 48000})))
+
+    def test_pcm_and_float_are_told_apart_at_one_bit_depth(self) -> None:
+        path = self.written(sine(440, 0.2), "d.wav", subtype="FLOAT")
+        self.assertEqual(self.format_marks(path, {"bit_depth": 32, "encoding": "float"}), [])
+        self.assertIn("float, not pcm", self.said(self.format_marks(path, {"bit_depth": 32, "encoding": "pcm"})))
+
+    def test_a_compressed_file_has_no_bit_depth(self) -> None:
+        path = self.written(sine(440, 0.5), "e.ogg", subtype="VORBIS", format="OGG")
+        self.assertEqual(self.format_marks(path, {"container": "OGG"}), [])
+        self.assertIn("no fixed bit depth", self.said(self.format_marks(path, {"bit_depth": 16})))
+        self.assertIn("compressed", self.said(self.format_marks(path, {"encoding": "pcm"})))
+
+    def test_it_reads_the_header_only_so_more_channels_than_are_measured_can_be_told(self) -> None:
+        path = self.written(np.zeros((4800, 3)), "f.wav")
+        self.assertIn("3 channels, not 1", self.said(self.format_marks(path, {"channels": 1})))
+        result = self.run_job({"one": {"file": str(path)}}, [{"rule": "r-1", "check": "sound-near-silence", "with": {}, "items": ["one"]}])[0]
+        self.assertIn("3 channels", result["problems"]["one"])  # the others cannot read it
+
+    def test_a_missing_file_and_a_file_that_is_not_sound_are_problems_of_the_item(self) -> None:
+        text = self.root / "g.wav"
+        text.write_text("not sound", encoding="utf-8")
+        for name, path in (("missing", self.root / "none.wav"), ("text", text)):
+            with self.subTest(file=name):
+                result = self.run_job({"one": {"file": str(path)}}, [{"rule": "r-1", "check": "sound-format", "with": {"channels": 1}, "items": ["one"]}])[0]
+                self.assertIn("one", result["problems"])
+                self.assertEqual(result["items"], {})
+
+    def test_a_rule_that_asks_nothing_cannot_be_run(self) -> None:
+        result = self.run_job({"one": {"file": str(self.written(sine(440, 0.2), "h.wav"))}}, [{"rule": "r-1", "check": "sound-format", "with": {}, "items": ["one"]}])[0]
+        self.assertIn("at least one of", result["problem"])
+
+
 class Pitch(Case):
     def test_a_tone_in_its_band_is_not_marked(self) -> None:
         self.assertEqual(self.check("sound-pitch", sine(440), {"around_hz": 440, "semitones": 1}), [])

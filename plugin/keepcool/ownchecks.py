@@ -46,10 +46,17 @@ class Own:
     params: "dict[str, tuple]" = field(default_factory=dict)
     required: "tuple[str, ...]" = ()
     either: "tuple[str, ...]" = ()  # exactly one of these must be given
+    needs: "dict[str, str]" = field(default_factory=dict)  # a parameter that means nothing without another: {parameter: the one it needs}
+    at_most_one: "tuple[str, ...]" = ()  # these exclude one another: two of them say two things about the same window
+    at_least_one: "tuple[str, ...]" = ()  # a check that has nothing to compare with needs one of these
 
+
+#: The containers that libsndfile names; the file of a sound is told to be one of these. WAVEX (a WAV with the extensible header, which most tools
+#: write above 16 bits) and RF64 are WAV for sound-format: the header says how the samples are held, not another container.
+CONTAINERS = ("WAV", "AIFF", "AU", "RAW", "PAF", "SVX", "NIST", "VOC", "IRCAM", "W64", "MAT4", "MAT5", "PVF", "XI", "HTK", "SDS", "AVR", "WAVEX", "SD2", "FLAC", "CAF", "WVE", "OGG", "MPC2K", "RF64", "MP3")
 
 #: Each parameter is ("integer", least, most), ("number", least, most), ("boolean",), ("range", least, most) (two numbers, the first under the second),
-#: ("pairs",), ("name",) (the name of a part or point) or ("names", 2) (two different ones).
+#: ("pairs",), ("name",) (the name of a part or point), ("names", 2) (two different ones), ("choice", (words...)) (one of the words; with a third item True, whatever the case of the word).
 REGISTRY: "dict[str, Own]" = {
     entry.name: entry
     for entry in (
@@ -73,15 +80,42 @@ REGISTRY: "dict[str, Own]" = {
         # The checks on sounds. They need the audio environment, and hold for sounds only.
         Own("sound-duration", SOUNDS, "the sound is shorter than min_s or longer than max_s; without them, further than a tolerance from the duration the item says", {"min_s": ("number", 0, 3600), "max_s": ("number", 0, 3600), "tolerance": ("number", 0, 1)}),
         Own("sound-true-peak", SOUNDS, "the true peak is above ceiling_dbtp", {"ceiling_dbtp": ("number", -60, 6)}),
-        Own("sound-clipping", SOUNDS, "a run of more than most_run samples (or most_run_ms milliseconds) of one sign at or beyond threshold (a fraction of full scale)", {"threshold": ("number", 0.1, 1), "most_run": ("integer", 1, 10_000_000), "most_run_ms": ("number", 0, 60000)}),
+        Own("sound-clipping", SOUNDS, "a run of more than most_run samples (or most_run_ms milliseconds) of one sign, or of any sign with any_sign, at or beyond threshold (a fraction of full scale); or more than most_clipped such samples in all", {"threshold": ("number", 0.1, 1), "most_run": ("integer", 1, 10_000_000), "most_run_ms": ("number", 0, 60000), "any_sign": ("boolean",), "most_clipped": ("integer", 0, 1_000_000_000)}),
         Own("sound-near-silence", SOUNDS, "the whole sound is under peak_db", {"peak_db": ("number", -140, 0)}),
-        Own("sound-silences", SOUNDS, "a silence at the head longer than head_s, at the tail longer than tail_s, or inside longer than inner_s", {"head_s": ("number", 0, 3600), "tail_s": ("number", 0, 3600), "inner_s": ("number", 0, 3600), "threshold_db": ("number", -140, 0)}),
-        Own("sound-edges", SOUNDS, "the first or the last ms milliseconds have a peak above level_db (a click at the start or at the end)", {"ms": ("number", 0.1, 1000), "level_db": ("number", -140, 0)}),
-        Own("sound-attack", SOUNDS, "the sound takes longer than most_ms to reach half of its peak", {"most_ms": ("number", 0, 60000)}),
+        Own("sound-silences", SOUNDS, "a silence at the head longer than head_s, at the tail longer than tail_s, or inside longer than inner_s; or silences that add up to more than total_s", {"head_s": ("number", 0, 3600), "tail_s": ("number", 0, 3600), "inner_s": ("number", 0, 3600), "total_s": ("number", 0, 3600), "min_s": ("number", 0, 3600), "threshold_db": ("number", -140, 0)}),
+        Own(
+            "sound-edges",
+            SOUNDS,
+            "the start or the end (a window of ms milliseconds, of samples samples, or of percent of the duration) has a peak above level_db, or above start_level_db or end_level_db (a click)",
+            {
+                "ms": ("number", 0.001, 1000),
+                "samples": ("integer", 1, 100_000_000),
+                "percent": ("number", 0.001, 100),
+                "level_db": ("number", -140, 0),
+                "start_level_db": ("number", -140, 0),
+                "end_level_db": ("number", -140, 0),
+                "only": ("choice", ("start", "end")),
+            },
+            at_most_one=("ms", "samples", "percent"),
+        ),
+        Own(
+            "sound-attack",
+            SOUNDS,
+            "the sound takes longer than most_ms to reach half of its peak, counted from the start or from the onset (the first sample over onset_db), the peak looked for within peak_window_ms of it",
+            {"most_ms": ("number", 0, 60000), "onset_db": ("number", -140, 0), "peak_window_ms": ("number", 0.01, 60000)},
+            needs={"peak_window_ms": "onset_db"},
+        ),
         Own("sound-dc-offset", SOUNDS, "the mean of the samples is further than most from zero", {"most": ("number", 0, 1)}),
         Own("sound-loudness", SOUNDS, "the loudness (LUFS, or the active RMS of a sound too short for LUFS) is further than tolerance dB from the target", {"target": ("number", -70, 0), "target_rms_db": ("number", -70, 0), "tolerance": ("number", 0, 30)}),
         Own("sound-variants", SOUNDS, "variants of one subject that are too alike: correlation, third-octave spectrum and time of the peak all close", {"most_correlation": ("number", 0, 1), "least_spectral_db": ("number", 0, 60), "least_peak_ms": ("number", 0, 10000), "band_range_db": ("number", 1, 120)}),
         Own("sound-pitch", SOUNDS, "the median pitch is outside a band, or its spread is over most_spread semitones", {"around_hz": ("number", 20, 5000), "semitones": ("number", 0, 48), "between_hz": ("range", 20, 5000), "most_spread": ("number", 0, 48)}, either=("around_hz", "between_hz")),
+        Own(
+            "sound-format",
+            SOUNDS,
+            "the file is not in the container, at the sample rate, with the channels, the bit depth or the encoding that the rule asks for (read from the header, so it needs no decoding)",
+            {"container": ("choice", CONTAINERS, True), "sample_rate": ("integer", 1000, 1_000_000), "channels": ("integer", 1, 64), "bit_depth": ("choice", (8, 16, 24, 32, 64)), "encoding": ("choice", ("pcm", "float"))},
+            at_least_one=("container", "sample_rate", "channels", "bit_depth", "encoding"),
+        ),
         Own("sound-loop-seam", SOUNDS, "the jump between the last and the first sample of a loop is over most_steps typical steps of the signal", {"most_steps": ("number", 0, 1000), "every": ("boolean",)}),
         # The one check on sounds that needs no audio library: it reads what the item says of where the sound came from, so checks.py runs it itself.
         Own("sound-provenance", SOUNDS, "the sound does not say where it came from, or says it incompletely: no generator; for ComfyUI no workflow, model file or seed; for a command or a folder no layer, or a layer without what its kind needs (source and licence if the maker made it, and file and address if it was taken); for a command also no seed"),
@@ -122,6 +156,8 @@ def problems(name: Any, given: Any) -> "list[str]":
             found.append(f'field "acts": "{key}" of {name} must be the name of a part or point of the parts file (1 to 40 letters, digits, "-" or "_"), found {_shown(value)}')
         elif kind[0] == "names" and not (isinstance(value, list) and len(value) == 2 and all(_is_name(each) for each in value) and value[0] != value[1]):
             found.append(f'field "acts": "{key}" of {name} must be a list of two different names from the parts file, found {_shown(value)}')
+        elif kind[0] == "choice" and not _one_of(value, kind):
+            found.append(f'field "acts": "{key}" of {name} must be one of {", ".join(str(each) for each in kind[1])}, found {_shown(value)}')
         elif kind[0] == "boolean" and type(value) is not bool:
             found.append(f'field "acts": "{key}" of {name} must be true or false, found {_shown(value)}')
         elif kind[0] == "range" and not (
@@ -135,6 +171,13 @@ def problems(name: Any, given: Any) -> "list[str]":
     if not found and name == "sound-duration" and "min_s" in given and "max_s" in given and given["min_s"] > given["max_s"]:
         found.append('field "acts": "min_s" of sound-duration cannot be over "max_s"')
     found += [f'field "acts": {name} needs "{key}" in "with"' for key in entry.required if key not in given]
+    if entry.at_most_one and sum(key in given for key in entry.at_most_one) > 1:
+        found.append(f'field "acts": {name} takes at most one of {" and ".join(chr(34) + key + chr(34) for key in entry.at_most_one)} in "with"')
+    if entry.at_least_one and not any(key in given for key in entry.at_least_one):
+        found.append(f'field "acts": {name} needs at least one of {" and ".join(chr(34) + key + chr(34) for key in entry.at_least_one)} in "with"')
+    for key, other in entry.needs.items():
+        if key in given and other not in given:
+            found.append(f'field "acts": "{key}" of {name} needs "{other}" too: without it the count starts at the first sample of the file, and a window there can hold only silence')
     if entry.either and sum(key in given for key in entry.either) != 1:
         found.append(f'field "acts": {name} needs exactly one of {" and ".join(chr(34) + key + chr(34) for key in entry.either)} in "with"')
     return found
@@ -147,6 +190,13 @@ def pitch_band_problems(given: Any, where: str) -> "list[str]":
     if not isinstance(given, dict):
         return [f"{where} must be an object like {{\"between_hz\": [100, 200]}} or {{\"around_hz\": 150, \"semitones\": 4}}, found {_shown(given)}"]
     return [found.replace('field "acts"', where, 1) for found in problems("sound-pitch", given)]
+
+
+def _one_of(value: Any, kind: tuple) -> bool:
+    """Whether a value is one of the words of a "choice" (a number is never a word, and True is not 1)."""
+    if len(kind) > 2 and kind[2] and isinstance(value, str):
+        return value.upper() in kind[1]
+    return any(type(value) is type(each) and value == each for each in kind[1])
 
 
 def _is_name(value: Any) -> bool:

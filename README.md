@@ -464,16 +464,17 @@ item and the others are still checked.
 |---|---|---|
 | `sound-duration` | shorter or longer than allowed | `min_s`, `max_s`; with neither, the item's `sound.duration` with a `tolerance` of a fraction of it (0.1, never under 20 ms) |
 | `sound-true-peak` | true peak over a ceiling | `ceiling_dbtp` (-1) |
-| `sound-clipping` | a run of consecutive samples of the same sign at or beyond a threshold, longer than N samples or than a time | `threshold` (0.999 of full scale), `most_run` (3 samples), `most_run_ms` (a time; replaces `most_run`) |
+| `sound-clipping` | a run of consecutive samples of the same sign at or beyond a threshold, longer than N samples or than a time; with `any_sign` the run may change sign; with `most_clipped`, more than N such samples in all, in a row or not | `threshold` (0.999 of full scale), `most_run` (3 samples), `most_run_ms` (a time; replaces `most_run`), `any_sign` (false), `most_clipped` (none: a rule that gives only this looks at the count and at no run; the count is the mean over the channels, so a stereo file with 101 samples at full scale in each channel has 101, as the peak count of a whole file in ffmpeg's `astats` is) |
 | `sound-near-silence` | the whole sound under a level | `peak_db` (-60, as a sample peak) |
-| `sound-silences` | silence at the head, at the tail or inside, longer than a length | `head_s`, `tail_s`, `inner_s` (only the ones given are looked at; with none 0.05, 0.25, 0.5), `threshold_db` (-60) |
-| `sound-edges` | the first or last milliseconds above a level (a click) | `ms` (1), `level_db` (-30) |
-| `sound-attack` | time to reach half of the peak over a value | `most_ms` (50) |
+| `sound-silences` | silence at the head, at the tail or inside, longer than a length; or silences that add up to more than a total | `head_s`, `tail_s`, `inner_s`, `total_s` (the sum of all the silences that are seen; only the ones given are looked at; with none of the four, 0.05, 0.25 and 0.5 for the three places), `min_s` (silences shorter than this are not seen, nor counted in the total; by default the smallest limit or 0.1), `threshold_db` (-60) |
+| `sound-edges` | the start or the end of the sound above a level (a click). The window is `ms` milliseconds, `samples` samples (down to the first or the last one) or `percent` of the duration, the same at both ends: at most one of the three | `ms` (1), `samples`, `percent`, `level_db` (-30), `start_level_db` and `end_level_db` (one end's own level, over `level_db`), `only` (`"start"` or `"end"`: look at that end alone) |
+| `sound-attack` | time to reach half of the peak over a value, counted from the start of the file, or from the onset | `most_ms` (50), `onset_db` (count from the first sample over this level; a sound that never rises over it is marked), `peak_window_ms` (needs `onset_db`: the peak to halve is the one within this time of the onset, not the peak of the whole sound; without an onset the window would start at the first sample, where there may be only silence) |
 | `sound-dc-offset` | mean of the samples away from zero | `most` (0.02 of full scale) |
 | `sound-loudness` | loudness away from a target, in LUFS, or in active RMS for a sound under 0.4 s | `target` (else the item's `sound.loudness`), `target_rms_db`, `tolerance` (3 dB) |
 | `sound-variants` | a variant of a subject too like an earlier one, by correlation, third-octave spectrum and time of the peak all together; each sound is first cut to where it sounds (more than 40 dB under its loudest 2 ms is dropped at the head and the tail), so a copy that starts later or has silence or a noise floor after it is still a copy | `most_correlation` (0.9, within 10 ms of shift), `least_spectral_db` (2, over the bands within `band_range_db` of the strongest), `band_range_db` (40), `least_peak_ms` (10) |
 | `sound-pitch` | median pitch (YIN) out of a band, or spread over a number of semitones | exactly one of `around_hz` (with `semitones`, 1) and `between_hz` (`[low, high]`); `most_spread` (2 semitones) |
 | `sound-loop-seam` | the jump between the end and the start of a loop over a number of the usual steps of the signal (and over -60 dBFS) | `most_steps` (5), `every` (false: only sounds with `sound.loop`) |
+| `sound-format` | the header of the file (not decoded) is not what is asked for | at least one of `container` (a name of libsndfile, in any case: WAV, AIFF, AU, RAW, PAF, SVX, NIST, VOC, IRCAM, W64, MAT4, MAT5, PVF, XI, HTK, SDS, AVR, WAVEX, SD2, FLAC, CAF, WVE, OGG, MPC2K, RF64, MP3; a WAV with the extensible header, which ffmpeg and many tools write above 16 bits, is called WAVEX by libsndfile, and WAVEX and RF64 count as WAV), `sample_rate` (Hz), `channels`, `bit_depth` (8, 16, 24, 32 or 64; a compressed file has none) and `encoding` (`"pcm"` or `"float"`); those not given are not looked at |
 | `sound-provenance` | the sound does not say where it came from, or says it incompletely (see "Where a sound came from") | none. It looks at what the item says, not at the samples, so it runs without the audio environment |
 
 Five are on by default, as starter rules for sounds. Four have wide thresholds, so that
@@ -494,6 +495,65 @@ be short and must not click:
  "defect": "too long", "evidence": [], "origin": "note", "created": "2026-01-31T09:00:00Z",
  "history": [{"at": "2026-01-31T09:00:00Z", "state": "active"}]}
 ```
+
+#### Saying what another pipeline already checks
+
+A project that came with its own acceptance checks can write them as rules. A few
+that need more than one parameter:
+
+- **Edges as three tests.** "The first sample is under -60 dB, the last 5% of the
+  sound under -60 dB, the last sample under -80 dB" is two rules, because each rule
+  has one window per end: `{"keepcool": "sound-edges", "with": {"samples": 1,
+  "start_level_db": -60, "end_level_db": -80}}` and `{"keepcool": "sound-edges",
+  "with": {"percent": 5, "only": "end", "level_db": -60}}`. The window of `percent` is
+  a whole number of samples rounded down, and at least one. The old `ms` and
+  `level_db` still mean what they meant (a window of `ms` at both ends, at one
+  level).
+- **An attack counted from where the sound starts.** `{"keepcool": "sound-attack",
+  "with": {"most_ms": 10, "onset_db": -50, "peak_window_ms": 150}}` (the window needs the onset) counts from the
+  first sample over -50 dBFS, and halves the peak found within 150 ms of it. A silence
+  at the head does not make the attack slow, and neither does a louder second hit
+  later. Without `onset_db` the count starts at the first sample of the file, and
+  without `peak_window_ms` the peak is the loudest of the whole sound, as before.
+- **Music: long silences and clipping.** "No silence over 5 s and all the silences
+  under -50 dB of 2 s or more adding up to 8 s at most" is `{"head_s": 5, "tail_s": 5,
+  "inner_s": 5, "total_s": 8, "min_s": 2, "threshold_db": -50}`. "More than 200
+  samples at the peak" is `{"keepcool": "sound-clipping", "with": {"threshold": 0.99426,
+  "most_clipped": 200}}`: it counts the samples at or beyond the threshold wherever
+  they are (the mean over the channels), and it looks at no run unless the rule also gives `most_run` or
+  `most_run_ms`. For a run that may change sign (`+1, -1, +1` is three samples at
+  full scale) add `"any_sign": true`.
+- **The format of the file.** `{"keepcool": "sound-format", "with": {"container": "WAV",
+  "sample_rate": 48000, "channels": 1, "bit_depth": 24, "encoding": "pcm"}}` marks a
+  file that is not a mono 24 bit PCM WAV at 48 kHz, and says each difference in one
+  mark. It reads only the header, so it also works on a file the other checks
+  cannot read, such as one with more than two channels.
+- **"Or" between criteria of the variants.** One `sound-variants` rule marks a pair
+  only when all three of its criteria hold: the correlation is `most_correlation` or more,
+  the spectral distance is `least_spectral_db` or less, and the peaks are `least_peak_ms`
+  or less apart (all three comparisons include the limit: at exactly 20 ms a pair is
+  marked). A pipeline that refuses a pair when "the correlation is 0.9 or more, or the spectra
+  are under 1.2 dB apart and the peaks under 20 ms apart" is written as two rules,
+  each of which marks alone: `{"most_correlation": 0.9, "least_spectral_db": 60,
+  "least_peak_ms": 10000}` and `{"most_correlation": 0, "least_spectral_db": 1.2,
+  "least_peak_ms": 20}`. The first has two criteria that are not always true: a pair whose
+  peaks are more than 10 s apart is not marked, and a pair that has no band in common (no
+  spectral distance) is never marked, by either rule. The second marks at exactly 1.2 dB
+  or 20 ms where the pipeline described accepts, since its limits are strict; use a
+  limit a little under (1.19, 19.9) to say "under". A pair is marked when either rule marks
+  it, and each mark is under the rule that made it.
+- **Different thresholds for different classes of sound.** A rule holds for the
+  project, a style, a family or a subject (`"scope": {"level": "subject", "name":
+  "sword-swing"}`, or with a `"family"` to name the subject of that family only), and
+  can be limited to `"kinds"` and `"genres"` (`music`, `effect`, `voice`,
+  `ambience`). So a class can be given its thresholds in three ways: by genre, when
+  the class is one of those four; by family, when the recipes of a class are in the
+  family of that class (a family `hits` and a family `whooshes`, each with its own
+  duration and loudness rules); or by subject, one rule for each subject of the class.
+  The rules of a more specific scope do not replace the broader ones: both hold, and both
+  may mark. A threshold that is looser for one class than for the rest therefore has to be
+  put in rules that the other classes are not in, not in an exception to a rule that
+  holds for all. The items carry no free "class" that a rule can name.
 
 A project can name commands: to draw its pictures, check them, or carry an
 approved one into the product. A command runs only after you approved its

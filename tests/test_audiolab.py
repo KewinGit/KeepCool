@@ -301,6 +301,13 @@ class Clipping(Case):
         self.assertEqual(found["clipped_samples"], 9)
         self.assertAlmostEqual(found["longest_run_ms"], 5 * 1000 / RATE, places=3)
 
+    def test_a_run_of_either_sign_is_counted_apart_from_the_run_of_one_sign(self) -> None:
+        x = sine(440, 0.5, 0.5)
+        x[100:104] = [1.0, -1.0, 1.0, -1.0]
+        found = self.measure(x)["clipping"]
+        self.assertEqual((found["longest_run_samples"], found["longest_run_any_sign_samples"]), (1, 4))
+        self.assertAlmostEqual(found["longest_run_any_sign_ms"], 4 * 1000 / RATE, places=3)
+
     def test_a_clean_sound_has_none(self) -> None:
         found = self.measure(sine(440, 0.5, 0.5))["clipping"]
         self.assertEqual((found["clipped_samples"], found["longest_run_samples"]), (0, 0))
