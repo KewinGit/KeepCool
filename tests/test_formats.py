@@ -353,6 +353,7 @@ SAMPLES = {
             {"number": 1, "action": "run", "state": "done", "items": [{"item": "red-potion-1", "state": "done", "file": "pass-1/a.png", "seed": 1, "job": "j1"}], "jobs": [{"item": "red-potion-1", "seed": 1}], "round": "potions-01", "started": "2026-01-31T09:31:00Z", "finished": "2026-01-31T09:32:00Z", "label": "first try"}
         ],
         "runner": {"pid": 4242, "began": "133800000000000000", "token": "abc"},
+        "honours": {"desk": "0.4.2"},
     },
     "combinations": {
         "decisions": [
@@ -1499,6 +1500,18 @@ class RunKind(Case):
         self.assertEqual(formats.read(self.path, "run")["sent"], [cut])
         for wrong in (False, "yes", 1):
             self.refuses_with({"sent": [{**cut, "cut": wrong}]}, '"sent"[0]', '"cut" (true)')
+
+    def test_the_servers_that_keep_the_number_of_a_job_are_named_once_and_a_state_without_them_still_reads(self) -> None:
+        named = {"a": "0.4.2", "http://127.0.0.1:8188": "0.3.10"}
+        formats.write(self.path, "run", {**SAMPLES["run"], "honours": named})
+        self.assertEqual(formats.read(self.path, "run")["honours"], named)
+        formats.write(self.path, "run", {**SAMPLES["run"], "honours": ["a"]})  # the first form, with no versions: read, and never trusted
+        self.assertEqual(formats.read(self.path, "run")["honours"], ["a"])
+        for wrong in ({"a": ""}, {"a": 1}, {"": "0.4.2"}, ["a", "a"], [""], [1], [{"name": "a"}], "a"):
+            self.refuses_with({"honours": wrong}, '"honours"')
+        before = {name: value for name, value in SAMPLES["run"].items() if name != "honours"}  # a state written before the field
+        formats.write(self.path, "run", before)
+        self.assertNotIn("honours", formats.read(self.path, "run"))
 
 
 class Models(Case):

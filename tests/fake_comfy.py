@@ -18,7 +18,8 @@ It is made to be believed in what the client depends on, which was read from the
 - /view takes filename, subfolder and type (default "output"), refuses a name with ".." or a start with "/" with 400 and a
   subfolder that leaves its folder with 403. /upload/image is multipart, renames "a.png" to "a (1).png" if the file exists
   with other content, and answers with the existing name if the content is the same. /queue and /history accept
-  clear and delete, /free is recorded, /system_stats and /object_info have the real shape.
+  clear and delete, /free is recorded, /system_stats and /object_info have the real shape. GET /history takes max_items
+  and gives the newest that many entries, in the order of the history, as the real one does.
 - Preview nodes save their files with type "temp".
 - The saving nodes of sound (SaveAudio, SaveAudioMP3, SaveAudioOpus) write a file in the output folder and tell it under "audio" in the outputs
   of the node, where the real /history has it, and not under "images". The loaders of sound models list the files of SOUND_MODELS (sound_models
@@ -40,7 +41,7 @@ Switches, all plain attributes, for the tests: delay (seconds a node takes), slo
 gap_s, drop_after_taking (that many POSTs of a job are queued and then the connection is cut with no answer), hangups
 (that many requests are cut before they are read), refuse (the next jobs are refused with this error), override
 (path to the answer to give instead), ignore_interrupt_id (an older server), own_ids (an older server, which gives a job an id of its
-own and not the one sent, and answers with that), combo_style, gate (the node "Hold" runs until
+own and not the one sent, and answers with that), whole_history (an older server, whose /history does not know max_items), comfyui_version (what /system_stats says), combo_style, gate (the node "Hold" runs until
 it is set), and the methods restart(), enqueue() and stop(); go_dark() and come_back() make it stop listening on its port and listen there again, with all it had.
 """
 
@@ -148,6 +149,8 @@ class FakeComfy:
         self.override: "dict[str, tuple]" = {}
         self.ignore_interrupt_id = False
         self.own_ids = False
+        self.whole_history = False
+        self.comfyui_version = "0.4.2"
         self.combo_style = "list"
         self.gate = threading.Event()
         self.vram_total = 25769803776  # bytes of video memory that /system_stats says
@@ -505,7 +508,7 @@ class FakeComfy:
         # As ComfyUI says them: torch_vram_total is what torch reserved, torch_vram_free the part of it that nothing uses, and vram_free the free memory of the card
         # plus that part. A server that holds models it does not use now (loaded_idle) shows them in both.
         active = max(0, self.loaded - self.loaded_idle)
-        return {"system": {"os": "win32", "ram_total": 34359738368, "ram_free": 20000000000, "comfyui_version": "0.4.2", "required_frontend_version": "1.0.0", "installed_templates_version": "1.0.0",
+        return {"system": {"os": "win32", "ram_total": 34359738368, "ram_free": 20000000000, "comfyui_version": self.comfyui_version, "required_frontend_version": "1.0.0", "installed_templates_version": "1.0.0",
                            "required_templates_version": "1.0.0", "python_version": "3.12.0", "pytorch_version": "2.8.0", "embedded_python": False, "argv": ["server"]},
                 "devices": [{"name": "cuda:0 Fake GPU : native", "type": "cuda", "index": 0, "vram_total": self.vram_total, "vram_free": max(0, self.vram_total - self.other_use - active), "torch_vram_total": self.loaded, "torch_vram_free": self.loaded - active}]}
 
@@ -563,10 +566,13 @@ class FakeComfy:
             return 404, b"", "text/plain"
         return 200, content, mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
-    def _history_body(self, job: "str | None") -> dict:
+    def _history_body(self, job: "str | None", max_items: "int | None" = None) -> dict:
         with self.lock:
             if job is None:
-                return copy.deepcopy(self.history)
+                kept = list(self.history.items())
+                if max_items is not None and not self.whole_history:  # the newest, as get_history() of the real one gives them: it starts at the length less max_items
+                    kept = kept[max(0, len(kept) - max_items):]
+                return copy.deepcopy(dict(kept))
             return {job: copy.deepcopy(self.history[job])} if job in self.history else {}
 
     def _post(self, path: str, data: Any) -> "tuple[int, bytes, str]":
@@ -666,7 +672,7 @@ def _handler_for(fake: FakeComfy) -> type:
             elif path == "/queue":
                 self._json(200, fake._queue_body())
             elif path == "/history":
-                self._json(200, fake._history_body(None))
+                self._json(200, fake._history_body(None, int(query["max_items"][0]) if "max_items" in query else None))
             elif path.startswith("/history/"):
                 self._json(200, fake._history_body(path[len("/history/"):]))
             elif path == "/object_info":

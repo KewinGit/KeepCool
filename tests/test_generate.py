@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import typing
 import unittest
 import uuid
 from pathlib import Path
@@ -77,7 +78,7 @@ class Fake(FakeComfy):
 
     def made(self, item: str) -> int:
         """How many times a job of this item ended well."""
-        return sum(1 for entry in list(self.history.values()) if entry["status"]["status_str"] == "success" and entry["prompt"][3]["keepcool"]["item"] == item)
+        return sum(1 for entry in list(self.history.values()) if entry["status"]["status_str"] == "success" and (entry["prompt"][3].get("keepcool") or {}).get("item") == item)  # the jobs of other clients have no item
 
     def asked_for(self) -> "list[str]":
         return [entry["prompt"][3]["keepcool"]["item"] for entry in sorted(self.history.values(), key=lambda entry: entry["prompt"][0])]
@@ -103,6 +104,7 @@ class Case(unittest.TestCase):
         self.addCleanup(self.fake.stop)
         self.started = False
         self.down_s = 2.0
+        self.client_options: "dict[str, object]" = {}  # more settings of the client of the server, for a test
         self.said: "list[str]" = []
         for target, effect in (
             ("keepcool.generate.server.ensure", self.ensure),
@@ -119,7 +121,7 @@ class Case(unittest.TestCase):
         self.recipe()
 
     def ensure(self, home: "str | Path | None" = None, **options: object) -> "tuple[Comfy, bool]":
-        return Comfy(self.fake.address, poll_s=0.02, settle_s=0.05, lost_polls=2, lost_s=0.2, down_s=self.down_s, request_s=5), self.started
+        return Comfy(self.fake.address, poll_s=0.02, settle_s=0.05, lost_polls=2, lost_s=0.2, down_s=self.down_s, request_s=5, **self.client_options), self.started
 
     def put(self, folder: str, name: str, document: dict, kind: "str | None" = None) -> Path:
         path = self.project / "keepcool" / folder / f"{name}.json"
@@ -943,6 +945,252 @@ class Stopping(Case):
         [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
         self.assertNotIn("out", entry)
         self.assertTrue(any("got to the server after all" in line for line in self.said), self.said)
+
+    def test_a_job_that_got_to_a_server_that_gives_its_own_ids_after_the_stop_and_ended_is_fetched_and_not_sent_again(self) -> None:
+        self.fake.own_ids = True
+        made = self.plan()
+        real, held = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2" and not held:
+                held.append((client, args, options))
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            first = self.run_it(made)
+        self.assertEqual((first["stopped"], first["made"]), (True, 1))
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        client, args, options = held[0]
+        real(client, *args, **options)  # type: ignore[arg-type]  # it gets there now, under an id of the server's own
+        deadline = time.monotonic() + 30
+        while self.fake.made("red-potion-2") < 1 and time.monotonic() < deadline:  # it has ended before the next run: it is in the history, and no more in the queue
+            time.sleep(0.02)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"], later["spent"]), (False, 4, [], 4))
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+        [found] = [one for one in self.state(made)["sent"] if one["item"] == "red-potion-2"]
+        self.assertNotEqual(found["job"], entry["job"])  # the id that the server gave it took the place of the number that was sent
+        self.assertNotIn("out", found)
+
+    def test_a_server_that_keeps_the_numbers_is_remembered_so_that_its_whole_history_is_never_needed_after_a_stop(self) -> None:
+        made = self.plan()
+        real, held = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2" and not held:
+                held.append(options)
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            first = self.run_it(made)
+        self.assertEqual((first["stopped"], first["made"]), (True, 1))
+        self.fake.override["/history"] = (500, b"{}")  # the history as a whole cannot be had: a long one is more than one answer may be
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+        self.assertFalse(any("drawn a second time" in line for line in self.said), self.said)  # has() of its number is enough on such a server
+        self.assertEqual(self.state(made)["honours"], {self.fake.address: "0.4.2"})  # red-potion-1 was answered under the number that was sent, and the state says so, with the version
+
+    def held_while_sending(self, made: dict, item: str = "red-potion-2") -> "typing.Callable[[], None]":
+        """A run stopped while the job of an item was being sent, and its request held on the way: what is returned delivers it now, and waits until the job ended."""
+        real, held = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == item and not held:
+                held.append((client, args, options))
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            result = self.run_it(made)
+        self.assertTrue(result["stopped"], result)
+
+        def deliver() -> None:
+            client, args, options = held[0]
+            real(client, *args, **options)  # type: ignore[arg-type]
+            deadline = time.monotonic() + 30
+            while self.fake.made(item) < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(self.fake.made(item), 1)
+
+        return deliver
+
+    def others_ran(self, count: int, size: int = 0) -> None:
+        """Jobs of another client of the server (its own page, say) that ended after those of the run, each with size bytes of a graph that came with it."""
+        with self.fake.lock:
+            for _ in range(count):
+                job = str(uuid.uuid4())
+                self.fake.history[job] = {"prompt": [len(self.fake.history), job, {}, {"client_id": "somebody-else", "extra_pnginfo": {"workflow": "x" * size}}, []], "outputs": {}, "status": {"status_str": "success", "completed": True, "messages": []}}
+
+    def stopped_after_the_first_picture(self, made: dict) -> None:
+        def say(line: str) -> None:
+            self.said.append(line)
+            if "1 of 4 made" in line:
+                raise KeyboardInterrupt
+
+        result = self.run_it(made, say=say)
+        self.assertEqual((result["stopped"], result["made"]), (True, 1))
+
+    def test_a_cut_job_pushed_out_of_the_newest_entries_of_an_older_server_is_drawn_again_within_the_yes_and_the_run_says_so(self) -> None:
+        self.fake.own_ids = True
+        made = self.plan()
+        self.held_while_sending(made)()
+        self.others_ran(comfy.RECENT_HISTORY)  # from the page of ComfyUI, before the next run
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 2)  # the one that got there after the stop is not found any more
+        self.assertEqual(later["spent"], 5)  # the job that was cut counts, and the plan's limit holds
+        self.assertLessEqual(later["spent"], made["at_most"])
+        warned = [line for line in self.said if "drawn a second time" in line]
+        self.assertEqual(len(warned), 1, self.said)
+        self.assertIn("An up-to-date ComfyUI keeps the numbers", warned[0])
+        [entry] = [one for one in self.state(made)["sent"] if one["item"] == "red-potion-2" and "out" in one]
+        self.assertIn("drawn a second time", entry["out"])
+        self.assertNotIn("cut", entry)
+
+    def test_newest_entries_of_an_older_server_too_long_to_be_read_do_not_stop_the_run_and_it_says_so(self) -> None:
+        self.fake.own_ids = True
+        self.client_options["max_answer"] = 200_000
+        made = self.plan()
+        self.held_while_sending(made, "red-potion-1")
+        self.others_ran(1, 300_000)  # a job of the page of ComfyUI, with a large graph
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertTrue(any("which are too long to be read" in line and "drawn a second time" in line for line in self.said), self.said)
+
+    def test_a_stop_on_the_first_job_with_a_history_too_long_to_read_leaves_the_job_to_the_next_run(self) -> None:
+        self.client_options["max_answer"] = 200_000
+        self.others_ran(1, 300_000)  # a job of the page of ComfyUI, with a large graph, before the first run
+        made = self.plan()
+        self.held_while_sending(made, "red-potion-1")  # it never gets there
+        [entry] = [one for one in self.state(made)["sent"] if one["item"] == "red-potion-1"]
+        self.assertTrue(entry.get("cut"), entry)  # the server said that it does not have the number: the next run decides
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"], later.get("not_had", [])), (False, 4, [], []), later)
+        self.assertEqual(self.fake.made("red-potion-1"), 1)
+
+    def test_a_job_that_got_there_after_a_stop_whose_history_was_too_long_to_read_is_found_by_its_number(self) -> None:
+        self.client_options["max_answer"] = 200_000
+        self.others_ran(1, 300_000)
+        made = self.plan()
+        self.held_while_sending(made, "red-potion-1")()  # it gets there after the look, and ends
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"], later.get("not_had", [])), (False, 4, [], []), later)
+        self.assertEqual(self.fake.made("red-potion-1"), 1)
+        self.assertFalse(any("drawn a second time" in line for line in self.said), self.said)
+
+    def test_an_answer_of_5xx_with_a_history_too_long_to_read_leaves_the_job_to_a_later_run(self) -> None:
+        self.client_options["max_answer"] = 200_000
+        self.others_ran(1, 300_000)
+        made = self.plan()
+        real, faults = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-1" and not faults:
+                faults.append(options)
+                raise comfy.ServerFault("ComfyUI answered the sending with status 502.", 502)  # a proxy in front of it, and the job did not get there
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            result = self.run_it(made)
+        self.assertFalse(result["stopped"], result)
+        [entry] = [one for one in self.state(made)["sent"] if one["item"] == "red-potion-1"]
+        self.assertTrue(entry.get("cut"), entry)
+        self.assertIn("history could not be read", entry["out"])
+
+    def test_an_earlier_job_of_the_item_that_failed_does_not_hide_the_one_that_a_stop_cut_on_an_older_server(self) -> None:
+        self.fake.own_ids = True
+        self.fake.explode["red-potion-2"] = ["oom"]  # its first job runs out of memory and is sent again at once: the state knows the first, under the number the server gave it
+        made = self.plan()
+        real, tries, held = Comfy.submit, [], []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2":
+                tries.append(options)
+                if len(tries) == 2:
+                    held.append((client, args, options))
+                    raise KeyboardInterrupt  # the second job is cut by a stop, its request still on its way
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            first = self.run_it(made)
+        self.assertTrue(first["stopped"], first)
+        client, args, options = held[0]
+        real(client, *args, **options)  # type: ignore[arg-type]  # it gets there after the look, and ends
+        deadline = time.monotonic() + 30
+        while self.fake.made("red-potion-2") < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+        self.assertFalse(any("drawn a second time" in line for line in self.said), self.said)
+
+    def test_a_note_of_the_first_form_with_no_version_is_not_trusted(self) -> None:
+        made = self.plan()
+        self.stopped_after_the_first_picture(made)
+        path = self.project / "keepcool" / "generated" / made["id"] / "state.json"
+        formats.write(path, "run", {**formats.read(path, "run"), "honours": [self.fake.address]})  # as the first form of the note was written
+        self.fake.own_ids = True  # an older ComfyUI, of a version that the note does not say
+        self.held_while_sending(made)()
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+
+    def test_a_note_is_not_trusted_when_the_version_of_the_server_cannot_be_read(self) -> None:
+        made = self.plan()
+        self.stopped_after_the_first_picture(made)
+        self.fake.own_ids = True
+        self.fake.override["/system_stats"] = (500, b"{}")  # an older ComfyUI at the same address, whose version cannot be had
+        self.held_while_sending(made)()
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+
+    def test_a_stop_takes_out_the_job_of_an_older_server_put_at_the_address_of_one_that_kept_the_numbers(self) -> None:
+        made = self.plan()
+        self.stopped_after_the_first_picture(made)
+        self.fake.own_ids, self.fake.comfyui_version = True, "0.3.10"  # an older ComfyUI at the same address
+        real = Comfy.submit
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] != "red-potion-2":
+                return real(client, *args, **options)  # type: ignore[arg-type]
+            self.fake.delay = 60  # it runs until it is stopped
+            real(client, *args, **options)  # type: ignore[arg-type]
+            raise KeyboardInterrupt  # the server has the job under an id of its own, and the answer is not read yet
+
+        with mock.patch.object(Comfy, "submit", submit):
+            second = self.run_it(made)
+        self.assertIn("taken out of the queue", second["why"])
+        self.assertTrue(not self.fake.heap and not self.fake.running, "a job of ours was left in the queue")
+        self.fake.delay = 0
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+
+    def test_what_a_run_before_learnt_of_a_server_is_not_trusted_when_its_version_is_another(self) -> None:
+        made = self.plan()
+        self.stopped_after_the_first_picture(made)
+        self.fake.own_ids, self.fake.comfyui_version = True, "0.3.10"  # an older ComfyUI at the same address
+        self.held_while_sending(made)()  # the job gets there after the look, under an id of its own, and ends
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fake.made("red-potion-2"), 1)
+
+    def test_a_server_that_stops_keeping_the_numbers_is_forgotten(self) -> None:
+        made = self.plan()
+
+        def say(line: str) -> None:
+            self.said.append(line)
+            if "1 of 4 made" in line:
+                self.fake.own_ids = True  # changed for an older ComfyUI between two jobs
+
+        result = self.run_it(made, say=say)
+        self.assertEqual((result["stopped"], result["made"]), (False, 4))
+        self.assertEqual(self.state(made)["honours"], {})
 
     def test_a_stop_between_two_pictures_leaves_nothing_in_the_queue_and_goes_on(self) -> None:
         made = self.plan()

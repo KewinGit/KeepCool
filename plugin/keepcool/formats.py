@@ -1942,6 +1942,13 @@ def run_problem(document: dict) -> "str | None":
     for position, entry in enumerate(document.get("sent", [])):
         if type(entry.get("pass")) is not int or entry["pass"] < 1 or not _has_text(entry.get("item")) or not isinstance(entry.get("job"), str) or not isinstance(entry.get("out", ""), str) or not isinstance(entry.get("server", ""), str) or entry.get("cut", True) is not True:
             problems.append(f'"sent"[{position}] must say the "pass" (a whole number from 1), the "item" and the "job" that was sent (texts), and may say in "out" (a text) why it surely made nothing, in "server" (a text) which server of the list it was sent to, and with "cut" (true) that a stop came while it was being sent')
+    honours = document.get("honours", {})
+    if isinstance(honours, dict):  # each server and the version of ComfyUI it had then
+        wrong = not all(_has_text(one) for one in [*honours, *honours.values()])
+    else:  # the first form, a list of the servers alone: it is read, and not trusted without a version
+        wrong = not all(_has_text(one) for one in honours) or len(set(honours)) != len(honours)
+    if wrong:
+        problems.append('field "honours" must give, for each server that kept the number of a job that was sent to it (by its name in the list, or by its address), the version of ComfyUI it had then (texts)')
     return "; ".join(problems) or None
 
 
@@ -2583,8 +2590,10 @@ KINDS: dict[str, Kind] = {
         ),
         # keepcool/generated/<plan id>/state.json in the project, outside git: how far the drawing of a plan got, pass by pass, so that a run
         # that was stopped goes on from there. "runner" is the process that is drawing now, if one is, and "sent" every job that was ever sent for
-        # the plan, which is what a yes is counted by: an entry is written before the job is sent and is never taken away.
-        Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object", "sent": "array"}, object_lists=("passes", "sent"), check=run_problem),
+        # the plan, which is what a yes is counted by: an entry is written before the job is sent and is never taken away. "honours" gives the servers
+        # that answered a sending with the number that was sent, which an older ComfyUI does not do (by their name in the list, or by the address),
+        # each with the version of ComfyUI it had then; a list of the servers alone is the first form of it.
+        Kind("run", 1, required={"plan": "string", "client": "string", "passes": "array"}, optional={"runner": "object", "sent": "array", "honours": "array or object"}, object_lists=("passes", "sent"), check=run_problem),
         # keepcool-env.json inside the separate environment of the pixel art chain (<.keepcool>/env): what was installed there and when.
         Kind(
             "pixelenv",

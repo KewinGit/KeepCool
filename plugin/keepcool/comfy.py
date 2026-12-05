@@ -45,6 +45,16 @@ MAX_SOUND = 256 * 1024 * 1024  # ten minutes of stereo FLAC at 48 kHz are about 
 MAX_UPLOAD = 64 * 1024 * 1024
 MAX_WORKFLOW = 8 * 1024 * 1024
 
+#: How many of the newest entries of the history finished() reads. It looks for a job that this client sent a moment before, or that a run that was
+#: stopped was sending: only the jobs that other clients ran after it can be newer, and fifty of them is a long use of the server between a stop and the
+#: next run; a job pushed further back is not found. The whole history is not read: a server that is also used from its own page keeps hundreds of
+#: entries, each with its workflow, which can be more than MAX_ANSWER, and an answer over that is an error. Fifty entries with workflows of 200 KB are
+#: about 10 MiB. A server that does not know max_items gives the whole history.
+RECENT_HISTORY = 50
+#: How many of the newest entries are asked instead when they are longer than what is read of one answer (the graph that the page of ComfyUI keeps
+#: with each job it sends can make an entry large).
+SMALLER_PAGES = (10, 1)
+
 #: The most entries read of a queue or of a list of choices; a server with more is not one to trust.
 MAX_ENTRIES = 100_000
 
@@ -85,6 +95,10 @@ class ComfyError(Exception):
 
 class Unreachable(ComfyError):
     """Nobody answers at the address, or the connection keeps failing."""
+
+
+class TooLarge(ComfyError):
+    """An answer is longer than what is read of one: a history with many large entries, say, or not ComfyUI."""
 
 
 class NotSent(Unreachable):
@@ -339,7 +353,7 @@ class Comfy:
                 raise ComfyError(f"The server at {self.address} answered {path} with a redirect. ComfyUI does not do that; something else may be listening on this port.")
             length = response.getheader("Content-Length")
             if length is not None and length.isdecimal() and int(length) > limit:
-                raise ComfyError(f"The server at {self.address} announced an answer of {int(length)} bytes to {path}, more than the {limit} that are read. It may not be ComfyUI.")
+                raise TooLarge(f"The server at {self.address} announced an answer of {int(length)} bytes to {path}, more than the {limit} that are read. It may not be ComfyUI.")
             deadline = time.monotonic() + self.request_s * _WHOLE_ANSWER_TIMES
             chunks, size = [], 0
             while True:
@@ -349,7 +363,7 @@ class Comfy:
                 chunks.append(chunk)
                 size += len(chunk)
                 if size > limit:
-                    raise ComfyError(f"The server at {self.address} gave more than {limit} bytes for {path}. It may not be ComfyUI.")
+                    raise TooLarge(f"The server at {self.address} gave more than {limit} bytes for {path}. It may not be ComfyUI.")
                 if time.monotonic() > deadline:
                     raise _Dropped("the answer is coming too slowly")
             return response.status, b"".join(chunks)
@@ -518,9 +532,23 @@ class Comfy:
                 time.sleep(self.poll_s)
 
     def finished(self, round: str, item: str) -> "list[str]":
-        """The ids of the jobs in the whole history of the server that were sent by this client for this round and item: for a server that does not honour the id that was sent, which has its own for a job that already ended. ComfyError if the history cannot be read."""
+        """The ids of the jobs among the newest RECENT_HISTORY entries of the history of the server that were sent by this client for this round and item, every
+        one of them: for a server that does not honour the id that was sent, which has its own for a job that already ended. Fewer entries are asked when they
+        are longer than what is read of one answer (SMALLER_PAGES). ComfyError if they cannot be read; TooLarge if even one entry is longer than that.
+        """
+        last: "TooLarge | None" = None
+        for asked in (RECENT_HISTORY, *SMALLER_PAGES):
+            try:
+                return self._mine(self._get(f"/history?max_items={asked}"), round, item)
+            except TooLarge as error:
+                last = error
+        assert last is not None
+        raise last
+
+    def _mine(self, page: dict, round: str, item: str) -> "list[str]":
+        """The ids of the jobs of a page of the history that were sent by this client for this round and item."""
         found = []
-        for job, entry in self._get("/history").items():
+        for job, entry in page.items():
             prompt = entry.get("prompt") if isinstance(entry, dict) else None
             extra = prompt[3] if isinstance(prompt, list) and len(prompt) > 3 and isinstance(prompt[3], dict) else {}
             mine = extra.get("keepcool") if isinstance(extra.get("keepcool"), dict) else {}

@@ -1122,8 +1122,70 @@ class TestAvailable(WithFake):
                 self.comfy.available("X", "a")
 
 
+class TestFinished(WithFake):
+    def test_only_the_newest_entries_of_the_history_are_read_so_that_a_long_history_does_not_stop_it(self) -> None:
+        # A server that is also used from its own page keeps hundreds of entries, each with its workflow: the whole history is more than one answer may be.
+        theirs = self.fake.enqueue(workflow("theirs"), client_id="somebody-else", extra={"notes": "x" * 4000})
+        self.until(lambda: theirs in self.fake.history)
+        with self.fake.lock:
+            for number in range(comfy.RECENT_HISTORY + 20):
+                self.fake.history[f"theirs-{number}"] = copy.deepcopy(self.fake.history[theirs])
+        mine = self.comfy.submit(workflow(), round="r1", project="p", item="i")
+        self.comfy.wait(mine)
+        size = len(json.dumps(self.fake.history[theirs]))
+        small = self.client(max_answer=(comfy.RECENT_HISTORY + 10) * size, client=self.comfy.client)  # the same client, which finished() looks for the jobs of
+        with self.assertRaises(ComfyError):
+            small._get("/history")  # the whole history is over what is read of one answer
+        self.assertEqual(small.finished("r1", "i"), [mine])
+        self.assertEqual(small.finished("r1", "other"), [])
+
+    def others_ran(self, count: int, size: int = 0) -> None:
+        """Jobs of another client that ended after those of this test, each with size bytes of a graph that came with it."""
+        with self.fake.lock:
+            for _ in range(count):
+                job = f"theirs-{len(self.fake.history)}"
+                self.fake.history[job] = {"prompt": [len(self.fake.history), job, {}, {"client_id": "somebody-else", "extra_pnginfo": {"workflow": "x" * size}}, []], "outputs": {}, "status": {"status_str": "success", "completed": True, "messages": []}}
+
+    def history_reads(self) -> int:
+        return sum(1 for method, path in self.fake.requests if (method, path) == ("GET", "/history"))
+
+    def test_every_job_of_the_item_among_the_newest_is_given_and_one_pushed_out_of_them_is_not(self) -> None:
+        first, second = self.run_job(), self.run_job(workflow(seed=2))
+        self.assertEqual(self.comfy.finished("r1", "i"), [first, second])  # an earlier one does not hide a later one
+        self.others_ran(comfy.RECENT_HISTORY - 1)
+        self.assertEqual(self.comfy.finished("r1", "i"), [second])
+        self.others_ran(1)
+        self.assertEqual(self.comfy.finished("r1", "i"), [])
+
+    def test_a_server_that_does_not_know_max_items_gives_its_whole_history_in_one_answer(self) -> None:
+        self.fake.whole_history = True
+        mine = self.run_job()
+        self.others_ran(comfy.RECENT_HISTORY * 2)
+        before = self.history_reads()
+        self.assertEqual(self.comfy.finished("r1", "i"), [mine])
+        self.assertEqual(self.history_reads() - before, 1)
+
+    def test_newest_entries_longer_than_an_answer_are_asked_again_fewer(self) -> None:
+        self.others_ran(comfy.RECENT_HISTORY, 20_000)
+        mine = self.run_job()
+        small = self.client(max_answer=15 * 20_000, client=self.comfy.client)  # ten entries fit, fifty do not
+        self.assertEqual(small.finished("r1", "i"), [mine])
+
+    def test_one_entry_longer_than_an_answer_is_too_large(self) -> None:
+        self.others_ran(1, 50_000)
+        small = self.client(max_answer=40_000, client=self.comfy.client)
+        with self.assertRaises(comfy.TooLarge):
+            small.finished("r1", "i")
+
+
 class TestTheFake(WithFake):
     """The fake has to keep the habits of the real server that the client relies on: these would fail if it stopped."""
+
+    def test_the_history_gives_its_newest_entries_when_max_items_is_asked(self) -> None:
+        jobs = [self.run_job(workflow(seed=seed)) for seed in (1, 2, 3)]
+        self.assertEqual(list(json.loads(raw(self.fake, "GET", "/history?max_items=2")[1])), jobs[1:])
+        self.assertEqual(list(json.loads(raw(self.fake, "GET", "/history?max_items=5")[1])), jobs)
+        self.assertEqual(json.loads(raw(self.fake, "GET", "/history?max_items=0")[1]), {})
 
     def test_the_real_order_of_the_messages_and_their_fields(self) -> None:
         job = self.run_job()

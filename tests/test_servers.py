@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -879,10 +880,13 @@ class Several(test_generate.Case):
         painter = generate._Painter.__new__(generate._Painter)
         painter.pool = servers.Pool(self.home, self.project, "potions", None, self.said.append)
         painter.client = painter.current = None
+        painter.state = {"passes": [], "sent": [{"pass": 1, "item": "x", "job": "j"}, {"pass": 1, "item": "y", "job": "k", "server": "a"}]}
         painter.use({"item": "x", "job": "j"})  # no server named: it was sent before the list, to the server of before, and not to whoever is first
         self.assertEqual(painter.current, "b")
         painter.use({"item": "x", "job": "j", "server": "a"})
         self.assertEqual((painter.current, painter.client.address), ("a", self.fakes["a"].address))
+        painter.use({"item": "y", "job": "k"})  # the item does not name its server, and the list of what was sent does: a stop came between the two
+        self.assertEqual(painter.current, "a")
         painter.use({"item": "y"})  # no job: nothing to look for, the server stays as it was
         self.assertEqual(painter.current, "a")
         with self.assertRaises(generate._Stopped) as caught:
@@ -894,8 +898,178 @@ class Several(test_generate.Case):
         painter = generate._Painter.__new__(generate._Painter)
         painter.pool = servers.Pool(self.home, self.project, "potions", None, self.said.append)
         painter.client = painter.current = None
+        painter.state = {"passes": [], "sent": [{"pass": 1, "item": "x", "job": "j"}]}
         with self.assertRaises(generate._Stopped):
             painter.use({"item": "x", "job": "j"})
+
+    def stopped_while_sending(self, made: dict) -> dict:
+        """A run stopped while the job of red-potion-2 was being sent, before a byte of it left: the entry of that job in the list of what was sent."""
+        real, held = Comfy.submit, []
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2" and not held:
+                held.append(options)
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            first = self.run_it(made)
+        self.assertEqual((first["stopped"], first["made"]), (True, 1))
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        return entry
+
+    def test_a_job_that_a_stopped_run_was_sending_to_a_server_that_is_off_at_the_next_run_goes_to_another(self) -> None:
+        a = self.add_server("a")
+        self.add_server("b")
+        made = self.plan()
+        entry = self.stopped_while_sending(made)
+        self.assertEqual((entry["server"], entry.get("cut")), ("a", True))
+        a.go_dark()  # off, and gone for this run: it cannot say whether the job got there, nor give it
+        a.answering = False  # type: ignore[attr-defined]
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.began, [])  # passed over as a server that stops answering during a run is, and not started to be asked
+        self.assertEqual(sorted(self.made_on("b")), ["blue-potion-1", "blue-potion-2", "red-potion-2"])
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2" and entry.get("server") == "a"]
+        self.assertNotIn("cut", entry)
+        self.assertIn("did not answer at the next run", entry["out"])
+        self.assertEqual(later["spent"], 5)  # the job that was being sent to a counts, as one sent to a server that went away does
+
+    def test_a_server_that_keeps_the_numbers_says_nothing_of_another_that_gives_its_own_ids(self) -> None:
+        b = self.add_server("b")
+        a = self.add_server("a")
+        a.own_ids = True  # an older ComfyUI
+        made = self.plan()
+        b.refuse = {"error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation", "details": "", "extra_info": {}}, "node_errors": {}}
+        real, held = Comfy.submit, []
+
+        def say(line: str) -> None:
+            self.said.append(line)
+            if line.startswith("red-potion-1 failed"):  # it is tried again by the next run, on b, before the item that was cut
+                b.refuse = None
+                self.busy_with_somebody_elses_job("b")  # so that red-potion-2 goes to a
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            if options["item"] == "red-potion-2" and not held:
+                held.append((client, args, options))
+                raise KeyboardInterrupt
+            return real(client, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(Comfy, "submit", submit):
+            first = self.run_it(made, say=say)
+        self.assertEqual((first["stopped"], first["made"]), (True, 0))
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        self.assertEqual((entry["server"], entry.get("cut")), ("a", True))
+        b.gate.set()  # the job of somebody else ends: b is free again
+        client, args, options = held[0]
+        real(client, *args, **options)  # type: ignore[arg-type]  # the job gets to a after the look, under an id of a's own, and ends there
+        deadline = time.monotonic() + 30
+        while (a.made("red-potion-2") < 1 or b.heap or b.running) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(a.made("red-potion-2"), 1)
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual((a.made("red-potion-2"), b.made("red-potion-2")), (1, 0))  # followed on a, and not drawn again on b
+        self.assertEqual(self.state(made)["honours"], {"b": "0.4.2"})
+
+    def test_a_job_that_a_stopped_run_was_sending_to_the_only_server_that_can_take_it_waits_for_that_server(self) -> None:
+        a = self.add_server("a")
+        made = self.plan()
+        self.stopped_while_sending(made)
+        a.go_dark()
+        a.answering = False  # type: ignore[attr-defined]
+        stopped = self.run_it(made)
+        self.assertTrue(stopped["stopped"], stopped)
+        self.assertIn("the server a does not answer", stopped["why"])
+        self.assertIn("servers start a", stopped["why"])
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        self.assertTrue(entry.get("cut"))  # looked for again by the next run
+        a.come_back()
+        a.answering = True  # type: ignore[attr-defined]
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(a.made("red-potion-2"), 1)
+
+    def test_a_stop_after_the_item_has_its_number_and_before_the_list_has_it_keeps_the_server_of_the_job(self) -> None:
+        self.add_server("a")
+        self.add_server("b")
+        made = self.plan()
+        real = generate._Painter.reserve
+
+        class Armed(list):
+            armed = True
+
+            def append(self, entry: dict) -> None:
+                if Armed.armed and entry.get("item") == "red-potion-2":
+                    Armed.armed = False
+                    raise KeyboardInterrupt  # the item has the number of its job, and the list does not yet
+                super().append(entry)
+
+        def reserve(painter: generate._Painter, each: dict) -> "str | None":
+            if each["item"] == "red-potion-2":
+                painter.state["sent"] = Armed(generate._sent(painter.state))
+            return real(painter, each)
+
+        with mock.patch.object(generate._Painter, "reserve", reserve):
+            first = self.run_it(made)
+        self.assertEqual((first["stopped"], first["made"]), (True, 1))
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        self.assertEqual((entry.get("server"), entry.get("cut")), ("a", True))
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fakes["a"].made("red-potion-2"), 1)
+
+    def test_a_job_that_a_killed_run_wrote_only_in_the_list_is_followed_on_the_server_that_the_list_names(self) -> None:
+        self.add_server("a")
+        self.add_server("b")
+        made = self.plan()
+        real_reserve, real_submit = generate._Painter.reserve, Comfy.submit
+
+        def reserve(painter: generate._Painter, each: dict) -> "str | None":
+            if each["item"] != "red-potion-2":
+                return real_reserve(painter, each)
+            number = str(uuid.uuid4())  # as a run of before wrote it: in the list first, and the item was to have it a moment later
+            generate._sent(painter.state).append({"pass": painter.one["number"], "item": each["item"], "job": number, "server": painter.current})
+            painter.save()
+            return number
+
+        def submit(client: Comfy, *args: object, **options: object) -> str:
+            answered = real_submit(client, *args, **options)  # type: ignore[arg-type]
+            if options["item"] == "red-potion-2":
+                raise KeyboardInterrupt  # and the run is killed outright: nothing is taken out, nothing more is written
+            return answered
+
+        with mock.patch.object(generate._Painter, "reserve", reserve), mock.patch.object(Comfy, "submit", submit), mock.patch.object(generate._Painter, "cancel", lambda painter: (0, 0)):
+            first = self.run_it(made)
+        self.assertEqual((first["stopped"], first["made"]), (True, 1))
+        self.assertNotIn("job", self.state(made)["passes"][0]["items"][1])
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fakes["a"].made("red-potion-2"), 1)  # followed where it was sent, and not sent again
+        self.assertEqual(later["spent"], 4)
+
+    def test_an_item_of_a_run_of_before_that_does_not_name_the_server_of_its_job_is_looked_for_where_the_list_says(self) -> None:
+        self.add_server("a")
+        self.add_server("b")
+        made = self.plan()
+        real = generate._Painter.reserve
+
+        def reserve(painter: generate._Painter, each: dict) -> "str | None":
+            number = real(painter, each)
+            if each["item"] == "red-potion-2":
+                for name in ("server", "version"):  # as a run of before left it, which wrote the server in the item a moment after the job
+                    each.pop(name, None)
+                raise KeyboardInterrupt
+            return number
+
+        with mock.patch.object(generate._Painter, "reserve", reserve):
+            first = self.run_it(made)
+        self.assertEqual((first["stopped"], first["made"]), (True, 1))
+        [entry] = [entry for entry in self.state(made)["sent"] if entry["item"] == "red-potion-2"]
+        self.assertEqual((entry["server"], entry.get("cut")), ("a", True))  # the stop looked for it on a, the server it was sent to, which never had it
+        later = self.run_it(made)
+        self.assertEqual((later["stopped"], later["made"], later["failed"]), (False, 4, []), later)
+        self.assertEqual(self.fakes["a"].made("red-potion-2"), 1)
 
     def test_the_server_that_a_run_of_before_the_list_started_is_stopped_by_the_run_that_goes_on_after_it(self) -> None:
         self.add_server("a")
@@ -1269,6 +1443,7 @@ class AServerThatWasTakenOut(unittest.TestCase):
     def test_the_run_that_cannot_find_it_says_what_to_do_and_never_names_none(self) -> None:
         painter = generate._Painter.__new__(generate._Painter)
         painter.pool = ORIGINAL_POOL(self.home, None, None, None, lambda text: None)
+        painter.state = {"passes": [], "sent": [{"pass": 1, "item": "x-1", "job": "j"}]}
         with self.assertRaises(generate._Stopped) as caught:
             painter.use({"item": "x-1", "job": "j"})
         self.assertNotIn("None", str(caught.exception))
@@ -1337,6 +1512,28 @@ class WhenTheTunnelIsLost(unittest.TestCase):
         with mock.patch.object(remote, "_kc", return_value={"running": False}):
             self.assertEqual(painter.fail_over({"item": "hero", "job": "j1"}, {}, Exception("gone")), "moved")
         self.assertEqual(gave_up, ["hero"])
+
+    def test_a_job_that_a_stopped_run_was_sending_counts_as_sent_when_the_tunnel_cannot_be_had(self) -> None:
+        painter, gave_up = self.painter()
+        with mock.patch.object(remote, "_kc", return_value={"running": True}), mock.patch.object(remote, "_open_tunnel", side_effect=remote.RemoteError("port taken")):
+            with self.assertRaises(generate._Stopped) as caught:
+                painter.fail_over({"item": "hero"}, {}, Exception("tunnel lost"), sent=True)
+        self.assertEqual((gave_up, painter.current, painter.pool.down), ([], "far", []))  # type: ignore[attr-defined]
+        self.assertIn("may be running or done", str(caught.exception))
+
+    def test_the_next_run_keeps_an_item_whose_cut_job_may_be_over_there_when_the_tunnel_cannot_be_had(self) -> None:
+        painter, gave_up = self.painter()
+        entry = {"pass": 1, "item": "hero", "job": "j1", "server": "far", "out": "it never got to the server: the run was stopped while it was being sent", "cut": True}
+        painter.state, painter.one, painter.jobs = {"passes": [], "sent": [entry]}, {"number": 1}, {"hero": {}}
+        painter.use = lambda each: None  # type: ignore[method-assign]
+        painter.client = mock.Mock(address="http://127.0.0.1:8189", has=mock.Mock(return_value=None))  # the tunnel is lost: nothing answers through it
+        painter.answers = lambda: False  # type: ignore[method-assign]
+        with mock.patch.object(remote, "_kc", return_value={"running": True}), mock.patch.object(remote, "_open_tunnel", side_effect=remote.RemoteError("port taken")):
+            with self.assertRaises(generate._Stopped) as caught:
+                painter.late({"item": "hero", "state": "waiting"})
+        self.assertEqual((gave_up, painter.current, painter.pool.down), ([], "far", []))  # type: ignore[attr-defined]
+        self.assertTrue(entry["cut"])  # looked for again by the run after
+        self.assertIn("may be running or done", str(caught.exception))
 
     def test_an_item_that_nothing_was_sent_for_goes_to_the_next_server_even_if_the_tunnel_cannot_be_had(self) -> None:
         painter, gave_up = self.painter()

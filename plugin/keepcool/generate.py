@@ -54,9 +54,12 @@ that one and beside it otherwise; a plan that is done sends nothing for that, an
 it can be had. If it cannot be had, "to_go_on" says what helps: the same command again, which only looks, and then a new plan.
 Ctrl-C and SIGTERM cancel the jobs of ours that are waiting or running and keep what is there, and the result says how to go on (the wait to see a job stop is limited to a few seconds).
 A job that was being sent when the stop came is looked for once, after the time a request that the server is still working on needs to be queued (and under another
-number, for a server that gives its own): if the server has it, it is taken out as the others are; if it surely has not, it is out, marked "cut" in the list of what was
-sent, and the next run looks for that number once more before it sends the item again, should the request have got there after the look; if the server cannot say, it
-stays as sent, and the next run looks for it first.
+number, for a server that gives its own): if the server has it, it is taken out as the others are; if the server cannot say, it stays as sent, and the next run looks
+for it first; if it surely has not, it is out, marked "cut" in the list of what was sent, and the next run looks for it once more, the same way, before it sends the item
+again, should the request have got there after the look. With a list of servers, a server that does not answer at all then is passed over as one that stops answering
+during a run is: the job cannot be had from it, and the item goes to another server of the list. A server that has not shown that it keeps the numbers that
+KeepCool gives (an older ComfyUI gives jobs numbers of its own) is looked through only among its newest entries: a cut job that got there and was pushed out of
+them by other jobs is drawn a second time, and the run says so.
 An answer of 4xx to the sending of a job means that it was not accepted: it is out, that picture fails with the true status, and a later run may send it again within the "at_most". After an answer of 5xx the server is asked once whether it
 has the job (queue and history): if it does, it is followed; if it surely has not, the job counts as not accepted; if that could not be read, the run stops with the true status, the picture is not had, and nothing more is sent in that run.
 A server that this run started is never stopped while a picture of its pass is not had, whatever was asked, because ComfyUI forgets its jobs when it stops. When no server could be asked for what is not had (it is not running, or the tunnel is closed),
@@ -727,7 +730,7 @@ def _sent(state: dict) -> "list[dict]":
             if old and type(tried) is int:
                 sent += [{"pass": one["number"], "item": each["item"], "job": "", "out": "it was counted from a state that did not list its jobs"} for _ in range(min(tried, 1000) - has_one)]
             if has_one and (one["number"], each["item"]) not in live:
-                sent.append({"pass": one["number"], "item": each["item"], "job": each.get("job", "")})
+                sent.append({"pass": one["number"], "item": each["item"], "job": each.get("job", ""), **({"server": each["server"]} if each.get("server") else {})})
     return sent
 
 
@@ -815,8 +818,10 @@ class _Painter:
         self.workflows: "dict[str, dict]" = {}
         self.at_most = at_most  # the most jobs that may ever be sent for the plan: with none given, none
         self.version: "str | None" = None
-        self.honoured = False  # whether the server answered a sending of this run under the number that was sent: an older one does not, and its own number for a job is not known to a run that lost the answer
         self.locked = False  # reserve holds the lock of the state file
+        self.kept: "dict[str, bool]" = {}  # whether each server answered a sending of this run with the number that was sent (see honours)
+        self.unread: "comfy.ComfyError | None" = None  # why the history of the server could not be looked through, the last time it could not (under_another_number)
+        self.warned = False  # whether this run said that a cut job could only be looked for among the newest entries of the server (late)
         self.ended: "str | None" = None  # how the history says that a job ended badly, after ended_badly
         self.cut: "dict | None" = None  # the item whose job was being sent when a stop came (send): cancel() looks whether the server got it
 
@@ -874,12 +879,12 @@ class _Painter:
     def make(self, each: dict) -> None:
         """Draws the picture of an item, or looks for the job that was sent for it. An item that has a job is never sent again, unless it is sure that the job made nothing (out)."""
         job = self.jobs[each["item"]]
-        self.use(each)
-        if not each.get("job") and (live := _live(_sent(self.state), self.one, each)) is not None:  # the list of what was sent knows better than the item: that job is looked for
-            each.update(state="queued", job=live["job"] or "unknown")
+        if not each.get("job") and (live := _live(_sent(self.state), self.one, each)) is not None:  # the list of what was sent knows better than the item: that job is looked for, on the server the list names
+            each.update(state="queued", job=live["job"] or "unknown", **({"server": live["server"]} if live.get("server") else {}))
             self.save()
         elif not each.get("job"):
             self.late(each)
+        self.use(each)
         resumed = bool(each.get("job"))
         looks, dropped = 0, False
         while True:
@@ -949,10 +954,15 @@ class _Painter:
                 return
 
     def use(self, each: dict) -> None:
-        """With a list of servers, makes the server that has the job of an item the one that is asked about it: the one it was sent to, or the first of the list for a job of before the list."""
+        """With a list of servers, makes the server that has the job of an item the one that is asked about it: the one it was sent to, or the first of the list for a job of before the list.
+
+        The server it was sent to is the one the item names, or else the one that the list of what was sent names for that job: a run of before wrote the job in the
+        item a moment before its server, and a stop between the two left an item that does not name it.
+        """
         if self.pool is None or not each.get("job"):
             return
-        name = each.get("server") or self.pool.before_name()  # a job with no server was sent before the list, to the server that the config named then, whatever the order is now
+        name = each.get("server") or next((entry["server"] for entry in _sent(self.state) if entry["job"] == each["job"] and entry.get("server")), None)
+        name = name or self.pool.before_name()  # a job with no server was sent before the list, to the server that the config named then, whatever the order is now
         client = self.pool.client_of(name)
         if client is None:
             if name is None:
@@ -987,12 +997,13 @@ class _Painter:
             raise _Stopped(str(error)) from None
         return True
 
-    def reopen_tunnel(self, each: dict) -> bool:
+    def reopen_tunnel(self, each: dict, sent: bool = False) -> bool:
         """Only the tunnel to a server on another machine failed, and its server goes on: asks the other machine over ssh whether ComfyUI runs there, and if it does opens the tunnel again (a few times in a run).
 
         True: the tunnel is open again, and a job that was sent there is waited for. False: the server is not on another machine, the other machine says that ComfyUI does not run there (or cannot be asked), or ComfyUI runs there
         but the tunnel cannot be had and nothing was sent for the item: the server is passed over. _Stopped: ComfyUI runs there but the tunnel cannot be had again (or was lost too often) and a job was sent for the item:
-        it may be running or done, so it is never given up or sent again.
+        it may be running or done, so it is never given up or sent again. sent: a job may have been sent there for the item although the item has no number now (the one
+        that a stopped run was sending, see late), which counts as one that was sent.
         """
         one = self.pool.find(self.current) if self.pool is not None else None
         if one is None or one.remote is None:
@@ -1015,18 +1026,18 @@ class _Painter:
             if self.answers():
                 return True
             why = "it is open but ComfyUI does not answer through it"
-        if not each.get("job"):  # nothing was sent for it: it can go to another server
+        if not (each.get("job") or sent):  # nothing was sent for it: it can go to another server
             return False
         self.save()
         raise _Stopped(f"the tunnel to the server {one.name} is lost and {why}, but the other machine says that ComfyUI goes on running there, so the job of {each['item']} may be running or done: it is kept, and nothing is sent again for it. Run the same command again once the tunnel can be had (python kc.py servers start {one.name} opens it): it looks for that job first.")
 
-    def fail_over(self, each: dict, job: dict, why: Exception) -> "str | None":
+    def fail_over(self, each: dict, job: dict, why: Exception, sent: bool = False) -> "str | None":
         """The server of the job does not answer. "again" if only its tunnel failed and is open again: go on as before. "moved" if another server of the list can take the job:
         the job that was sent there (it cannot be had from a server that is gone) is given up, with the reason, and is sent again, with the same seed and workflow, to that one.
-        None if there is none: the run stops, and the job is looked for again at the next run."""
+        None if there is none: the run stops, and the job is looked for again at the next run. sent: as for reopen_tunnel."""
         if self.pool is None or self.current is None:
             return None
-        if self.reopen_tunnel(each):
+        if self.reopen_tunnel(each, sent):
             return "again"
         name = self.current
         self.pool.mark_down(name, f"it stopped answering during this run ({str(why)[:200]})")
@@ -1175,21 +1186,31 @@ class _Painter:
         if not done["free"]:
             raise _Stopped(f"the graphics card stayed busy for {done['waited_s']:g} seconds: {done['why']}")
 
-    def adopt(self, each: dict) -> bool:
-        """Takes the job that the server has in its queue for this item, under a number that the state does not know: sent by a run that was killed, or kept by a server that gives its own numbers. True if there is one."""
+    def adopt(self, each: dict, cut: "dict | None" = None) -> bool:
+        """Takes the job that the server has in its queue for this item, under a number that the state does not know: sent by a run that was killed, or kept by a server that gives its own numbers. True if there is one.
+
+        cut: the entry of the job that a stopped run was sending (see late), whose place a job that is found takes.
+        """
         sent = _sent(self.state)
         known = {entry["job"] for entry in sent}
         for there in (*(queue := self.client.queue()).running, *queue.pending):
             if there.ours and there.round == self.round_name and there.item == each["item"] and there.id not in known:
-                live = _live(sent, self.one, each)
-                if live is None:
-                    sent.append({"pass": self.one["number"], "item": each["item"], "job": there.id})
-                else:
-                    live["job"] = there.id
-                each.update(state="queued", job=there.id)
-                self.save()
+                self.found(sent, each, there.id, cut)
                 return True
         return False
+
+    def found(self, sent: "list[dict]", each: dict, job: str, cut: "dict | None") -> None:
+        """Makes a job that the server has under a number that the state does not know the job of an item. It takes the place of the number in the list that may
+        still make the picture, or of the one that was cut (see late), so that the yes is counted once; with neither, it is written in the list."""
+        live = cut if cut is not None else _live(sent, self.one, each)
+        if live is None:
+            sent.append({"pass": self.one["number"], "item": each["item"], "job": job})
+        else:
+            live["job"] = job
+            for name in ("out", "cut"):
+                live.pop(name, None)
+        each.update(state="queued", job=job)
+        self.save()
 
     def reserve(self, each: dict) -> "str | None":
         """Writes in the state, before a job is sent, the number it will have and that it was sent. None if the yes does not cover one more job, and then the item is told so.
@@ -1210,11 +1231,10 @@ class _Painter:
                 if _live(sent, self.one, each) is not None:
                     raise GenerateError(f"a job was sent for {each['item']} already, and it may have made the picture: nothing was sent.")
                 number = str(uuid.uuid4())
-                # The item first: a stop between the two leaves an item with a number that the list does not have, which _sent and cancel() count as sent.
-                each.update(state="queued", job=number, submitted=time.time(), attempts=each.get("attempts", 0) + 1)
-                sent.append({"pass": self.one["number"], "item": each["item"], "job": number, **({"server": self.current} if self.pool is not None and self.current else {})})
-                if self.pool is not None and self.current:  # which server made the picture, and with which version of ComfyUI
-                    each.update(server=self.current, **({"version": self.versions[self.current]} if self.current in self.versions else {}))
+                on = {"server": self.current, **({"version": self.versions[self.current]} if self.current in self.versions else {})} if self.pool is not None and self.current else {}  # which server makes the picture, and with which version of ComfyUI
+                # The item first, with its server in the same step: a stop before the list has the number leaves an item with a number that the list does not have, which _sent and cancel() count as sent, on the server it names.
+                each.update(state="queued", job=number, submitted=time.time(), attempts=each.get("attempts", 0) + 1, **on)
+                sent.append({"pass": self.one["number"], "item": each["item"], "job": number, **({"server": self.current} if on else {})})
                 self.save()
                 return number
         except locks.Busy as error:
@@ -1248,21 +1268,61 @@ class _Painter:
             return False
         except comfy.ServerFault as fault:  # a 5xx answer may come after the job was queued: it is looked for once, and followed if it is there
             return self.after_a_fault(each, number, fault)
-        self.honoured = self.honoured or answered == number
+        name = self.server_name()
+        self.kept[name] = answered == number
+        notes = self.state.get("honours")
+        notes = notes if isinstance(notes, dict) else {}  # a list, of a state of before, names servers with no version: it is not trusted, and is written again as an object
+        version = self.versions.get(name) if self.pool is not None else self.version
+        noted = {**notes, name: version} if answered == number and version else {one: then for one, then in notes.items() if one != name}
+        changed = noted != self.state.get("honours", {})
+        if changed:  # remembered, with the version of ComfyUI, for the runs after this one, which look for a job that a stopped run was sending (late)
+            self.state["honours"] = noted
         if answered != number and (live := _live(_sent(self.state), self.one, each)) is not None:
             live["job"] = each["job"] = answered
+            changed = True
+        if changed:
             self.save()
         return True
+
+    def server_name(self) -> str:
+        """The server of self.client, as the state names it: by its name in the list, or by its address on a machine with no list."""
+        return self.current if self.pool is not None and self.current else self.client.address
+
+    def honours(self, remembered: bool = False) -> bool:
+        """Whether the server of self.client keeps the number of a job that is sent to it, as its answers in this run showed.
+
+        An older ComfyUI gives a job an id of its own, which a run that lost the answer does not know: there a job is also looked for by its round and item
+        (under_another_number). The servers of a list are told apart: one that keeps the number says nothing of the others. remembered: when this run has no
+        answer of it, what the state remembers of the runs before counts too, but only if the server has the same version of ComfyUI now: another server may
+        be at the same address since (a server on this machine and the tunnel to one on another machine can have the same one) or under the same name.
+        """
+        name = self.server_name()
+        if name in self.kept:
+            return self.kept[name]
+        notes = self.state.get("honours")
+        then = notes.get(name) if remembered and isinstance(notes, dict) else None
+        return then is not None and then == self.version_now()
+
+    def version_now(self) -> "str | None":
+        """The version of ComfyUI of the server of self.client, as this run read it, or as it says now; None if it cannot be had."""
+        known = self.versions.get(self.current) if self.pool is not None and self.current else self.version
+        if known is None:
+            with contextlib.suppress(comfy.ComfyError):
+                known = self.client.version().version
+        return known
 
     def after_a_fault(self, each: dict, number: str, fault: "comfy.ServerFault") -> bool:
         """The server answered the sending with an error that does not say whether the job was queued: the queue and the history are looked at once.
 
         True if the job is there (it is followed). If both could be read and it is in neither, it was not accepted: it is out and that picture fails, the run goes on.
         If they could not be read, nobody can tell: the picture stays as not had, with its number, and the run stops with the true status, sending nothing more.
+        If the server says that it does not have the number and only its history cannot be read (too long, say), the picture fails as not accepted, and the
+        job is marked cut: a later run asks for that number once more before it sends the picture again (late).
         """
+        self.unread = None
         there = self.client.has(number)
-        if there is False and not self.honoured:
-            there = self.under_another_number(each)
+        if there is False and not self.honours():
+            there = self.under_another_number(each, unread=False)
         if there:
             self.say(f"{each['item']}: ComfyUI answered the sending with status {fault.status}, but it has the job: it is followed, not sent again")
             return True
@@ -1270,27 +1330,44 @@ class _Painter:
             why = f"{fault} The queue and the history of the server could not be read afterwards, so nobody can tell whether the job of {each['item']} was queued. Nothing was sent again for it, and nothing more is sent in this run: run the same command again, which looks for it first."
             self.not_had(each, why)
             raise _Stopped(why)
+        if self.unread is not None:
+            why = f"{fault} The server does not have the job under its number, and its history could not be read ({str(self.unread)[:150]}): a later run looks for it once more before it sends it again."
+            self.out(each, why, cut=True)
+            self.fail(each, why)
+            return False
         why = f"{fault} The job is in neither the queue nor the history of the server, so it was not accepted."
         self.out(each, why)
         self.fail(each, why)
         return False
 
-    def under_another_number(self, each: dict) -> "bool | None":
-        """For a server that may not honour the number of a job: whether it has a job of this item, waiting, running or ended, under a number that the state does not know; it is taken over. None if that could not be looked at."""
+    def under_another_number(self, each: dict, cut: "dict | None" = None, unread: "bool | None" = None) -> "bool | None":
+        """For a server that may not honour the number of a job: whether it has a job of this item, waiting, running or ended (among the newest entries of its
+        history, Comfy.finished), under a number that the state does not know; it is taken over. None if that could not be looked at (self.unread says why).
+
+        cut: the entry of the job that a stopped run was sending (see late), whose place a job that is found takes. unread: what is answered when the queue
+        could be read and the history could not, by a server that answers (self.unread says why): None, nobody can tell; False, for a caller that has the
+        server's word that the job is not under its number, and leaves the rest to the next run (cancel, after_a_fault).
+        """
         try:
-            if self.adopt(each):
+            if self.adopt(each, cut):
                 return True
-            sent = _sent(self.state)
-            known = {entry["job"] for entry in sent}
-            for job in self.client.finished(self.round_name, each["item"]):
-                if job not in known:
-                    if (live := _live(sent, self.one, each)) is not None:
-                        live["job"] = job
-                    each.update(state="queued", job=job)
-                    self.save()
-                    return True
-        except comfy.ComfyError:
+        except comfy.ComfyError as error:
+            self.unread = error
             return None
+        sent = _sent(self.state)
+        known = {entry["job"] for entry in sent}
+        try:
+            jobs = self.client.finished(self.round_name, each["item"])
+        except comfy.Unreachable as error:  # the server went away: nothing is said of the job
+            self.unread = error
+            return None
+        except comfy.ComfyError as error:
+            self.unread = error
+            return unread
+        for job in jobs:  # every job of the item there: one that the state knows (an earlier one that failed) does not hide the one looked for
+            if job not in known:
+                self.found(sent, each, job, cut)
+                return True
         return False
 
     def free(self) -> None:
@@ -1422,23 +1499,68 @@ class _Painter:
         """Looks once more, before an item is sent again, for a job that a stopped run was sending for it and that the server did not have a moment later (cut).
 
         The server may have been still reading the request when cancel() looked, and queued the job afterwards: then it is the job of the item again and is
-        followed, and nothing is sent for it a second time. A job that is not there now never will be. _Stopped if the server cannot say, and nothing is sent.
+        followed, and nothing is sent for it a second time. A server that keeps the numbers that KeepCool gives has it under its number, or never will. One that
+        has not shown that it does (an older ComfyUI gives jobs numbers of its own) is asked for a job of the item under a number that the state does not know,
+        waiting, running or ended, among the newest entries of its history only: if it is not there, or they are too long to be read, the item is sent again
+        and the run says, once, that a job that got there and was pushed out of them by other jobs is drawn a second time.
+
+        With a list of servers, the server it was being sent to is asked. One that does not answer at all is passed over as one that stops answering during a run
+        is (fail_over): the job cannot be had from it, so it stays out and the item goes to another server of the list. _Stopped if the server cannot say, or if it
+        does not answer and no other server can take the item now: nothing is sent, and the next run looks again.
         """
         for entry in _sent(self.state):
             if entry["pass"] != self.one["number"] or entry["item"] != each["item"] or not entry.get("cut"):
                 continue
-            client = self.client if self.pool is None else self.pool.client_of(entry.get("server") or self.pool.before_name())
-            there = client.has(entry["job"]) if client is not None else None
+            self.use({"item": each["item"], "job": entry["job"], **({"server": entry["server"]} if entry.get("server") else {})})
+            name, how, passed, searched = self.current, None, False, False
+            self.unread = None
+            while True:
+                there = self.client.has(entry["job"])
+                searched = there is False and not self.honours(remembered=True)
+                if searched:  # the job may have got there after the look, under a number of the server's own
+                    there = self.under_another_number(each, entry)
+                    if there is None and isinstance(self.unread, comfy.TooLarge):  # its newest entries are too long to be read: as if it were not among them
+                        there = False
+                if there is not None or self.pool is None or self.answers():
+                    break
+                passed = True
+                how = self.fail_over(each, self.jobs[each["item"]], comfy.Unreachable(f"it did not answer when it was asked for the job of {each['item']} that a stopped run was sending to it"), sent=True)
+                if how != "again":  # again: only the tunnel to it had failed, and it is open again
+                    break
+            if how == "moved":
+                entry["out"] = f"a run was stopped while it was being sent to the server {name}, which did not answer at the next run, so it was sent again, with the same seed and workflow, to {self.current}"[:300]
+                del entry["cut"]
+                self.save()
+                return
+            if there is None and passed and how is None:
+                raise _Stopped(f"the server {name} does not answer, so it cannot say whether the job of {each['item']}, which a run that was stopped was sending to it, got there after all, and no other server of the list can take that item now. Nothing was sent for it, so as not to draw it twice for one yes: run the same command again once {name} answers (python kc.py servers start {name} starts it) or another server can take it: it looks for that job first.")
             if there is None:
-                raise _Stopped(f"the server cannot say whether the job of {each['item']}, which a run that was stopped was sending, got there after all. Nothing was sent for it, so as not to draw it twice for one yes: run the same command again.")
-            del entry["cut"]
+                raise _Stopped(f"the server cannot say whether the job of {each['item']}, which a run that was stopped was sending, got there after all{': ' + str(self.unread) if self.unread else '.'} Nothing was sent for it, so as not to draw it twice for one yes: run the same command again.")
+            entry.pop("cut", None)  # under_another_number() took it off already if the job was found there
+            if there is False and searched:
+                self.not_found_late(each, entry)
             if there:
-                del entry["out"]
+                entry.pop("out", None)
                 each.update(state="queued", job=entry["job"], **({"server": entry["server"]} if entry.get("server") else {}))
                 self.say(f"{each['item']}: the job that a stopped run was sending got to the server after all: it is followed, not sent again")
                 self.use(each)
             self.save()
             return
+
+    def not_found_late(self, each: dict, entry: dict) -> None:
+        """A job that a stopped run was sending is not among the newest entries of a server that has not shown that it keeps the numbers KeepCool gives, or
+        they are too long to be read: the item is sent again, within the yes. The entry of the job says why it may be drawn a second time, and the run says
+        it once."""
+        too_long = isinstance(self.unread, comfy.TooLarge)
+        among = f"among the newest {comfy.RECENT_HISTORY} entries of the server" + (", which are too long to be read" if too_long else "")
+        entry["out"] = f"a run was stopped while it was being sent, and it could only be looked for {among}, as the server has not shown that it keeps the numbers that KeepCool gives: if it got there all the same, it is drawn a second time"[:300]
+        if not self.warned:
+            self.warned = True
+            self.say(
+                f"{each['item']}: the job that a stopped run was sending is not on the server under its number, and the server has not shown that it keeps the numbers that KeepCool gives "
+                f"(an older ComfyUI gives jobs numbers of its own), so it could only be looked for {among}, and {'they could not be read' if too_long else 'it is not there'}. It is sent again: if it had got there, "
+                f"the picture is drawn a second time. An up-to-date ComfyUI keeps the numbers, and then this does not happen."
+            )
 
     def cancel(self) -> "tuple[int, int]":
         """Takes our jobs that are waiting or running out of the server, and puts their items back to waiting: how many, and how many others were sent and may be made all the same. One of those stays queued: it is looked for, and collected, when the run goes on.
@@ -1447,8 +1569,9 @@ class _Painter:
         request left. It is looked for as after an answer of 5xx (after_a_fault): once the time a request that the server is still working on needs to be queued has
         passed (has()), and under another number for a server that has not shown that it keeps the number that is sent. Found, it is taken out like the others. Surely
         not there, it never got there: the item is put back to waiting, and the next run sends it within the same yes (after one more look, see late). Left queued, it
-        would be found nowhere by the next run and told as not had, as if the server had forgotten it, and that picture would need a new yes. If the server cannot be
-        asked, it stays as sent, and nothing more is asked of it: a server that does not answer would keep the stop waiting for each question.
+        would be found nowhere by the next run and told as not had, as if the server had forgotten it, and that picture would need a new yes. If the server says
+        that it does not have the number and only its history cannot be read (too long, say), it counts as not there now, and the next run decides (late). If
+        the server cannot be asked, it stays as sent, and nothing more is asked of it: a server that does not answer would keep the stop waiting for each question.
         """
         taken = left = 0
         cut = self.cut
@@ -1465,14 +1588,16 @@ class _Painter:
                 continue
             if each is cut:
                 self.say(f"{each['item']}: the run was stopped while its job was being sent: looking whether ComfyUI got it")
+                self.unread = None
                 there = self.client.has(each["job"])
-                if there is False and not self.honoured:
-                    there = self.under_another_number(each)
+                if there is False and not self.honours():
+                    there = self.under_another_number(each, unread=False)
                 if there is None:
                     left += 1
                     continue
                 if there is False:
-                    self.out(each, "it never got to the server: the run was stopped while it was being sent", cut=True)
+                    unread = f"it was not on the server under its number a moment after the stop, and its history could not be read ({str(self.unread)[:150]}): the next run looks for it once more"
+                    self.out(each, "it never got to the server: the run was stopped while it was being sent" if self.unread is None else unread, cut=True)
                     continue
             if self.is_ours(each):
                 with contextlib.suppress(comfy.ComfyError):
