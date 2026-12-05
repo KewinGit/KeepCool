@@ -64,9 +64,11 @@ export function soundDetails(words, item, marks) {
   const voice = sound.voice || {};  // who speaks and what is said, so that the pitch is read against the voice that was asked for
   const asked = voice.description ? h('p', { class: 'mut small voice' }, `${words.voiceAsked}: ${voice.description}`) : '';
   const shown = (marks || []).map((mark) => h('div', { class: 'mk' }, icon('warn'), h('div', {}, h('span', { class: 'mkt' }, mark.text), mark.measures && markNumbers(mark.measures) ? h('span', { class: 'mkm' }, markNumbers(mark.measures)) : '')));
+  const same = item.origin && item.origin.identical === true ? h('p', { class: 'same', role: 'note' }, words.identicalSound) : '';  // a redo that made the very file it replaced: said, never hidden
   return h('div', { class: 'sinfo', 'data-id': item.id },
     asked,
     chips.length ? h('div', { class: 'mchips' }, chips) : '',
+    same,
     said ? h('p', { class: 'slevel' + (item.listening ? '' : ' own') }, said) : '',
     shown.length ? h('div', { class: 'marks', role: 'group', 'aria-label': words.soundChecks }, shown) : '');
 }

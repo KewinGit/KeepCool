@@ -771,6 +771,11 @@ The origin of each sound says the command (its name and its line as it was), the
 (a new seed, or words added to the prompt). A redo is refused if the line of the command, or the recipe, changed since the sound was made: make a new plan.
 A sound made by a command is not drawn again beside an approved one when something changes (there are no model files to compare).
 
+The plan estimates the time of a command as it does for a workflow: the median of the seconds that the sounds of the same command line and the same duration took in the earlier rounds of the family
+(the origin of each sound keeps them, in "seconds"). With no earlier round of that kind the time is unknown, and the plan says so; a round made before the seconds were kept gives no sample.
+A redo whose new file is byte for byte (SHA-256) the file that it replaces is not refused, only said: the result of `generate redo` has "identical", {item id: a sentence}, which says that whatever makes the file
+probably does not use the seed (or the words) that was changed, the origin of the item in the new round says "identical": true, and the page shows a note next to the sound. The field is absent when nothing is identical.
+
 ## Designing a voice
 
 KeepCool does not make voices and never makes one speak: no voice model comes with it, and none is run by it. A project that wants a voice for a character has a

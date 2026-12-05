@@ -42,6 +42,7 @@ class SoundCase(Case):
     earlier: "dict | None" = None
     before = False  # the first door is a correction of an earlier sound
     picture = False  # and the round has a picture too
+    identical = False  # the first door is a redone sound whose file is the one it replaced
 
     def list(self, art: Path, items: "list[dict]") -> None:
         kept = [item for item in items if item.get("file") == "red-flower-1.png"] if self.picture else []
@@ -51,7 +52,7 @@ class SoundCase(Case):
         sounds += [(f"door-{number}", "door", {"genre": "effect", **({"series": self.series} if self.series else {})}) for number in range(1, self.doors + 1)]
         for name, subject, sound in sounds:
             (art / f"{name}.wav").write_bytes(tone(1.2 if name == "theme" else 0.4))
-            items.append({"file": f"{name}.wav", "subject": subject, "sound": sound})
+            items.append({"file": f"{name}.wav", "subject": subject, "sound": sound, **({"origin": {"identical": True}} if self.identical and name == "door-1" else {})})
         super().list(art, items)
 
     def sounds(self) -> dict:
@@ -103,6 +104,15 @@ class SoundCase(Case):
 
 
 class Hearing(SoundCase):
+    def test_a_redone_sound_that_is_the_one_it_replaced_says_so_next_to_it_and_the_others_do_not(self) -> None:
+        self.identical = True
+        self.doCleanups()
+        self.setUp()
+        page = self.open()
+        self.assertIn("Identical to the one it replaces", page.locator('.tile[data-id="door-1"] .same').text_content())
+        self.assertEqual(page.locator('.tile[data-id="door-2"] .same').count(), 0)
+        self.assertEqual(page.locator(".same").count(), 1)
+
     def test_a_sound_is_played_from_its_copy_at_the_common_loudness_and_the_page_says_so(self) -> None:
         for name, size in SIZES:
             with self.subTest(name):

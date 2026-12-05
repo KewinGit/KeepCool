@@ -58,6 +58,8 @@ def provenance(**changes):
     (out / "provenance.json").write_text(json.dumps(document), encoding="utf-8")
 
 
+if mode == "flaky" and (Path(__file__).parent / "broken").exists():
+    mode = "fail"
 if mode == "fail":
     (out / "error.json").write_text(json.dumps({"error": "no wood left"}), encoding="utf-8")
     sys.exit(3)
@@ -117,9 +119,11 @@ elif mode == "two":
     sound(out / "b.wav", job["seed"])
 elif mode == "nothing":
     pass
+elif mode in ("no-seed", "flaky"):
+    sound(out / "door.wav", 3)  # the same sound whatever the seed
 else:
     sound(out / "door.wav", job["seed"])
-if mode in ("good", "folder", "two", "wrong-kind"):
+if mode in ("good", "folder", "two", "wrong-kind", "no-seed", "flaky"):
     provenance()
 elif mode == "partial":
     provenance(layers=[{"source": "a sound library", "file": "door.wav", "license": "CC0"}])
@@ -560,6 +564,63 @@ class Hardening(Case):
 
 
 class Redoing(Case):
+    def test_a_redo_whose_file_is_the_one_it_replaces_is_said_and_not_refused_and_one_that_changes_it_is_not(self) -> None:
+        self.approve()
+        self.with_modes(door="no-seed", wall="good")
+        made, result = self.made()
+        with mock.patch.object(generate.secrets, "randbelow", return_value=1):  # the fake sound depends on the seed only modulo 7: a random seed could land on the same sound
+            again = generate.redo(self.project, result["round"], {"door-5": "x", "wall-5": "x"}, new_seed=["door-5", "wall-5"], home=self.home, say=self.said.append)
+        self.assertFalse(again["stopped"], again)
+        self.assertEqual(list(again["identical"]), ["door-5"])
+        self.assertIn("does not use the seed", again["identical"]["door-5"])
+        self.assertTrue(any("byte for byte" in line for line in self.said))
+        items = {item["id"]: item for item in self.round(again["round"])["items"]}
+        self.assertIs(items["door-5"]["origin"]["identical"], True)
+        self.assertNotIn("identical", items["wall-5"]["origin"])
+
+    def test_the_same_redo_asked_again_says_it_again_and_words_that_change_nothing_are_said_as_words(self) -> None:
+        self.approve()
+        self.with_modes(door="no-seed")
+        made, result = self.made()
+        first = generate.redo(self.project, result["round"], {"door-5": "x"}, prompt={"door-5": "heavier"}, home=self.home, say=self.said.append)
+        self.assertIn("does not use the words", first["identical"]["door-5"])
+        again = generate.redo(self.project, result["round"], {"door-5": "x"}, prompt={"door-5": "heavier"}, home=self.home, say=self.said.append)
+        self.assertTrue(again.get("already_done"), again)
+        self.assertEqual(again["identical"], first["identical"])
+
+    def test_an_item_that_failed_in_this_pass_is_not_said_identical_for_an_earlier_one(self) -> None:
+        self.approve()
+        self.with_modes(door="flaky", wall="good")
+        made, result = self.made()
+        with mock.patch.object(generate.secrets, "randbelow", return_value=1):
+            first = generate.redo(self.project, result["round"], {"door-5": "x"}, new_seed=["door-5"], home=self.home, say=self.said.append)
+            self.assertEqual(list(first["identical"]), ["door-5"])
+            (self.project / "tools" / "broken").write_text("", encoding="utf-8")
+            self.said.clear()
+            second = generate.redo(self.project, first["round"], {"door-5": "y", "wall-5": "y"}, prompt={"door-5": "more", "wall-5": "more"}, home=self.home, say=self.said.append)
+        self.assertEqual([each["item"] for each in second["failed"]], ["door-5"])
+        self.assertNotIn("door-5", second.get("identical", {}))  # wall-5 with the same seed and other words is the same file, and is said
+        self.assertFalse(any(line.startswith("door-5 came out") for line in self.said))
+
+    def test_a_correction_changes_the_seed_and_the_words_and_says_both(self) -> None:
+        self.approve()
+        self.with_modes(door="no-seed")
+        made, result = self.made()
+        # the text of the sentence for a change of both, which correct() makes
+        from unittest import mock as _m
+
+        document = {"round": "r", "items": [{"id": "door-5", "origin": {"identical": True, "pass": 2}}]}
+        with _m.patch.object(rounds, "read", return_value=document):
+            told = generate._told_identical(self.project, {"round": "r", "pass": 2}, {"door-5": {"seed": {"from": 1, "to": 2}, "prompt": "x"}}, lambda text: None)
+        self.assertIn("although the seed and the words changed", told["identical"]["door-5"])
+
+    def test_a_redo_that_changes_the_sound_has_no_field_of_identical_items(self) -> None:
+        self.approve()
+        made, result = self.made()
+        with mock.patch.object(generate.secrets, "randbelow", return_value=1):  # the fake sound depends on the seed only modulo 7
+            again = generate.redo(self.project, result["round"], {"door-11": "too short"}, new_seed=["door-11"], home=self.home, say=self.said.append)
+        self.assertNotIn("identical", again)
+
     def test_a_round_is_done_again_the_same_way_with_a_new_seed_and_the_command_is_run_for_it(self) -> None:
         self.approve()
         made, result = self.made()

@@ -7,7 +7,8 @@ Three commands, all printing JSON (progress goes to stderr, one line for each pi
   The plan has the subjects that have no approved picture yet (or those named, or all of them), what changed since the last round
   of the family, how many pictures that is ("images"), how many at most with the redoing ("at_most": the first drawing and two
   passes of redoing for each subject, so three times the pictures), how long it takes (from the seconds that each picture took in
-  the earlier rounds of the same workflow and size, which the origins keep; unknown if there are none), the models that are not on
+  the earlier rounds of the same workflow and size, which the origins keep; for a sound made by a command of the project, of the same command
+  line and duration; unknown if there are none), the models that are not on
   this machine, and the rules that add words. It also has a fingerprint of everything the drawing depends on: the recipe, the
   styles, the workflow, the rules, the models and the jobs as they come out of them.
 - run: draws the plan, after a yes. The yes is the number of pictures that the person was shown, and it is refused if it is not
@@ -25,7 +26,9 @@ Three commands, all printing JSON (progress goes to stderr, one line for each pi
   the negative prompt, or a new seed), with the recipe, the workflow and the rest as they were, and makes the round that takes its
   place (rounds.create with replaces and redone). The other items come over as they are, with the same files and the same origins.
   What was done is in the origin of each redone item. The jobs of all the passes of a plan together never go over the "at_most"
-  of the plan, and a subject is redone twice at most, as rounds.py insists.
+  of the plan, and a subject is redone twice at most, as rounds.py insists. A redone file that is byte for byte (SHA-256) the file that it replaces is
+  not refused: the origin of the item says "identical": true, the page shows a note next to it, and the result has "identical", {item id: a sentence that
+  says the change was probably not used by what makes the file (a command that ignores the seed, say)}; the field is absent when no item is identical.
 
 A job that fails is told with its reason and the others go on; the round has the pictures that were made, and the result says
 what failed. A job that ran out of video memory gets the memory freed once and is tried again, then told. A server that stops
@@ -274,6 +277,8 @@ def _estimate(root: Path, jobs: "list[dict]", at_most: int) -> dict:
 
     Each kind of job (workflow and size) is estimated by the median of what the pictures like it took in the rounds of the family,
     the latest SAMPLES of them. If there is no such picture for some kind, the time is unknown, and it is said so.
+    A sound made by a command of the project is a kind of its own: the line of the command (its digest) and the duration of the sound.
+    A round made before the seconds were recorded for commands has no sample, so its kind is unknown, as it was.
     """
     seen: "dict[tuple, list[float]]" = {}
     folder = root / "keepcool" / "rounds"
@@ -297,7 +302,9 @@ def _estimate(root: Path, jobs: "list[dict]", at_most: int) -> dict:
             continue
         for item in document["items"]:
             origin = item.get("origin")
-            if not isinstance(origin, dict) or not isinstance(origin.get("workflow"), dict) or not isinstance(origin.get("parameters"), dict):
+            if not isinstance(origin, dict) or not isinstance(origin.get("parameters"), dict):
+                continue
+            if not isinstance(origin.get("workflow"), dict) and not isinstance(origin.get("generator"), dict):  # drawn by a workflow, or made by a command: nothing else has a time to learn from
                 continue
             took = origin.get("seconds")
             if type(took) in (int, float) and took > 0:
@@ -318,8 +325,9 @@ def _kind_of_job(job: dict) -> tuple:
     parameters = job["parameters"]
     size = [parameters.get(name) if type(parameters.get(name)) in (int, float) else None for name in ("width", "height")]  # an old round may say anything
     if isinstance(job.get("sound"), dict):  # a sound takes its time from how long it is
-        size = [job["sound"].get("duration"), None]
-    return (job["workflow"].get("sha256") if job["workflow"] else _digest(job["generator"]), *size)
+        length = job["sound"].get("duration")
+        size = [length if type(length) in (int, float) else None, None]  # a number, as above: a hand-written round may say a list, which cannot be a key
+    return (job["workflow"].get("sha256") if isinstance(job.get("workflow"), dict) else _digest(job["generator"]), *size)  # an origin of a command has no "workflow" at all
 
 
 def _models_info(root: Path, jobs: "list[dict]", home: "str | Path | None", models_folder: "str | Path | None") -> dict:
@@ -2448,8 +2456,10 @@ def redo(
         for identifier, old in ((item["id"], item) for item in base["document"]["items"]):
             if identifier in made:
                 job = next(job for job in one["jobs"] if job["item"] == identifier)
-                out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], **_files_of(made[identifier]),
-                            "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier])}),
+                files = _files_of(made[identifier])
+                same = {"identical": True} if _same_file(folder / f"pass-{one['number']}" / files["file"], base["folder"] / old["file"] if old.get("file") else None) else {}
+                out.append({**_carried(old), "id": identifier, "subject": job["subject"], "family": document["family"], **files,
+                            "origin": _origin(job, made[identifier], plan_id, extra["version"], {"pass": one["number"], "changed": _told(one["changes"][identifier], wanted[identifier]), **same}),
                             **recipes.sound_fields(job, extra["version"]), **({"provenance": made[identifier]["provenance"]} if isinstance(made[identifier].get("provenance"), dict) else {})})  # a sound drawn again says its new seed and words, not those of the one it replaces
             elif not corrects:
                 out.append(_kept(root, base["folder"], old, kept_folder, document["family"]))
@@ -2462,7 +2472,46 @@ def redo(
         return {"replaces": base["name"], "redone": {identifier: {**wanted[identifier], "how": wanted[identifier].get("how") or _how(one["changes"][identifier])} for identifier in wanted if identifier in made}}
 
     keep = any(number < rounds.MOST_PASSES for number in passes.values())  # a correction is the last word of the person, so the server is not kept for another one
-    return _go(root, folder, document, "redo", prepare, entries, create, keep_server, keep, home, pause_s, say, how_to_go_on, unasked)
+    result = _go(root, folder, document, "redo", prepare, entries, create, keep_server, keep, home, pause_s, say, how_to_go_on, unasked)
+    return _told_identical(root, result, changed, say)
+
+
+def _same_file(new: Path, old: "Path | None") -> bool:
+    """Whether the file that was made is, byte for byte (SHA-256), the file that it takes the place of. A file that cannot be read is not said to be the same."""
+    if old is None:
+        return False
+    try:
+        return hashlib.sha256(new.read_bytes()).hexdigest() == hashlib.sha256(old.read_bytes()).hexdigest()
+    except OSError:
+        return False
+
+
+def _told_identical(root: Path, result: dict, changed: "dict[str, dict]", say: "Callable[[str], None]") -> dict:
+    """Adds to the result of a redo the items that came out identical to the ones they replace: "identical" is {item id: what to make of it}, and the same words are said.
+
+    A redone item is never refused for this, and the round keeps it (its origin says "identical": true, which the page shows next to it). What it says is
+    what is most likely: a change that did not change the file was not used by whatever made it. The field is only there if some item is identical, and it is
+    read from the round (only the items that this pass made), so a redo that is asked again (and was done) says it again.
+    """
+    name = result.get("round")
+    if not isinstance(name, str):
+        return result
+    try:
+        document = rounds.read(root / "keepcool" / "rounds" / name)
+    except (formats.FormatError, OSError):
+        return result
+    found: "dict[str, str]" = {}
+    for item in document["items"]:
+        origin = item.get("origin")
+        if item["id"] in changed and isinstance(origin, dict) and origin.get("identical") is True and origin.get("pass") == result.get("pass"):  # an item that failed in this pass is kept as an earlier pass left it
+            what = changed[item["id"]]
+            used = " and ".join(part for part, names in (("the seed", ("seed",)), ("the words", ("prompt", "negative"))) if any(name in what for name in names))
+            found[item["id"]] = f"{item['id']} came out byte for byte the same as the one it replaces, although {used} changed: whatever makes it probably does not use {used}."
+    if found:
+        result["identical"] = found
+        for text in found.values():
+            say(text)
+    return result
 
 
 def _voted_round(root: Path, round_name: str, redone: "dict[str, str]") -> dict:
