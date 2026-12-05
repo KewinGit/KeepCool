@@ -43,8 +43,8 @@ The band of pitch that a recipe of voices states acts as the check sound-pitch f
 
 KeepCool's own checks on sounds (the ones whose name starts with "sound-", see ownchecks.py and audiolab/soundchecks.py) look at the sound files
 of the items of kind "audio", and hold for sounds only: a rule with no "kinds" never holds for a sound, and a rule that names kinds holds for
-the items of those kinds (and, for sounds, of the genres it lists, if it lists any: the genre is item["sound"]["genre"] in round.json, which an
-item may lack). Their starter rules are on by default too. All the checks on sounds of a round are run in one call into the audio environment
+the items of those kinds (and, for sounds, of the genres and the classes it lists, if it lists any: they are item["sound"]["genre"] and item["sound"]["class"] in
+round.json, which an item may lack). Their starter rules are on by default too. All the checks on sounds of a round are run in one call into the audio environment
 (audio.py), which is where NumPy and SciPy are; where that is not set up they are "not run" and the problem says how to set it up (audio setup).
 The check "sound-provenance" is the one that needs no environment: it reads what the item says of where the sound came from and is run here, with the standard
 library, so it works where the audio environment is not set up. Its starter rule is on by default like the others.
@@ -115,7 +115,7 @@ def _round(project: Path, name: str) -> "tuple[Path, dict]":
 def holding(project: "str | Path", round_name: str) -> "list[dict]":
     """The active rules that hold for something in the round, widest first, each with the items it holds for.
 
-    {"id", "text", "scope", "how" (prompt, check or guidance), "acts", "items": [ids], "kinds" and "genres" if the rule says them, and "command" or "keepcool" for a check}.
+    {"id", "text", "scope", "how" (prompt, check or guidance), "acts", "items": [ids], "kinds", "genres" and "classes" if the rule says them, and "command" or "keepcool" for a check}.
     """
     project = Path(project).resolve()
     _, document = _round(project, round_name)
@@ -127,7 +127,7 @@ def holding(project: "str | Path", round_name: str) -> "list[dict]":
         style = item.get("style") if isinstance(item.get("style"), str) else None
         subject = item.get("subject") if isinstance(item.get("subject"), str) else None
         kind = item["type"] if item.get("type") in formats.RULE_KINDS else None
-        for rule in rules.applying(every, style=style, family=document["family"], subject=subject, drawn_by_code=False, kind=kind, genre=rules.item_genre(item)):
+        for rule in rules.applying(every, style=style, family=document["family"], subject=subject, drawn_by_code=False, kind=kind, genre=rules.item_genre(item), sound_class=rules.item_class(item)):
             if "keepcool" in rule["acts"]:
                 looks = ownchecks.REGISTRY[rule["acts"]["keepcool"]].looks_at
                 if item["id"] not in (sounds if looks == ownchecks.SOUNDS else animations):
@@ -138,7 +138,7 @@ def holding(project: "str | Path", round_name: str) -> "list[dict]":
     found = []
     for rule in held:
         one = {"id": rule["id"], "text": rule["text"], "scope": rule["scope"], "how": rule["acts"]["as"], "acts": rule["acts"], "items": items[rule["id"]]}
-        for name in ("kinds", "genres"):
+        for name in ("kinds", "genres", "classes"):
             if name in rule:
                 one[name] = rule[name]
         if rule["acts"]["as"] == "check":
@@ -391,7 +391,7 @@ def _marked(held: "list[dict]", entries: "dict[str, dict]", answer: dict, missin
 
 
 def _sounds(folder: Path, document: dict) -> "tuple[dict[str, dict], dict[str, str]]":
-    """What the checks on sounds are given of each sound of the round: its file, its subject and what the item says of its sound (genre, duration, loudness, loop).
+    """What the checks on sounds are given of each sound of the round: its file, its subject and what the item says of its sound (genre, class, duration, loudness, loop).
 
     What the item says is read defensively: a field that is missing or is not what it should be is left out. And, for each sound whose file is not a file of the round
     any more, why: it is a problem of that item.
@@ -412,6 +412,9 @@ def _sounds(folder: Path, document: dict) -> "tuple[dict[str, dict], dict[str, s
         genre = rules.item_genre(item)
         if genre is not None:
             entry["genre"] = genre
+        named = rules.item_class(item)
+        if named is not None:
+            entry["class"] = named
         for key in ("duration", "loudness"):
             if type(about.get(key)) in (int, float) and about[key] == about[key] and abs(about[key]) != float("inf"):
                 entry[key] = about[key]

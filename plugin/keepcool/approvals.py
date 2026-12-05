@@ -43,7 +43,7 @@ entry, and the other entries go on.
 
 An animation may also keep its parts file (files.parts, copied from the round: the export reads the points named "origin"
 from it) and the "loop" and "signals" its item carried from the project's sources.json; see export.py for what they mean.
-An approved sound (an entry of type "audio") keeps what its round said of it, under "sound": {"genre", "loop", "voice", "measures", "provenance"}: the genre and the loop
+An approved sound (an entry of type "audio") keeps what its round said of it, under "sound": {"genre", "class", "loop", "voice", "measures", "provenance"}: the genre, the class and the loop
 from the item's "sound", for a voice its "voice" (the description, the text and the language it was asked for), the measures of listening/listening.json of the round (only if they were made from this very file), the provenance of the item. In a series
 the entry's "sound" has the genre and the loop, and each member of "files": "series" has its own "measures" and "provenance". An entry with a "sound" makes the
 registry version 3; see formats.py.
@@ -359,7 +359,7 @@ def _plan_series(project: Path, folder: Path, document: dict, subject: str, size
         copies.append((source, name))
         members.append({"item": one["id"], "file": name, **({"origin": one["origin"]} if one["origin"] else {}), **{key: one["sound"][key] for key in ("measures", "provenance") if key in one.get("sound", {})}})
     assert first is not None
-    shared = {key: first["sound"][key] for key in ("genre", "loop", "voice") if key in first.get("sound", {})}  # what the sounds of one subject have in common; each member has its own measures and provenance
+    shared = {key: first["sound"][key] for key in ("genre", "class", "loop", "voice") if key in first.get("sound", {})}  # what the sounds of one subject have in common; each member has its own measures and provenance
     return {"id": rounds.slug(subject) or "series", "item": first["item"], "items": [member["item"] for member in members], "copies": copies, "files": {"series": members}, "origin": None, "series": size, "adopt": None, **({"sound": shared} if shared else {})}
 
 
@@ -428,9 +428,9 @@ def _plan(project: Path, folder: Path, document: dict, vote: dict) -> dict:
 
 
 def _sound_of(folder: Path, item: dict, source: Path) -> dict:
-    """What the round says of a sound that is approved: its genre, whether it is a loop, its measures and where it came from (its provenance).
+    """What the round says of a sound that is approved: its genre, its class, whether it is a loop, its measures and where it came from (its provenance).
 
-    The genre and the loop are what the item says of itself ("sound" in round.json); the provenance is the one the item carries. The measures are the ones the page of
+    The genre, the class and the loop are what the item says of itself ("sound" in round.json); the provenance is the one the item carries. The measures are the ones the page of
     the round made when it was opened (listening/listening.json, see soundpage.py), and only if they are of this very file: a sound that was changed since is not
     given the numbers of the one before. A round that was never opened, or opened with no audio environment, has none, and then the entry says no measures.
     """
@@ -438,6 +438,8 @@ def _sound_of(folder: Path, item: dict, source: Path) -> dict:
     sound: dict = {}
     if said.get("genre") in formats.GENRES:
         sound["genre"] = said["genre"]
+    if formats.class_problem(said.get("class")) is None:
+        sound["class"] = said["class"]
     sound["loop"] = said.get("loop") is True
     voice = _voice_of(said)
     if voice:

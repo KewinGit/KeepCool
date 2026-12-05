@@ -274,14 +274,16 @@ python kc.py export --project . --all --sound-format wav --bits 24 --target-lufs
 ```
 
 **What the registry keeps.** When `approve store` keeps a sound, its entry in
-`registry.json` says what the round said of it, under `sound`: `genre`, `loop`
+`registry.json` says what the round said of it, under `sound`: `genre`, `class` (when the recipe gave one), `loop`
 (false unless the item says so), `voice` (for a voice only), `measures` and `provenance`. The measures are the
 ones the page of the round made when it was opened (`listening/listening.json`:
 `duration_s`, `loudness_lufs`, `active_rms_dbfs`, `true_peak_dbfs`, and `pitch` for a
 voice: `median_hz`, `p10_hz`, `p90_hz`, `spread_semitones` and `voiced`), and only if they were made from this very file; a round whose page was never
-opened has none, and the entry says no measures. For a series, `sound` has the genre
-and the loop, and each member of `files.series` has its own `measures` and `provenance`.
-The registry is version 3 when an entry has a `sound`, version 2 when it has only a
+opened has none, and the entry says no measures. For a series, `sound` has the genre,
+the class and the loop, and each member of `files.series` has its own `measures` and `provenance`.
+The registry is version 4 when the `sound` of an entry has a `class` or a `voice` (an older
+KeepCool cannot read them, so it asks for an update instead of reading a broken file), version 3
+when an entry has any other `sound`, version 2 when it has only a
 series and no `sound`, and version 1 for pictures only; files written before are read
 as they were, and picture entries do not change.
 
@@ -360,6 +362,7 @@ same sound, so do not compare exports across machines.
           "channels": 1,
           "loop": false,
           "genre": "effect",
+          "class": "impact",
           "loudness": {"method": "lufs", "level": -16.02, "target": -16, "limited": false},
           "true_peak_dbfs": -3.2,
           "gain_db": 2.4,
@@ -385,7 +388,9 @@ same sound, so do not compare exports across machines.
   round and round. MP3 adds a little silence at both ends, so a loop in MP3 has a gap
   at its seam (the note of the variant says so): use OGG or WAV for loops.
 - `genre`, `seed` and `provenance` come from the registry (null where the sound has none,
-  for instance a registry written before they were kept). `notes` are texts, for a person.
+  for instance a registry written before they were kept). `class` is the class of the sound
+  (see "Rules for sounds"); it is there only for a sound that has one, so that the file of a
+  project that names no classes is the same as before. `notes` are texts, for a person.
 - A voice (`genre` `voice`) has two more fields, `voice` and `pitch` (see "Designing a voice").
 
 With `"on_approval": true` the sounds of a family are exported as well when one is approved;
@@ -424,7 +429,7 @@ marks. A part or point that the file does not have is told the same way.
 {"as": "check", "keepcool": "part-disappears", "with": {"part": "head", "min_pixels": 4}}
 ```
 
-### Rules for sounds: kinds and genres
+### Rules for sounds: kinds, genres and classes
 
 A rule says which kinds of item it holds for: `"kinds"` is a list of `"image"`,
 `"animation"` and `"audio"` (the types of the items of a round). A rule with no
@@ -436,17 +441,43 @@ a rule may also list `"genres"`, some of `"music"`, `"effect"`, `"voice"` and
 missing. A rule proposed from the notes or the rejections of sounds is made for
 sounds by itself (`learn propose` takes `"kinds"` and `"genres"` when the
 proposal needs to say them). `rules.json` is version 3 when a rule says its kinds
-or genres; older files read as they are, and a file with no such rule is still
-written in the older version. What the rules add to a prompt is asked of a kind
+or genres, and version 4 when a rule says its classes (see below); older files read as
+they are, and a file with no such rule is still written in the older version. What the rules add to a prompt is asked of a kind
 (and genre) too, so that the words for a picture and the words for a sound stay
 apart: a recipe of sounds takes the active rules that act on the prompt and name
-`"audio"` (and its genre, if they list genres), and never the rules of pictures, such as
+`"audio"` (and its genre and class, if they list genres or classes), and never the rules of pictures, such as
 "plain background". A rule of sounds that says "no reverb" for effects looks like this:
 
 ```json
 {"id": "r-020", "text": "Effects are dry.", "state": "active", "kinds": ["audio"], "genres": ["effect"],
  "scope": {"level": "project"}, "acts": {"as": "prompt", "prompt": "dry, close", "negative": "reverb, echo"},
  "defect": "reverb", "evidence": [], "origin": "note", "created": "2026-01-31T09:00:00Z",
+ "history": [{"at": "2026-01-31T09:00:00Z", "state": "active"}]}
+```
+
+A project that judges some sorts of sounds differently (impacts, interface sounds,
+ambiences, music stingers) names them with a **class**. A recipe, or one of its
+subjects (the subject's field wins, as for the other fields of a sound), says
+`"class": "impact"`: a short name of 1 to 40 letters, digits, `-` and `_`. The class
+goes where the genre goes: in the `sound` of the job that a command receives, of the
+item in `round.json` (so a later round that corrects it keeps it), of the entry of an
+approved sound in `registry.json`, and of the variant in the `sounds` file of an
+export. A rule of sounds may list `"classes"`, like `"genres"`: it holds only for a
+sound whose class is one of them, and not for a sound with no class. `"classes"` and
+`"genres"` and `"kinds"` together all have to fit. A rule with no `"classes"` acts as
+it always did. The rule needs `"kinds"` with `"audio"`, and `recipe check` and the
+validation of the rules say what is wrong with a class that is not a name, with
+`"classes"` that is not a list of names, and with `"classes"` on a rule of pictures.
+`"classes"` is a field of version 4 of the rules: an older KeepCool refuses such a file
+instead of holding the rule for every sound. The registry is written in version 4 when an entry
+has a class (or a voice), so that an older KeepCool asks for an update. A recipe or
+a round that says a class stays in its version, and an older KeepCool reads it without
+error and ignores the class, so the rules of that machine do not see it. Like a mark, a class never hides or blocks a sound:
+
+```json
+{"id": "r-021", "text": "Impacts are short.", "state": "active", "kinds": ["audio"], "classes": ["impact"],
+ "scope": {"level": "project"}, "acts": {"as": "check", "keepcool": "sound-duration", "with": {"max_s": 1.5}},
+ "defect": "too long", "evidence": [], "origin": "note", "created": "2026-01-31T09:00:00Z",
  "history": [{"at": "2026-01-31T09:00:00Z", "state": "active"}]}
 ```
 
@@ -542,18 +573,16 @@ that need more than one parameter:
   or 20 ms where the pipeline described accepts, since its limits are strict; use a
   limit a little under (1.19, 19.9) to say "under". A pair is marked when either rule marks
   it, and each mark is under the rule that made it.
-- **Different thresholds for different classes of sound.** A rule holds for the
-  project, a style, a family or a subject (`"scope": {"level": "subject", "name":
-  "sword-swing"}`, or with a `"family"` to name the subject of that family only), and
-  can be limited to `"kinds"` and `"genres"` (`music`, `effect`, `voice`,
-  `ambience`). So a class can be given its thresholds in three ways: by genre, when
-  the class is one of those four; by family, when the recipes of a class are in the
-  family of that class (a family `hits` and a family `whooshes`, each with its own
-  duration and loudness rules); or by subject, one rule for each subject of the class.
-  The rules of a more specific scope do not replace the broader ones: both hold, and both
-  may mark. A threshold that is looser for one class than for the rest therefore has to be
-  put in rules that the other classes are not in, not in an exception to a rule that
-  holds for all. The items carry no free "class" that a rule can name.
+- **Different thresholds for different classes of sound.** Give each sort of sound
+  a `"class"` in its recipe or subject (`"class": "impact"`, `"class": "ui"`) and
+  write the rule of each class once, with `"kinds": ["audio"], "classes": ["impact"]`
+  (see "Rules for sounds"). Rules can also be limited by genre, and by scope: a rule holds
+  for the project, a style, a family or a subject (`"scope": {"level": "subject", "name":
+  "sword-swing"}`, or with a `"family"` to name the subject of that family only), which
+  suits a class that is already a family or a single subject. The rules of a more
+  specific scope do not replace the broader ones: both hold, and both may mark. A
+  threshold that is looser for one class than for the rest therefore has to be put in
+  rules that list the other classes, not in an exception to a rule that holds for all.
 
 A project can name commands: to draw its pictures, check them, or carry an
 approved one into the product. A command runs only after you approved its
@@ -623,6 +652,7 @@ left alone. All of them are optional:
 | Field | What it says |
 |---|---|
 | `genre` | `music`, `effect`, `voice` or `ambience` |
+| `class` | a name of your own for a sort of sounds (`impact`, `ui`: 1 to 40 letters, digits, `-` and `_`) that rules can be limited to (see "Rules for sounds"); kept in the round, the registry and the export |
 | `duration` | the length in seconds that is asked of the generator and expected of the sound (up to 1000) |
 | `loop` | true when the sound is made to loop |
 | `loudness` | the target in LUFS (from -70 to 0) |
@@ -635,7 +665,7 @@ reads as ever. `series` needs the subject to have at least that many seeds, and
 a `duration` under one second is refused for music (ComfyUI makes at least one
 second; the effect workflow shapes a shorter sound with its timing node, and the
 file is then longer than asked, which the plan says). The words of a sound come from its style (if the recipe
-names one), its subject and the rules that hold for sounds (kind `audio`, and the genre of the recipe, see "Rules for sounds"), in that order and no phrase
+names one), its subject and the rules that hold for sounds (kind `audio`, and the genre and class of the recipe, see "Rules for sounds"), in that order and no phrase
 twice; the rules that add words to the prompts of pictures (such as "plain
 background") never reach a sound. The words of the rules go where the words of the recipe go: the `tags` of the music
 workflow and the prompt of the effect one; their negative words go to the negative prompt of the effect workflow. The music workflow has none
@@ -780,7 +810,7 @@ of this contract: 1, or 2 for the job of a voice, which has the `voice` field an
 |---|---|
 | `format`, `version` | `"keepcool/soundjob"` and the version of the contract (1, or 2 when there is a `voice`). A later version adds fields and changes none |
 | `item` | the id of the sound in the round, such as `pickup-2` |
-| `recipe` | `{"name", "family", "sound", "parameters"}`: the name of the recipe, its family, what it says of the sound (`genre`, `duration`, `loop`, `loudness`, `series`; only those it says) and its `parameters` (the style, the recipe and the subject added up, the narrowest winning). The parameters are the command's own and are only here: a parameter called `variant` is `recipe.parameters.variant`, never the top-level `variant` below |
+| `recipe` | `{"name", "family", "sound", "parameters"}`: the name of the recipe, its family, what it says of the sound (`genre`, `class`, `duration`, `loop`, `loudness`, `series`; only those it says) and its `parameters` (the style, the recipe and the subject added up, the narrowest winning). The parameters are the command's own and are only here: a parameter called `variant` is `recipe.parameters.variant`, never the top-level `variant` below |
 | `subject` | the name of the subject |
 | `variant` | the place of the seed among the seeds of the subject, from 1 |
 | `seed` | a whole number: the same sound is made again with the same seed, and a new seed asks for another |

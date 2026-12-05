@@ -65,6 +65,36 @@ class ASingleSound(Case):
         self.assertEqual(entry["sound"], {"genre": "ambience", "loop": True, "measures": MEASURES, "provenance": PROVENANCE})
         self.assertEqual(self.written_version(), 3)
 
+    def test_the_class_of_the_sound_is_kept_and_a_sound_with_none_has_none(self) -> None:
+        folder = self.round([{"file": "hit.wav", "subject": "hit", "sound": {"genre": "effect", "class": "impact"}}, {"file": "tick.wav", "subject": "tick", "sound": {"genre": "effect"}}])
+        self.assertEqual(self.store(folder, "hit", "tick")["problems"], [])
+        by_subject = {entry["subject"]: entry for entry in self.registry()}
+        self.assertEqual(by_subject["hit"]["sound"], {"genre": "effect", "class": "impact", "loop": False})
+        self.assertEqual(by_subject["tick"]["sound"], {"genre": "effect", "loop": False})
+        self.assertEqual(self.written_version(), 4)  # a class is a field an older KeepCool cannot read: it refuses the file by its version
+
+    def test_a_registry_is_version_3_without_class_or_voice_and_4_with_either(self) -> None:
+        folder = self.round([{"file": "tick.wav", "subject": "tick", "sound": {"genre": "effect"}}])
+        self.store(folder, "tick")
+        self.assertEqual(self.written_version(), 3)
+        more = self.round([{"file": "hello.wav", "subject": "hello", "sound": {"genre": "voice", "voice": {"description": "calm", "text": "hi"}}}])
+        self.store(more, "hello")
+        self.assertEqual(self.written_version(), 4)
+        self.assertEqual(self.registry()[-1]["sound"]["voice"], {"description": "calm", "text": "hi"})
+
+    def test_a_registry_of_version_3_with_a_voice_written_before_still_reads(self) -> None:
+        entry = {"id": "voices/granny", "family": "voices", "subject": "granny", "type": "audio", "round": "voices-01", "item": "granny", "files": {"file": "keepcool/approved/voices/granny/item.wav"}, "approved": WHEN, "product": None, "sound": {"genre": "voice", "loop": False, "voice": {"description": "old", "text": "hello"}}}
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "registry.json"
+        path.write_text(json.dumps({"format": "keepcool/registry", "version": 3, "approved": [entry]}), encoding="utf-8")
+        self.assertEqual(formats.read(path, "registry")["approved"], [entry])
+
+    def test_a_series_that_shares_a_class_is_written_as_version_4(self) -> None:
+        folder = self.round([{"file": f"door-{n}.wav", "subject": "door", "sound": {"genre": "effect", "class": "impact", "series": 2}} for n in (1, 2)])
+        self.store(folder, "door-1", "door-2")
+        self.assertEqual(self.written_version(), 4)
+
     def test_a_voice_keeps_its_pitch(self) -> None:
         folder = self.round([{"file": "hello.wav", "subject": "hello", "sound": {"genre": "voice"}}])
         pitch = {"median_hz": 180.5, "p10_hz": 150.0, "p90_hz": 240.0, "voiced": 0.8}
@@ -132,6 +162,14 @@ class ASeries(Case):
         self.assertEqual([member["provenance"]["seed"] for member in series["files"]["series"]], [1, 2, 33])
         self.assertEqual(series["sound"], {"genre": "effect", "loop": False})
 
+    def test_a_series_keeps_the_class_its_members_share(self) -> None:
+        items = [{"file": f"door-{n}.wav", "subject": "door", "sound": {"genre": "effect", "class": "impact", "series": 2}} for n in (1, 2)]
+        folder = self.round(items)
+        self.store(folder, "door-1", "door-2")
+        [entry] = self.registry()
+        self.assertEqual(entry["sound"], {"genre": "effect", "class": "impact", "loop": False})
+        self.assertIsNone(formats.registry_problem({"approved": [entry]}))
+
 
 class WhatTheFormatAccepts(Case):
     def entry(self, **changes: object) -> dict:
@@ -154,6 +192,7 @@ class WhatTheFormatAccepts(Case):
 
     def test_a_good_entry_is_accepted_and_one_that_says_nothing_of_its_sound_is_too(self) -> None:
         self.assertIsNone(self.problem(self.entry()))
+        self.assertIsNone(self.problem(self.entry(sound={"genre": "effect", "class": "ui", "loop": False})))
         without = self.entry()
         del without["sound"]
         self.assertIsNone(self.problem(without))
@@ -162,6 +201,8 @@ class WhatTheFormatAccepts(Case):
         for sound, words in (
             ({"genre": "noise"}, "genre"),
             ({"loop": "yes"}, "loop"),
+            ({"class": "two words"}, '"class" must be a name'),
+            ({"class": 3}, '"class" must be a name'),
             ({"measures": {"loudness_lufs": "loud"}}, "loudness_lufs"),
             ({"measures": {"volume": 3}}, "volume"),
             ({"measures": {"pitch": {"median_hz": "high"}}}, "pitch"),
@@ -190,7 +231,7 @@ class WhatTheFormatAccepts(Case):
         for version, entries in ((1, [picture]), (2, [picture, {**old, "files": {"series": [{"item": "a", "file": "a.wav"}, {"item": "b", "file": "b.wav"}]}, "series": 2, "items": ["a", "b"]}])):
             path.write_text(json.dumps({"format": "keepcool/registry", "version": version, "approved": entries}), encoding="utf-8")
             read = formats.read(path, "registry")
-            self.assertEqual((read["version"], read["approved"]), (3, entries), "brought up to the current version, with the entries as they were")
+            self.assertEqual((read["version"], read["approved"]), (4, entries), "brought up to the current version, with the entries as they were")
             formats.write(path, "registry", read)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["version"], version, "and written as the oldest version that can say it")
         formats.write(path, "registry", {"approved": [picture, self.entry(id="sfx/new", item="new", round="sfx-02")]})
@@ -200,7 +241,7 @@ class WhatTheFormatAccepts(Case):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         path = Path(folder.name) / "registry.json"
-        path.write_text(json.dumps({"format": "keepcool/registry", "version": 4, "approved": []}), encoding="utf-8")
+        path.write_text(json.dumps({"format": "keepcool/registry", "version": 5, "approved": []}), encoding="utf-8")
         with self.assertRaises(formats.FormatError) as caught:
             formats.read(path, "registry")
         self.assertIn("Update the KeepCool plugin", str(caught.exception))
@@ -232,6 +273,12 @@ class TheSoundsDocument(unittest.TestCase):
     def test_a_whole_description_is_accepted(self) -> None:
         self.assertIsNone(self.problem())
         self.assertIsNone(self.problem(genre=None, seed=None, provenance=None, true_peak_dbfs=None, loudness={"method": None, "level": None, "target": None, "limited": False}))
+
+    def test_the_class_of_a_variant_is_optional_and_a_name(self) -> None:
+        self.assertIsNone(self.problem(**{"class": "impact"}))
+        for bad in ("two words", "", 3, None):
+            with self.subTest(bad=bad):
+                self.assertIn('"class" must be a name', self.problem(**{"class": bad}) or "")
 
     def test_each_thing_that_is_wrong_is_said(self) -> None:
         for changes, words in (

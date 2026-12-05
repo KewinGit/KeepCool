@@ -122,7 +122,7 @@ class Naming(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["version"], 2)  # written as the oldest version that says it: a file with no kinds is not version 3
         old = {"format": "keepcool/rules", "version": 1, "rules": [{**rule, "acts": {"as": "check", "command": "look"}}]}
         path.write_text(json.dumps(old), encoding="utf-8")
-        self.assertEqual(formats.read(path, "rules")["version"], 3)  # read as the current one
+        self.assertEqual(formats.read(path, "rules")["version"], 4)  # read as the current one
         self.assertEqual(formats.read(path, "rules")["rules"][0]["acts"], {"as": "check", "command": "look"})
 
     def test_a_checks_file_of_version_1_is_still_read(self) -> None:

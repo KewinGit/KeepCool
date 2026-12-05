@@ -14,7 +14,7 @@ there is. One item:
     {"subject": "knight-walk", "sheet": {"file": "walk.png", "columns": 6, "rows": 1}, "ms": 80}
 
 with, if wanted, an "id", a "title" to show, "ms" (one number, or one per frame) for a sheet, and any
-field of the project's own, which is kept. A sound may say what it is, `"sound": {"genre": "music", "duration": 30, "loop": true,
+field of the project's own, which is kept. A sound may say what it is, `"sound": {"genre": "music", "class": "stinger", "duration": 30, "loop": true,
 "loudness": -16, "series": 3}` (only the fields that are known; see formats.sound_problems), and where it came from, under "provenance"
 (formats.provenance_problems); both are checked, and both go into round.json as they are. A sound made by a recipe has them from the recipe. A sound of a folder
 may also have its provenance in a file next to it, named like the sound with ".provenance.json" in place of its extension (hit.wav, hit.provenance.json), with or

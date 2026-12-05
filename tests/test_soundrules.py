@@ -71,7 +71,7 @@ class TheFormat(unittest.TestCase):
         self.assertEqual(self.version(), 1)
         formats.write(self.path, "rules", {"rules": [made(acts=own("ground", row=3))]})
         self.assertEqual(self.version(), 2)
-        self.assertEqual(formats.read(self.path, "rules")["version"], 3)
+        self.assertEqual(formats.read(self.path, "rules")["version"], 4)
 
     def test_a_file_with_kinds_or_genres_is_version_3(self) -> None:
         formats.write(self.path, "rules", {"rules": [made(kinds=["audio"])]})
@@ -84,14 +84,14 @@ class TheFormat(unittest.TestCase):
             with self.subTest(version=version):
                 self.path.write_text(json.dumps({"format": "keepcool/rules", "version": version, "rules": [made()]}), encoding="utf-8")
                 document = formats.read(self.path, "rules")
-                self.assertEqual(document["version"], 3)
+                self.assertEqual(document["version"], 4)
                 rule = document["rules"][0]
                 self.assertNotIn("kinds", rule)
                 self.assertEqual([kind for kind in formats.RULE_KINDS if rules.holds_for(rule, kind, "effect")], ["image", "animation"])
 
     def test_a_file_of_a_newer_version_is_refused(self) -> None:
-        self.path.write_text(json.dumps({"format": "keepcool/rules", "version": 4, "rules": []}), encoding="utf-8")
-        with self.assertRaisesRegex(formats.FormatError, "version 4"):
+        self.path.write_text(json.dumps({"format": "keepcool/rules", "version": 5, "rules": []}), encoding="utf-8")
+        with self.assertRaisesRegex(formats.FormatError, "version 5"):
             formats.read(self.path, "rules")
 
     def test_what_a_rule_may_say_of_its_kinds_and_genres(self) -> None:
@@ -112,6 +112,52 @@ class TheFormat(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertTrue(rules.check_rule(made(**bad)), bad)
+
+    def test_a_file_with_classes_is_version_4_and_older_files_read_the_same_without_them(self) -> None:
+        formats.write(self.path, "rules", {"rules": [made(kinds=["audio"], genres=["effect"])]})
+        self.assertEqual(self.version(), 3)  # what an older KeepCool reads as before: nothing says classes
+        formats.write(self.path, "rules", {"rules": [made(kinds=["audio"], classes=["impact", "ui_2"])]})
+        self.assertEqual(self.version(), 4)
+        self.assertEqual(formats.read(self.path, "rules")["rules"][0]["classes"], ["impact", "ui_2"])
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                self.path.write_text(json.dumps({"format": "keepcool/rules", "version": version, "rules": [made(kinds=["audio"]) if version == 3 else made()]}), encoding="utf-8")
+                rule = formats.read(self.path, "rules")["rules"][0]
+                self.assertNotIn("classes", rule)
+                self.assertEqual(rules.holds_for(rule, "audio", "effect", sound_class="impact"), version == 3)  # as it did before: classes do not matter to a rule that lists none
+
+    def test_what_a_rule_may_say_of_its_classes(self) -> None:
+        for good in ({"classes": ["impact"]}, {"classes": ["impact", "ui", "Stinger-2", "a_b"]}, {"classes": ["x" * 40]}, {"genres": ["effect"], "classes": ["impact"]}):
+            with self.subTest(good=good):
+                self.assertEqual(rules.check_rule(made(kinds=["audio"], **good)), [])
+        for bad, words in (
+            ({"classes": []}, '"classes" must be a list'),
+            ({"classes": "impact"}, '"classes" must be a list'),
+            ({"classes": ["impact", "impact"]}, "none twice"),
+            ({"classes": ["interface sounds"]}, '"classes" must be a list'),
+            ({"classes": [""]}, '"classes" must be a list'),
+            ({"classes": [3]}, '"classes" must be a list'),
+            ({"classes": ["x" * 41]}, '"classes" must be a list'),
+            ({"classes": None}, '"classes" must be a list'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertIn(words, " ".join(rules.check_rule(made(kinds=["audio"], **bad))))
+        for bad in ({"classes": ["impact"]}, {"kinds": ["image"], "classes": ["impact"]}, {"kinds": ["animation"], "classes": ["impact"]}):
+            with self.subTest(images=bad):
+                self.assertIn('field "classes" goes with sounds', " ".join(rules.check_rule(made(**bad))))
+
+    def test_a_class_is_a_name(self) -> None:
+        self.assertIsNone(formats.class_problem("impact"))
+        for bad in ("", "two words", "a/b", "é", "x" * 41, None, 3, ["a"]):
+            with self.subTest(bad=bad):
+                self.assertIn("must be a name", formats.class_problem(bad) or "")
+
+    def test_what_a_sound_may_say_of_its_class(self) -> None:
+        self.assertEqual(formats.sound_problems({"genre": "effect", "class": "impact"}, "sound"), [])
+        self.assertEqual(formats.sound_problems({"class": "ui-1"}, "sound"), [])
+        for bad in ("", "two words", 3, None):
+            with self.subTest(bad=bad):
+                self.assertIn('"class" must be a name', " ".join(formats.sound_problems({"class": bad}, "sound")))
 
     def test_a_check_on_sounds_holds_for_sounds_and_one_on_frames_never(self) -> None:
         self.assertEqual(rules.check_rule(made(acts=own("sound-clipping"), kinds=["audio"])), [])
@@ -199,6 +245,12 @@ class TheFormat(unittest.TestCase):
         with self.assertRaisesRegex(formats.FormatError, "kinds"):
             formats.write(self.path, "starter", document)
 
+    def test_the_readable_file_says_the_classes_of_a_rule(self) -> None:
+        text = rules.readable([made(kinds=["audio"], genres=["effect"], classes=["impact", "ui"]), made("r-002", kinds=["audio"], classes=["bed"])], "en")
+        self.assertIn("for sounds, genres effect, classes impact, ui", text)
+        self.assertIn("for sounds, classes bed", text)
+        self.assertIn("per suoni, classi bed", rules.readable([made(kinds=["audio"], classes=["bed"])], "it"))
+
     def test_the_readable_file_says_what_a_rule_holds_for(self) -> None:
         text = rules.readable([made(kinds=["audio"], genres=["effect", "voice"]), made("r-002")], "en")
         self.assertIn("for sounds, genres effect, voice", text)
@@ -225,6 +277,60 @@ class Holding(unittest.TestCase):
         self.assertEqual([rules.holds_for(rule, "audio", genre) for genre in ("effect", "voice", "music", "ambience", None)], [True, True, False, False, False])
         self.assertTrue(rules.holds_for(rule, "audio", None, any_genre=True))
         self.assertTrue(rules.holds_for(made(kinds=["audio"]), "audio", None))  # no genres listed: any sound, whatever it says of its genre
+
+    def test_a_rule_limited_to_classes_holds_for_a_sound_of_one_of_them_and_not_for_one_with_no_class(self) -> None:
+        rule = made(kinds=["audio"], classes=["impact", "ui"])
+        self.assertEqual([rules.holds_for(rule, "audio", "effect", sound_class=name) for name in ("impact", "ui", "bed", None)], [True, True, False, False])
+        self.assertTrue(rules.holds_for(rule, "audio", None, any_genre=True))  # to show what holds for sounds in general
+        self.assertTrue(rules.holds_for(made(kinds=["audio"]), "audio", "effect", sound_class=None))  # a rule that lists none is as it was
+        self.assertTrue(rules.holds_for(made(kinds=["audio"]), "audio", None, sound_class="impact"))
+        self.assertFalse(rules.holds_for(rule, None))  # it is not for pictures
+
+    def test_classes_and_genres_and_kinds_together_all_have_to_fit(self) -> None:
+        rule = made(kinds=["audio"], genres=["effect"], classes=["impact"])
+        self.assertTrue(rules.holds_for(rule, "audio", "effect", sound_class="impact"))
+        self.assertFalse(rules.holds_for(rule, "audio", "music", sound_class="impact"))
+        self.assertFalse(rules.holds_for(rule, "audio", "effect", sound_class="ui"))
+        self.assertFalse(rules.holds_for(rule, "audio", None, sound_class="impact"))
+        self.assertFalse(rules.holds_for(rule, "image", "effect", sound_class="impact"))
+        both = made(kinds=["image", "audio"], classes=["impact"])
+        self.assertTrue(rules.holds_for(both, "image"))  # classes are about sounds: a picture is not asked
+        self.assertFalse(rules.holds_for(both, "audio", sound_class="ui"))
+
+    def test_the_class_of_an_item_is_read_with_care(self) -> None:
+        self.assertEqual(rules.item_class({"sound": {"class": "impact"}}), "impact")
+        for item in ({}, {"sound": None}, {"sound": "impact"}, {"sound": {}}, {"sound": {"class": None}}, {"sound": {"class": 3}}, {"sound": {"class": "two words"}}, {"sound": ["impact"]}, None):
+            with self.subTest(item=item):
+                self.assertIsNone(rules.item_class(item))  # type: ignore[arg-type]
+
+    def test_applying_and_the_words_for_a_prompt_take_the_class_into_account(self) -> None:
+        plain = made("r-001", kinds=["audio"], acts={"as": "prompt", "prompt": "close"})
+        impacts = made("r-002", kinds=["audio"], classes=["impact"], acts={"as": "prompt", "prompt": "punchy", "negative": "tail"})
+        every = [plain, impacts]
+        self.assertEqual([rule["id"] for rule in rules.applying(every, kind="audio", sound_class="impact")], ["r-001", "r-002"])
+        self.assertEqual([rule["id"] for rule in rules.applying(every, kind="audio", sound_class="ui")], ["r-001"])
+        self.assertEqual([rule["id"] for rule in rules.applying(every, kind="audio")], ["r-001"])
+        self.assertEqual([rule["id"] for rule in rules.applying(every, kind="audio", any_genre=True)], ["r-001", "r-002"])
+        self.assertEqual(rules.prompt_parts(every, "audio", sound_class="impact"), (["close", "punchy"], ["tail"]))
+        self.assertEqual(rules.prompt_parts(every, "audio", sound_class="ui"), (["close"], []))
+        self.assertEqual(rules.prompt_parts(every, "audio"), (["close"], []))
+
+    def test_add_and_decide_keep_the_classes_of_a_rule(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        project = Path(folder.name)
+        added = rules.add(project, text="Impacts are short.", scope={"level": "project"}, acts=own("sound-duration", max_s=1), defect="too long", origin="note", state="proposed", kinds=["audio"], classes=["impact"])
+        self.assertEqual((added["kinds"], added["classes"]), (["audio"], ["impact"]))
+        self.assertNotIn("genres", added)
+        again = rules.decide(project, added["id"], "active", classes=["impact", "ui"])
+        self.assertEqual(rules.load(project)[0]["classes"], ["impact", "ui"])
+        self.assertEqual(again["classes"], ["impact", "ui"])
+        self.assertEqual(json.loads((project / "keepcool" / "rules.json").read_text(encoding="utf-8"))["version"], 4)
+        with self.assertRaisesRegex(rules.RulesError, "classes"):
+            rules.add(project, text="x", scope={"level": "project"}, acts=own("sound-duration", max_s=1), defect="y", origin="note", kinds=["audio"], classes=["two words"])
+        with self.assertRaisesRegex(rules.RulesError, "classes"):
+            rules.add(project, text="x", scope={"level": "project"}, acts={"as": "guidance"}, defect="z", origin="note", kinds=["image"], classes=["impact"])
+        self.assertEqual(len(rules.load(project)), 1)
 
     def test_the_genre_of_an_item_is_read_with_care(self) -> None:
         self.assertEqual(rules.item_genre({"sound": {"genre": "music"}}), "music")
@@ -306,6 +412,20 @@ class Learned(LearningCase):
         told = learning.propose(self.project, self.document(genres=["effect"]))
         self.assertEqual((told["rule"]["kinds"], told["rule"]["genres"]), (["audio"], ["effect"]))
 
+    def test_the_document_may_say_the_classes_and_they_make_the_rule_one_for_sounds(self) -> None:
+        self.sounds()
+        told = learning.propose(self.project, self.document(classes=["impact"]))
+        self.assertEqual((told["rule"]["kinds"], told["rule"]["classes"]), (["audio"], ["impact"]))
+        self.assertEqual(rules.load(self.project)[0]["classes"], ["impact"])
+        with self.assertRaisesRegex(learning.LearningError, "classes"):
+            learning.propose(self.project, self.document(defect="other defect", classes=["two words"]))
+
+    def test_show_says_the_classes_of_a_rule(self) -> None:
+        self.sounds()
+        self.set_rules(made("r-002", acts=own("sound-clipping"), kinds=["audio"], classes=["impact"]))
+        told = learning.show(self.project, "hits-01")["rules"]
+        self.assertEqual([(rule["id"], rule.get("classes")) for rule in told], [("r-002", ["impact"])])
+
     def test_every_way_of_acting_that_is_offered_must_fit_the_kinds(self) -> None:
         self.sounds()
         with self.assertRaisesRegex(learning.LearningError, "looks at the frames"):
@@ -363,6 +483,71 @@ class Saying(LearningCase):
         sounds = [one for one in learning.defects(self.project)["defects"] if one.get("kinds")]
         self.assertEqual(sum(slot["number"] for slot in sounds[0]["scopes"]), 2)
 
+    def classed(self, round_name: str, named: str, *names: str, sent: "str | None" = None) -> None:
+        """Sounds of the class `named` (an effect each), rejected for noise."""
+        items = [{**reject(name, subject=name, reasons=["noise"]), "type": "audio", "sound": {"genre": "effect", "class": named}} for name in names]
+        self.vote(round_name, *items, family="effects", **({"sent": sent} if sent else {}))
+
+    def impact_rule(self, **more: object) -> dict:
+        return made("r-001", defect="noise", kinds=["audio"], classes=["impact"], **more)
+
+    def test_a_rule_for_one_class_stands_in_the_way_only_of_a_rule_that_it_covers(self) -> None:
+        project, rule = {"level": "project"}, self.impact_rule()
+        for classes, genres, free in (
+            (["impact"], None, False),  # the same sounds
+            (["ui"], None, True),  # other sounds
+            (["impact", "ui"], None, True),  # wider than the rule
+            (None, None, True),  # every sound
+            ([None], None, True),  # sounds with no class, which no list covers
+            (["impact", None], None, True),
+        ):
+            with self.subTest(classes=classes, genres=genres):
+                self.assertEqual(rules.may_propose([rule], "noise", project, [], ["audio"], genres, classes), free)
+        by_genre = made("r-002", defect="noise", kinds=["audio"], genres=["effect"])
+        self.assertFalse(rules.may_propose([by_genre], "noise", project, [], ["audio"], ["effect"], None))
+        self.assertTrue(rules.may_propose([by_genre], "noise", project, [], ["audio"], ["music"], None))
+        self.assertTrue(rules.may_propose([by_genre], "noise", project, [], ["audio"], None, None))
+        for state in ("proposed", "rejected"):  # what is waiting, or was said no to, for one class says nothing of another
+            self.assertTrue(rules.may_propose([{**rule, "state": state}], "noise", project, [], ["audio"], None, ["ui"]))
+
+    def test_sounds_of_another_class_than_the_rule_s_become_due(self) -> None:
+        self.set_rules(self.impact_rule())
+        self.classed("fx-01", "ui", "u-1", "u-2")
+        self.classed("fx-02", "ui", "u-3")
+        due = learning.due(self.project)["defects"]
+        self.assertEqual([(entry["defect"], entry["number"], entry.get("kinds")) for entry in due], [("noise", 3, ["audio"])])
+        self.assertEqual(learning.defects(self.project)["defects"][0]["scopes"][0].keys() & {"traits"}, set())  # what is counted for the rules is not told to the person
+
+    def test_sounds_of_the_class_of_the_rule_are_not_due_and_a_mix_with_one_of_another_class_is(self) -> None:
+        self.set_rules(self.impact_rule())
+        self.classed("fx-01", "impact", "i-1", "i-2", "i-3")
+        self.assertEqual(learning.due(self.project)["defects"], [])
+        self.classed("fx-02", "ui", "u-1")
+        self.assertEqual(len(learning.due(self.project)["defects"]), 1)
+
+    def test_a_rule_for_a_class_can_be_proposed_from_the_rejections_of_another(self) -> None:
+        self.set_rules(self.impact_rule())
+        self.classed("fx-01", "ui", "u-1", "u-2", "u-3")
+        document = {"text": "No noise in interface sounds.", "defect": "noise", "origin": "rejects", "guess": "g", "scopes": [{"level": "family", "name": "effects"}], "acts": [{"as": "guidance"}], "evidence": [{"round": "fx-01", "item": name} for name in ("u-1", "u-2", "u-3")]}
+        told = learning.propose(self.project, {**document, "classes": ["ui"]})
+        self.assertEqual(told["rule"]["classes"], ["ui"])
+        with self.assertRaisesRegex(learning.LearningError, "waiting for a decision"):
+            learning.propose(self.project, {**document, "classes": ["ui"], "text": "Again."})  # the rule of its own class is there now
+
+    def test_the_rule_of_the_class_itself_still_stops_a_second_one(self) -> None:
+        self.set_rules(self.impact_rule())
+        self.classed("fx-01", "impact", "i-1", "i-2", "i-3")
+        document = {"text": "Again.", "defect": "noise", "origin": "rejects", "guess": "g", "scopes": [{"level": "family", "name": "effects"}], "acts": [{"as": "guidance"}], "evidence": [{"round": "fx-01", "item": name} for name in ("i-1", "i-2", "i-3")], "classes": ["impact"]}
+        with self.assertRaisesRegex(learning.LearningError, "says it already"):
+            learning.propose(self.project, document)
+
+    def test_a_defect_comes_back_only_in_the_sounds_the_rule_holds_for(self) -> None:
+        self.set_rules(self.impact_rule())
+        self.classed("fx-01", "ui", "u-1", sent="2026-02-20T09:00:00Z")
+        self.assertEqual(learning.due(self.project)["returning"], [])
+        self.classed("fx-02", "impact", "i-1", sent="2026-02-21T09:00:00Z")
+        self.assertEqual([(one["rule"], one["items"]) for one in learning.due(self.project)["returning"]], [("r-001", ["i-1"])])
+
     def test_evidence_of_sounds_and_pictures_together_is_refused_for_one_rule(self) -> None:
         self.noise_of("hits-01", "h-1", "h-2", audio=True)
         self.noise_of("pots-01", "p-1", audio=False)
@@ -403,8 +588,8 @@ class Round(unittest.TestCase):
             {
                 "items": [
                     {"id": "rose", "subject": "rose", "file": "rose.png", "family": "things"},
-                    {"id": "hit", "subject": "hit", "file": "hit.wav", "family": "things", "sound": {"genre": "effect", "duration": 0.1}, "provenance": SAID},
-                    {"id": "theme", "subject": "theme", "file": "theme.wav", "family": "things", "sound": {"genre": "music", "loop": True, "loudness": -16}, "provenance": SAID},
+                    {"id": "hit", "subject": "hit", "file": "hit.wav", "family": "things", "sound": {"genre": "effect", "class": "impact", "duration": 0.1}, "provenance": SAID},
+                    {"id": "theme", "subject": "theme", "file": "theme.wav", "family": "things", "sound": {"genre": "music", "class": "bed", "loop": True, "loudness": -16}, "provenance": SAID},
                     {"id": "blip", "subject": "blip", "file": "blip.wav", "family": "things", "provenance": SAID},
                 ]
             },
@@ -448,6 +633,34 @@ class Round(unittest.TestCase):
         self.assertEqual(held[sounds]["items"], ["hit", "theme", "blip"])
         self.assertEqual(held[effects]["items"], ["hit"])  # the genre of blip is not known, and a rule that lists genres needs it
         self.assertEqual(held[both]["items"], ["rose", "theme"])
+
+    def test_a_rule_with_classes_holds_only_for_the_sounds_of_those_classes(self) -> None:
+        impacts = self.rule(own("sound-duration", max_s=0.05), kinds=["audio"], classes=["impact"])
+        either = self.rule({"as": "guidance"}, kinds=["audio"], classes=["bed", "impact"])
+        nobody = self.rule({"as": "guidance"}, kinds=["audio"], classes=["ui"])
+        musical = self.rule({"as": "guidance"}, kinds=["audio"], genres=["music"], classes=["impact"])
+        everyone = self.rule({"as": "guidance"}, kinds=["audio"])
+        held = self.held()
+        self.assertEqual(held[impacts]["items"], ["hit"])
+        self.assertEqual(held[either]["items"], ["hit", "theme"])  # blip says no class, and is not held by a rule that lists classes
+        self.assertNotIn(nobody, held)
+        self.assertNotIn(musical, held)  # the genre and the class both have to fit: hit is an effect, theme is not of the class impact
+        self.assertEqual(held[everyone]["items"], ["hit", "theme", "blip"])
+        self.assertEqual(held[impacts]["classes"], ["impact"])
+        self.assertNotIn("classes", held[everyone])
+
+    def test_the_checks_are_asked_for_the_sounds_of_the_class_and_are_told_the_class_of_each(self) -> None:
+        impacts = self.rule(own("sound-duration", max_s=0.05), kinds=["audio"], classes=["impact"])
+        beds = self.rule(own("sound-loop-seam", most_steps=3), kinds=["audio"], classes=["bed"])
+        every = self.rule(own("sound-true-peak", ceiling_dbtp=-1), kinds=["audio"])
+        with self.environment():
+            checks.run(self.project, self.round, lambda command: True, self.home)
+        job = self.jobs[0]
+        self.assertEqual({request["rule"]: request["items"] for request in job["requests"]}[impacts], ["hit"])
+        self.assertEqual({request["rule"]: request["items"] for request in job["requests"]}[beds], ["theme"])
+        self.assertEqual({request["rule"]: request["items"] for request in job["requests"]}[every], ["hit", "theme", "blip"])
+        self.assertEqual((job["sounds"]["hit"]["class"], job["sounds"]["theme"]["class"]), ("impact", "bed"))
+        self.assertNotIn("class", job["sounds"]["blip"])
 
     def test_a_check_that_is_a_command_of_the_project_does_not_hold_for_sounds_unless_asked(self) -> None:
         old = self.rule({"as": "check", "command": "look"})

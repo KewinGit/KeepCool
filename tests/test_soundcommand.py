@@ -1077,6 +1077,17 @@ class RuleWordsReachSounds(Project):
         job = self.jobs("plain")[0]
         self.assertEqual([each["id"] for each in job["rules"]], ["r-002"], "no genre: a rule that lists genres needs one")
 
+    def test_a_rule_with_classes_adds_its_words_only_to_the_sounds_of_those_classes(self) -> None:
+        self.write_rules(self.rule("r-002", "dry", "", kinds=["audio"]), self.rule("r-010", "punchy", "", kinds=["audio"], classes=["impact"]))
+        self.recipe("classy", {"family": "classy", "workflow": "sound-effect", "parameters": EFFECT["parameters"], "genre": "effect",
+                               "subjects": [{"name": "hit", "prompt": "a hit", "class": "impact"}, {"name": "click", "prompt": "a click", "class": "ui"}, {"name": "plain", "prompt": "a thing"}], "seeds": [1]})
+        hit, click, plain = self.jobs("classy")
+        self.assertEqual([each["id"] for each in hit["rules"]], ["r-002", "r-010"])
+        self.assertEqual(hit["prompt"], "a hit, dry, punchy")
+        for job in (click, plain):
+            self.assertEqual([each["id"] for each in job["rules"]], ["r-002"])
+            self.assertNotIn("punchy", job["prompt"])
+
     def test_a_rule_that_only_checks_adds_no_words(self) -> None:
         self.write_rules({**self.rule("r-009", "x", "y", kinds=["audio"]), "acts": {"as": "check", "keepcool": "sound-attack"}})
         self.assertEqual(self.jobs("sfx")[0]["rules"], [])

@@ -55,7 +55,7 @@ Every file is read at most twice (once for the checks on one sound, once for the
 cannot be read is a problem of that item, in words, and the others are checked. Run as: python -m audiolab check JOB.json, which answers
 {"results": [{"rule", "items": {id: [{"text", "measures": {...}}]}, "skipped"?: {id: why}, "problems"?: {id: why it could not be looked at},
 "problem"?: why the request could not be run at all}]} for the job
-{"sounds": {id: {"file": path, "subject"?: text, "genre"?: text, "duration"?: seconds, "loudness"?: number, "loop"?: bool}},
+{"sounds": {id: {"file": path, "subject"?: text, "genre"?: text, "class"?: text, "duration"?: seconds, "loudness"?: number, "loop"?: bool}},
  "requests": [{"rule", "check", "with": {...}, "items": [id, ...]}], "settings"?: {...}} (the settings of settings.py).
 """
 
@@ -151,6 +151,7 @@ class Sound:
         self.file = entry["file"]
         self.subject = entry.get("subject") if isinstance(entry.get("subject"), str) and entry.get("subject") else None
         self.genre = entry.get("genre") if isinstance(entry.get("genre"), str) else None
+        self.sound_class = entry.get("class") if isinstance(entry.get("class"), str) else None
         self.duration = _number(entry.get("duration"))
         self.loudness = _number(entry.get("loudness"))
         self.loop = entry.get("loop") is True

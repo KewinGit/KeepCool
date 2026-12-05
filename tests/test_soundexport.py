@@ -173,6 +173,19 @@ class WhatIsExported(Case):
         self.assertEqual(variant["provenance"], {"version": 1, "generator": "a tool", "seed": 1, "parameters": {"a": 1}})
         self.assertEqual(variant["loudness"], {"method": "lufs", "level": -23.5, "target": None, "limited": False})
 
+    def test_the_class_of_a_sound_is_in_its_variant_and_a_sound_with_none_has_no_such_field(self) -> None:
+        self.approve("sfx", "door", **{"class": "impact"})
+        self.approve("sfx", "step")
+        self.exported("--family", "sfx", "--to", "game/audio")
+        sounds = self.description()["sounds"]
+        self.assertEqual(sounds["door"]["variants"][0]["class"], "impact")
+        self.assertNotIn("class", sounds["step"]["variants"][0])
+
+    def test_the_class_is_in_every_variant_of_a_series(self) -> None:
+        self.approve("sfx", "door", count=2, series=2, **{"class": "impact"})
+        self.exported("--family", "sfx", "--to", "game/audio")
+        self.assertEqual([variant["class"] for variant in self.description()["sounds"]["door"]["variants"]], ["impact", "impact"])
+
     def test_the_latest_approved_sound_of_a_subject_is_the_one_exported(self) -> None:
         self.approve("sfx", "door")
         self.approve("sfx", "Door")

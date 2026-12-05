@@ -135,10 +135,13 @@ def _rules_need_two(document: dict) -> bool:
 def _rules_version(document: dict) -> int:
     """The oldest version of the rules that can say what a document says.
 
-    3 if a rule says which kinds of item it holds for ("kinds", "genres"), else 2 if one acts as a check of KeepCool itself, else 1, so that
-    a machine with an older KeepCool still reads a file that does not use what is new.
+    4 if a rule says which classes of sound it holds for ("classes"), else 3 if it says which kinds of item ("kinds", "genres"), else 2 if one acts
+    as a check of KeepCool itself, else 1, so that a machine with an older KeepCool still reads a file that does not use what is new. A rule with "classes"
+    is written in version 4 so that an older KeepCool refuses the file: it would read the rule, not know the field, and hold it for every sound.
     """
     rules = document.get("rules")
+    if isinstance(rules, list) and any(isinstance(rule, dict) and "classes" in rule for rule in rules):
+        return 4
     if isinstance(rules, list) and any(isinstance(rule, dict) and ("kinds" in rule or "genres" in rule) for rule in rules):
         return 3
     return 2 if _rules_need_two(document) else 1
@@ -193,6 +196,10 @@ RULE_KINDS = ("image", "animation", "audio")
 PICTURE_KINDS = ("image", "animation")
 #: The genres of a sound, which a rule that holds for sounds may be limited to.
 RULE_GENRES = ("music", "effect", "voice", "ambience")
+
+#: The class of a sound is a name the project chooses ("impact", "ui", "stinger"): a short name of letters, digits, "-" and "_", as the names of the parts of
+#: an animation are. A rule that holds for sounds may be limited to some classes ("classes").
+_CLASS_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
 
 #: The languages the texts of the starter rules, and the readable file of the rules, come in.
 LANGUAGES = ("en", "it")
@@ -255,10 +262,18 @@ def acts_problems(acts: Any) -> list[str]:
     return problems
 
 
-def kinds_problems(rule: Any) -> list[str]:
-    """What is wrong with the "kinds" and "genres" of a rule, which say what sort of item it holds for, and how they fit the way it acts.
+def class_problem(value: Any) -> "str | None":
+    """What is wrong with the class of a sound, in words, or None: a name of 1 to 40 letters, digits, "-" and "_"."""
+    if isinstance(value, str) and _CLASS_NAME.match(value):
+        return None
+    return f"must be a name of 1 to 40 letters, digits, - and _, found {_show(value)}"
 
-    A rule with neither holds for pictures and animations. "genres" go with sounds: they need "audio" among the kinds. A check of KeepCool
+
+def kinds_problems(rule: Any) -> list[str]:
+    """What is wrong with the "kinds", "genres" and "classes" of a rule, which say what sort of item it holds for, and how they fit the way it acts.
+
+    A rule with none of them holds for pictures and animations. "genres" and "classes" go with sounds: they need "audio" among the kinds. "classes" is a
+    list of class names (see class_problem), none twice. A check of KeepCool
     on sounds holds for sounds only, and one on frames never for sounds.
     """
     if not isinstance(rule, dict):
@@ -270,9 +285,14 @@ def kinds_problems(rule: Any) -> list[str]:
         value = rule[name]
         if not (isinstance(value, list) and value and all(isinstance(each, str) and each in choices for each in value) and len(set(value)) == len(value)):
             problems.append(f'field "{name}" must be a list with one or more of: {", ".join(choices)}, none twice; found {_show(value)}')
+    if "classes" in rule:
+        value = rule["classes"]
+        if not (isinstance(value, list) and value and all(class_problem(each) is None for each in value) and len(set(value)) == len(value)):
+            problems.append(f'field "classes" must be a list with one or more class names (1 to 40 letters, digits, - and _), none twice; found {_show(value)}')
     kinds = rule.get("kinds")
-    if not problems and "genres" in rule and not (isinstance(kinds, list) and "audio" in kinds):
-        problems.append('field "genres" goes with sounds: "kinds" must say "audio" for it')
+    for name in ("genres", "classes"):
+        if not problems and name in rule and not (isinstance(kinds, list) and "audio" in kinds):
+            problems.append(f'field "{name}" goes with sounds: "kinds" must say "audio" for it')
     acts = rule.get("acts")
     if not problems and isinstance(acts, dict) and acts.get("as") == "check" and acts.get("keepcool") in ownchecks.REGISTRY:
         name = acts["keepcool"]
@@ -696,12 +716,14 @@ def stored_measures_problems(measures: Any, where: str) -> list[str]:
 
 
 def _stored_sound_problems(sound: Any, where: str, parts: "tuple[str, ...]") -> list[str]:
-    """What an approved sound says of itself: from "genre" (one of GENRES), "loop" (true or false), "voice", "measures" and "provenance", as far as parts allows."""
+    """What an approved sound says of itself: from "genre" (one of GENRES), "class" (a name), "loop" (true or false), "voice", "measures" and "provenance", as far as parts allows."""
     if not isinstance(sound, dict):
         return [f"{where} must be an object, found {_spell(sound)}"]
     problems = [f'{where}: "{name}" is not a field here ({", ".join(parts)})' for name in sound if name not in parts]
     if "genre" in sound and sound["genre"] not in GENRES:
         problems.append(f'{where}: "genre" must be one of {", ".join(GENRES)}, found {_show(sound["genre"])}')
+    if "class" in sound and (found := class_problem(sound["class"])):
+        problems.append(f'{where}: "class" {found}')
     if "loop" in sound and type(sound["loop"]) is not bool:
         problems.append(f'{where}: "loop" must be true or false, found {_show(sound["loop"])}')
     if "measures" in sound:
@@ -743,16 +765,20 @@ def _entry_problems(entry: dict) -> list[str]:
         else:
             series = isinstance(entry.get("files"), dict) and "series" in entry["files"]
             # A series is made of sounds that were measured and came from somewhere each: those are said by each member, and the entry says what they share.
-            problems += _stored_sound_problems(entry["sound"], 'field "sound"', ("genre", "loop", "voice") if series else ("genre", "loop", "voice", "measures", "provenance"))
+            problems += _stored_sound_problems(entry["sound"], 'field "sound"', ("genre", "class", "loop", "voice") if series else ("genre", "class", "loop", "voice", "measures", "provenance"))
     if entry.get("product") is not None:
         problems += _product_problems(entry["product"])
     return problems
 
 
 def _registry_version(document: dict) -> int:
-    """The oldest version of the registry that can say what this one says: 3 if an entry says what its sound is (genre, loop, measures, provenance),
-    2 if one is a series of sounds, else 1. A registry of pictures is still written as version 1, so that an older KeepCool reads it."""
+    """The oldest version of the registry that can say what this one says: 4 if the sound of an entry (or the sound that the members of a series share) has a
+    "class" or a "voice", 3 if an entry says what its sound is (genre, loop, measures, provenance), 2 if one is a series of sounds, else 1. A registry of pictures
+    is still written as version 1, so that an older KeepCool reads it. The two fields of version 4 are the ones an older KeepCool cannot read: it refuses the file
+    by its version ("Update the KeepCool plugin") and not with a message about a field, which would look like a broken file."""
     entries = [entry for entry in document.get("approved", []) if isinstance(entry, dict)] if isinstance(document.get("approved"), list) else []
+    if any(isinstance(entry.get("sound"), dict) and ("class" in entry["sound"] or "voice" in entry["sound"]) for entry in entries):
+        return 4
     if any("sound" in entry for entry in entries):
         return 3
     return 2 if any(isinstance(entry.get("files"), dict) and "series" in entry["files"] for entry in entries) else 1
@@ -1379,12 +1405,13 @@ MUSIC_LANGUAGES = tuple("ar az bg bn ca cs da de el en es fa fi fr he hi hr ht h
 SOUND_WORKFLOWS = ("music", "sound-effect")
 
 #: What a sound is. A recipe says it in these fields (all optional, and a recipe that says any of them is a recipe of sounds); an item of a
-#: round carries the same under "sound", for the rules that look at what kind of sound it is. genre: what it is for; duration: the length in
+#: round carries the same under "sound", for the rules that look at what kind of sound it is. genre: what it is for; class: the name that the project gives
+#: to a sort of sounds that it judges alike ("impact", "ui"), which rules may be limited to; duration: the length in
 #: seconds that is asked of the generator and expected of the sound; loop: whether it is made to be played in a loop; loudness: the target in
 #: LUFS; series: how many variants of a subject are approved together (a game picks one at random each time), where without it the variants
 #: are alternatives and one of them is approved; voice: for a voice made by a command of the project, who speaks and what is said (see voice_problems).
 GENRES = ("music", "effect", "voice", "ambience")
-SOUND_KEYS = ("genre", "duration", "loop", "loudness", "series", "voice")
+SOUND_KEYS = ("genre", "class", "duration", "loop", "loudness", "series", "voice")
 MOST_SOUND_SECONDS = 1000
 LOUDNESS_RANGE = (-70.0, 0.0)
 MOST_SERIES = 64
@@ -1510,6 +1537,8 @@ def sound_problems(sound: Any, where: str) -> list[str]:
     problems = [f'{where}: "{name}" is not a field of a sound ({", ".join(SOUND_KEYS)})' for name in sound if name not in SOUND_KEYS]
     if "genre" in sound and sound["genre"] not in GENRES:
         problems.append(f'{where}: "genre" must be one of {", ".join(GENRES)}, found {_show(sound["genre"])}')
+    if "class" in sound and (found := class_problem(sound["class"])):
+        problems.append(f'{where}: "class" {found}')
     if "duration" in sound and not (_number(sound["duration"]) and 0 < sound["duration"] <= MOST_SOUND_SECONDS):
         problems.append(f'{where}: "duration" must be a number of seconds above 0 and up to {MOST_SOUND_SECONDS}, found {_show(sound["duration"])}')
     if "loop" in sound and type(sound["loop"]) is not bool:
@@ -2279,6 +2308,8 @@ def _sound_variant_problems(where: str, variant: Any) -> list[str]:
         problems.append(f'{where}: "loop" must be true or false, found {_brief(variant.get("loop"))}')
     if variant.get("genre") is not None and variant["genre"] not in GENRES:
         problems.append(f'{where}: "genre" must be one of {", ".join(GENRES)} or null, found {_brief(variant.get("genre"))}')
+    if "class" in variant and (found := class_problem(variant["class"])):  # only a sound that has a class says it, so that the file of a project that uses none is as it was
+        problems.append(f'{where}: "class" {found}')
     loudness = variant.get("loudness")
     if not isinstance(loudness, dict) or loudness.get("method") not in ("lufs", "active-rms", None) or not (loudness.get("level") is None or _number(loudness.get("level"))):
         problems.append(f'{where}: "loudness" must be {{"method": "lufs" or "active-rms", "level": a number, "target": ..., "limited": ...}}, found {_brief(loudness)}')
@@ -2389,8 +2420,9 @@ KINDS: dict[str, Kind] = {
         ),
         # keepcool/rules.json in the project: the only source of the rules.
         # Version 2: a rule may act as a check of KeepCool itself ({"as": "check", "keepcool": name, "with": {...}}), which a reader of version 1 would refuse.
-        # A file with no such rule is still written in version 1.
-        Kind("rules", 3, required={"rules": "array"}, object_lists=("rules",), check=rules_problem, upgrades={1: lambda document: document, 2: lambda document: document}, version_for=_rules_version),
+        # A file with no such rule is still written in version 1. Version 3: a rule may say which kinds of item and genres of sound it holds for ("kinds", "genres").
+        # Version 4: a rule may say which classes of sound it holds for ("classes"); an older reader would hold it for every sound, so it refuses the file.
+        Kind("rules", 4, required={"rules": "array"}, object_lists=("rules",), check=rules_problem, upgrades={1: lambda document: document, 2: lambda document: document, 3: lambda document: document}, version_for=_rules_version),
         # starter_rules.json in the plugin: rules for people who start a project, each with its texts in every language.
         Kind("starter", 1, required={"rules": "array"}, object_lists=("rules",), check=_starter_problem),
         # keepcool/scenes/<name>.json in the project: where an item is seen next to the graphics that exist already.
@@ -2475,7 +2507,8 @@ KINDS: dict[str, Kind] = {
         # keepcool/registry.json in the project: the approved images, where they come from, where they ended up.
         # Version 3 is written when an entry of a sound says what the sound is (its "sound": genre, loop, and for a single sound its measures and its provenance;
         # a member of a series has its own measures and provenance); the version before is written for a registry that does not need it.
-        Kind("registry", 3, required={"approved": "array"}, object_lists=("approved",), check=registry_problem, upgrades={1: lambda document: document, 2: lambda document: document}, version_for=_registry_version),
+        # Version 4 is written when that sound says its "class" or its "voice", which an older KeepCool would refuse by the name of the field.
+        Kind("registry", 4, required={"approved": "array"}, object_lists=("approved",), check=registry_problem, upgrades={1: lambda document: document, 2: lambda document: document, 3: lambda document: document}, version_for=_registry_version),
         # listening/listening.json in the folder of a round of sounds: the measures and the listening copy that the page shows for each sound, kept so that they are made once.
         Kind("listening", 1, required={"items": "object"}, optional={"target": "number"}),
         # <family>.json in the folder the project exports to: the sheet picture of a family of approved animations, and where each frame and signal is in it.

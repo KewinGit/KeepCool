@@ -112,6 +112,24 @@ class TheRecipeSaysWhatSoundItMakes(Project):
         self.assertEqual(calm["sound"], {"genre": "music", "duration": 30, "loop": True, "loudness": -16})
         self.assertEqual(fight["sound"], {"genre": "music", "duration": 45, "loop": False, "loudness": -16})
 
+    def test_a_class_is_read_on_the_recipe_and_on_a_subject_and_the_subject_wins(self) -> None:
+        self.recipe(**{"class": "stinger"}, subjects=[{"name": "calm town", "prompt": "calm"}, {"name": "fight", "prompt": "drums", "class": "bed"}])
+        calm, fight = self.jobs()[0], self.jobs()[2]
+        self.assertEqual((calm["sound"]["class"], fight["sound"]["class"]), ("stinger", "bed"))
+        self.recipe()
+        self.assertNotIn("class", self.jobs()[0]["sound"])  # a recipe that says none is as it was
+
+    def test_a_class_that_is_not_a_name_is_refused_with_the_field_named(self) -> None:
+        for value in ("two words", "", 3, ["a"], None):
+            with self.subTest(value=value):
+                self.refused('"class" must be a name of 1 to 40 letters', **{"class": value})
+        self.refused('"class"', subjects=[{"name": "x", "prompt": "y", "class": "no good"}])
+
+    def test_the_class_of_a_picture_recipe_is_the_projects_own(self) -> None:
+        self.put("recipes", "pics", {"family": "potions", "workflow": "text-to-image", "class": "two words", "subjects": [{"name": "x", "prompt": "y"}], "seeds": [1]}, "recipe")
+        self.put("styles", "plain", {"prompt": "plain"}, "style")
+        self.assertNotIn("sound", recipes.plan(self.project, "pics")[0])
+
     def test_series_is_recorded_and_a_recipe_without_it_has_none(self) -> None:
         self.recipe("sfx", EFFECT)
         self.assertEqual({job["sound"]["series"] for job in self.jobs("sfx")}, {3})
@@ -592,6 +610,19 @@ class Generating(GenerateCase):
         self.assertEqual(saved.read_bytes()[:4], b"fLaC")
         sent = [entry["prompt"][2] for entry in self.fake.history.values()]
         self.assertEqual({node(each, "sampler")["inputs"]["seed"] for each in sent}, {11, 12})
+
+    def test_the_class_goes_to_the_item_the_origin_and_a_sound_made_again(self) -> None:
+        self.recipe_of_classes()
+        self.run_it(self.plan_of("tunes"))
+        items = self.round("tunes-01")["items"]
+        self.assertEqual([(item["subject"], item["sound"]["class"], item["origin"]["sound"]["class"]) for item in items], [("calm town", "stinger", "stinger")] * 2 + [("fight", "bed", "bed")] * 2)
+        origin = items[2]["origin"]
+        again, why = recipes.again_jobs(self.project, origin["recipe"]["name"], [origin])[0]
+        self.assertIsNotNone(again, why)
+        self.assertEqual(again["sound"]["class"], "bed")
+
+    def recipe_of_classes(self) -> None:
+        self.put("recipes", "tunes", {**MUSIC, "class": "stinger", "subjects": [{"name": "calm town", "prompt": "calm village theme"}, {"name": "fight", "prompt": "fast drums", "class": "bed"}]}, "recipe")
 
     def test_a_series_is_recorded_on_each_sound_of_the_subject(self) -> None:
         made = self.plan_of("sfx")

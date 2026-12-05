@@ -50,7 +50,7 @@ picture is left there and only a denoise of 1 makes sense, while a retouch wants
 was. The same reason is written in the workflow itself, in the note of the node (_meta.note, which ComfyUI ignores).
 
 Sounds: a recipe makes sounds when its workflow saves them (saves_sounds(): a SaveAudio, SaveAudioMP3 or SaveAudioOpus node), and only then are its
-"genre", "duration", "loop", "loudness" and "series" (on the recipe or on a subject, the subject winning; see formats.sound_problems) and its musical
+"genre", "class", "duration", "loop", "loudness" and "series" (on the recipe or on a subject, the subject winning; see formats.sound_problems) and its musical
 parameters read; on a recipe of pictures the same names are the project's own. The workflow is one of audio: "music" (ACE-Step 1.5) or "sound-effect"
 (Stable Audio Open), or one of the project's own. The roles are the same titles, with these differences:
 
@@ -60,7 +60,7 @@ parameters read; on a recipe of pictures the same names are the project's own. T
 - negative: only if the workflow has such a node (the music workflow has none: its negative is the encoder zeroed out). With no node, an empty negative is fine.
 - latent: seconds, from the duration; and timing, if the workflow has such a node (Stable Audio), takes the duration as seconds_total.
 - The words of a sound come from the style, the subject and the rules, in that order, as for a picture, but the rules are those that hold for sounds: the
-  active rules that act on the prompt and name the kind "audio" (and, if they list genres, the genre of the recipe; see rules.applying()). A rule that says
+  active rules that act on the prompt and name the kind "audio" (and, if they list genres or classes, the genre and the class of the recipe; see rules.applying()). A rule that says
   nothing of kinds is written for pictures ("plain background") and never reaches a sound, so it cannot end up in the tags of a piece of music. Their words
   go where the words of the recipe go (the tags of the music workflow, the prompt of the effect one) and their negative words to the negative prompt where the
   workflow has one; a workflow with none (music) has them left out, and the plan says so.
@@ -765,11 +765,11 @@ def _jobs_of(work: _Work, subject: dict) -> "list[dict] | None":
     if sound is not None and not work.by_command and parameters.get("variant") == "turbo" and "variant" not in nodes:
         for name, value in TURBO_PARAMETERS.items():
             parameters.setdefault(name, value)
-    # What a rule says of pictures is not for a sound, and what it says of sounds is not for a picture: each recipe asks for its own kind (and a sound for its genre).
+    # What a rule says of pictures is not for a sound, and what it says of sounds is not for a picture: each recipe asks for its own kind (and a sound for its genre and class).
     if sound is None:
         holding = rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"], kind="image")
     else:
-        holding = rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"], kind="audio", genre=sound.get("genre"))
+        holding = rules.applying(work.rules, style=style_name, family=document["family"], subject=subject["name"], kind="audio", genre=sound.get("genre"), sound_class=sound.get("class"))
     unheard = [rule for rule in holding if rule["acts"]["as"] == "prompt" and rule["acts"].get("negative")] if sound is not None and not work.by_command and "negative" not in _titles(work.workflow or {}) else []
     if unheard:  # a workflow with no negative prompt (music) cannot take the negative words of a rule: they are left out, and the plan says so
         holding = [{**rule, "acts": {name: value for name, value in rule["acts"].items() if name != "negative"}} if rule in unheard else rule for rule in holding]

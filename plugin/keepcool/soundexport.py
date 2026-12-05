@@ -11,6 +11,8 @@ members of that series. They are written as files of the format the project aske
           "genre": "effect", "loudness": {"method": "lufs", "level": -16.01, "target": -16.0, "limited": false}, "true_peak_dbfs": -3.2, "gain_db": 2.4,
           "seed": 1234, "provenance": {...}, "notes": []}, ...]}}}
 
+A sound that has a class (the name its recipe gave it, "impact", "ui") says it too, as "class" after "genre"; a sound with none has no such field.
+
 A voice (genre "voice") has two more fields in each variant: "voice", {"description", "text", "language"?} (what it was asked for), and "pitch", {"median_hz",
 "p10_hz", "p90_hz", "spread_semitones", "voiced_fraction"} (what was measured), so that the project can use the file as the reference of its own voice service.
 
@@ -301,6 +303,7 @@ def _made(family: Family, earlier: "dict[str, str]") -> dict:
                     "channels": result["channels"],
                     "loop": loop,
                     "genre": about.get("genre"),
+                    **({"class": about["class"]} if formats.class_problem(about.get("class")) is None else {}),
                     "loudness": {"method": result["method"], "level": result["level"], "target": result["target"], "limited": result["limited"]},
                     "true_peak_dbfs": result["true_peak_dbfs"],
                     "gain_db": result["gain_db"],

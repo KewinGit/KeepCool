@@ -81,7 +81,7 @@ LONGEST_DEFECT = 100
 LONGEST_TEXT = 4000
 
 #: What a proposal may be made of, and what a document that proposes one may say.
-_PROPOSAL_FIELDS = ("text", "defect", "origin", "guess", "scopes", "acts", "evidence", "contradicts", "taste", "note", "kinds", "genres")
+_PROPOSAL_FIELDS = ("text", "defect", "origin", "guess", "scopes", "acts", "evidence", "contradicts", "taste", "note", "kinds", "genres", "classes")
 _RULE_FIELDS = ("text", "defect", "origin", "scopes", "acts")
 _TASTE_FIELDS = ("id", "file", "field", "before", "after")
 _ORIGINS = ("rejects", "note", "history")
@@ -329,7 +329,7 @@ def _marked_path(project: Path, name: Any) -> "Path | None":
 def _rules_for(listed: "list[dict]", family: "str | None", styles: "list[str]", kinds: "list[str]" = []) -> "list[dict]":  # noqa: B006 (never changed)
     """The active rules that hold for a family or for one of these styles, widest first, for the kinds of item the round has (pictures if it says none).
 
-    A rule that is limited to some kind of item or some genres of sound says so ("kinds", "genres"), so that Claude does not take a rule about sounds
+    A rule that is limited to some kind of item, some genres or some classes of sound says so ("kinds", "genres", "classes"), so that Claude does not take a rule about sounds
     for one about pictures.
     """
     holding: "set[str]" = set()
@@ -338,7 +338,7 @@ def _rules_for(listed: "list[dict]", family: "str | None", styles: "list[str]", 
             holding.update(rule["id"] for rule in rules.applying(listed, style=style, family=family, kind=kind, any_genre=True))
     chosen = [rule for rule in listed if rule["id"] in holding]
     chosen.sort(key=lambda rule: formats.RULE_LEVELS.index(rule["scope"]["level"]))  # a stable sort: the order of the file within a level
-    return [{"id": rule["id"], "text": rule["text"], "defect": rule["defect"], "scope": rule["scope"], "acts": rule["acts"], **{name: rule[name] for name in ("kinds", "genres") if name in rule}} for rule in chosen]
+    return [{"id": rule["id"], "text": rule["text"], "defect": rule["defect"], "scope": rule["scope"], "acts": rule["acts"], **{name: rule[name] for name in ("kinds", "genres", "classes") if name in rule}} for rule in chosen]
 
 
 # What Claude writes down
@@ -481,13 +481,23 @@ def _tallies(project: Path, voted: "list[_Round]") -> "dict[tuple[str, bool], di
                 key = (name_key, item.raw.get("type") == "audio")
                 entry = found.setdefault(key, {"defect": name, "sounds": key[1], "scopes": {}})
                 for scope in item.scopes():
-                    slot = entry["scopes"].setdefault((scope["level"], scope["name"]), {"scope": scope, "items": [], "rounds": [], "thumbnails": []})
+                    slot = entry["scopes"].setdefault((scope["level"], scope["name"]), {"scope": scope, "items": [], "rounds": [], "thumbnails": [], "traits": []})
                     slot["items"].append(item.ref())
+                    if key[1]:
+                        slot["traits"].append((rules.item_genre(item.raw), rules.item_class(item.raw)))  # what a rule limited to genres or classes must cover
                     if one_round.name not in slot["rounds"]:
                         slot["rounds"].append(one_round.name)
                     if item.thumbnail:
                         slot["thumbnails"].append(str(item.thumbnail))
     return found
+
+
+def _traits(slot: dict) -> "tuple[list[str | None] | None, list[str | None] | None]":
+    """The genres and the classes of the sounds of a slot (None for a sound that says none), for rules.may_propose(); (None, None) for pictures."""
+    found = slot.get("traits")
+    if not found:
+        return None, None
+    return sorted({genre for genre, _ in found}, key=str), sorted({named for _, named in found}, key=str)
 
 
 def _slots(entry: dict) -> "list[dict]":
@@ -520,6 +530,7 @@ def defects(project: "str | Path", *, family: "str | None" = None, style: "str |
             or (style is not None and slot["scope"] == {"level": "style", "name": style})
         ]
         if slots:
+            slots = [{name: value for name, value in slot.items() if name != "traits"} for slot in slots]  # what is counted for the rules, not for the person
             found.append({"defect": entry["defect"], "scopes": slots, **({"kinds": ["audio"]} if entry["sounds"] else {})})
     found.sort(key=lambda one: (-max(slot["number"] for slot in one["scopes"]), _normal(one["defect"])))
     return {"defects": found, "problems": problems}
@@ -544,7 +555,7 @@ def due(project: "str | Path") -> dict:
     for entry in _tallies(project, voted).values():
         groups: "dict[frozenset, list[dict]]" = {}
         for slot in _slots(entry):
-            if slot["number"] >= limit and rules.may_propose(listed, entry["defect"], slot["scope"], slot["items"], ["audio"] if entry["sounds"] else None):
+            if slot["number"] >= limit and rules.may_propose(listed, entry["defect"], slot["scope"], slot["items"], ["audio"] if entry["sounds"] else None, *_traits(slot)):
                 groups.setdefault(frozenset((one["round"], one["item"]) for one in slot["items"]), []).append(slot)
         for slots in groups.values():
             first = slots[0]
@@ -575,6 +586,12 @@ def _belongs(scope: dict, item: _Judged) -> bool:
     return bool(rules.applying([stub], style=item.style, family=item.family, subject=item.subject))
 
 
+def _holds_for(rule: dict, item: _Judged) -> bool:
+    """Whether a rule holds for the kind of this item and, for a sound, its genre and class: a rule for impacts does not come back in the rejected sounds of another class."""
+    kind = item.raw.get("type") if item.raw.get("type") in formats.RULE_KINDS else None
+    return rules.holds_for(rule, kind, rules.item_genre(item.raw), sound_class=rules.item_class(item.raw))
+
+
 def _returning(project: Path, voted: "list[_Round]", listed: "list[dict]") -> "list[dict]":
     latest: "dict[str, _Round]" = {}
     for one_round in voted:  # oldest first, so the last of a family is the latest
@@ -588,7 +605,7 @@ def _returning(project: Path, voted: "list[_Round]", listed: "list[dict]") -> "l
         for family, one_round in sorted(latest.items()):
             if one_round.sent < since:
                 continue
-            again = [item.id for item in _items(project, one_round) if wanted in item.defects and _belongs(rule["scope"], item)]
+            again = [item.id for item in _items(project, one_round) if wanted in item.defects and _belongs(rule["scope"], item) and _holds_for(rule, item)]
             if again:
                 found.append({"rule": rule["id"], "defect": rule["defect"], "family": family, "round": one_round.name, "items": again})
     return found
@@ -646,11 +663,11 @@ def _checked_choices(listed: Any, name: str, problems: "Callable[[Any], list[str
     return unique
 
 
-def _blocker(listed: "list[dict]", defect: str, scope: dict, evidence: "list[dict]", kinds: "list[str] | None" = None) -> "dict | None":
-    """The rule that stops a new one about this defect, here, for these kinds of item, with this evidence, if there is one."""
-    if rules.may_propose(listed, defect, scope, evidence, kinds):
+def _blocker(listed: "list[dict]", defect: str, scope: dict, evidence: "list[dict]", kinds: "list[str] | None" = None, genres: "list[str] | None" = None, classes: "list[str] | None" = None) -> "dict | None":
+    """The rule that stops a new one about this defect, here, for these kinds of item (and genres and classes of sound), with this evidence, if there is one."""
+    if rules.may_propose(listed, defect, scope, evidence, kinds, genres, classes):
         return None
-    return next((rule for rule in listed if not rules.may_propose([rule], defect, scope, evidence, kinds)), None)
+    return next((rule for rule in listed if not rules.may_propose([rule], defect, scope, evidence, kinds, genres, classes)), None)
 
 
 def _left_half_way(project: Path, rule: dict, text: str, scope: dict, acts: dict, evidence: "list[dict]") -> bool:
@@ -670,9 +687,9 @@ def propose(project: "str | Path", document: dict) -> dict:
     document is {"text", "defect", "origin" ("rejects", "note" or "history"), "guess": why Claude thinks so,
     "scopes": [the scopes offered, the rule's own first], "acts": [the ways to act offered, the rule's own first],
     "evidence": [{"round", "item"}], "contradicts": [{"rule": id, "text": why}], "taste": [{"id", "file", "field",
-    "before", "after"}], "note": {"round", "index"}, "kinds": [...], "genres": [...]}. A proposal of taste alone has only "guess" and "taste".
+    "before", "after"}], "note": {"round", "index"}, "kinds": [...], "genres": [...], "classes": [...]}. A proposal of taste alone has only "guess" and "taste".
 
-    "kinds" and "genres" say which items the rule is for (see rules.py): ["audio"] and, if wanted, some of the genres of sounds. If they are
+    "kinds", "genres" and "classes" say which items the rule is for (see rules.py): ["audio"] and, if wanted, some of the genres and classes of sounds. If they are
     not said, a rule whose evidence is all sounds, or that comes from the note of a round of sounds only, is for sounds; any other rule is
     for pictures and animations, as every rule was before sounds. Every way of acting that is offered must fit them (a check of KeepCool on
     frames is not offered for sounds).
@@ -738,7 +755,7 @@ def _propose_rule(project: Path, document: dict, listed: "list[dict]", taste: "l
         raise LearningError(f"a rule needs at least {limit} rejected images as evidence, found {len(evidence)}.")
     refs = [ref for ref, _ in evidence]
     contradicts = _checked_contradicts(document.get("contradicts", []), listed)
-    blocker = _blocker(listed, defect, scopes[0], refs, held.get("kinds"))
+    blocker = _blocker(listed, defect, scopes[0], refs, held.get("kinds"), held.get("genres"), held.get("classes"))
     if blocker and _left_half_way(project, blocker, text, scopes[0], acts[0], refs):
         made = blocker
     elif blocker and not (origin == "note" and blocker["state"] == "active"):
@@ -754,15 +771,15 @@ def _propose_rule(project: Path, document: dict, listed: "list[dict]", taste: "l
 
 
 def _checked_kinds(project: Path, document: dict, acts: "list[dict]", evidence: "list[tuple[dict, _Judged]]", marked: "tuple[str, int] | None") -> dict:
-    """The "kinds" and "genres" a rule is made with: what the document says or, if it says neither, what the evidence and the note it comes from are.
+    """The "kinds", "genres" and "classes" a rule is made with: what the document says or, if it says neither, what the evidence and the note it comes from are.
 
     {} for a rule of pictures and animations. LearningError if what is said does not fit, or does not fit one of the ways of acting that are offered.
     """
-    given: dict = {name: document[name] for name in ("kinds", "genres") if name in document}
+    given: dict = {name: document[name] for name in ("kinds", "genres", "classes") if name in document}
     mixed = {one.raw.get("type") == "audio" for _, one in evidence}
     if len(mixed) == 2 and not given:
         raise LearningError("the evidence is of sounds and of pictures together: a rule says one thing about sounds and another about pictures, so propose them apart (or say \"kinds\" for a rule that is for both).")
-    if "genres" in given and "kinds" not in given:
+    if ("genres" in given or "classes" in given) and "kinds" not in given:
         given["kinds"] = ["audio"]
     if not given:
         seen = {one.raw.get("type") for _, one in evidence}
